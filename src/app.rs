@@ -1,0 +1,62 @@
+use crate::config::Config;
+use crate::ibclient::IBClient;
+use crate::library::{Library, LibraryService};
+use crate::store::Store;
+use crate::sync::SyncManager;
+use anyhow::Result;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct AppState {
+    pub cfg: Config,
+    pub store: Store,
+    pub http: reqwest::Client,
+    pub http_stream: reqwest::Client,
+    pub ib: IBClient,
+    pub library: LibraryService,
+    pub sync: SyncManager,
+    pub started: Instant,
+}
+
+impl AppState {
+    pub fn build(cfg: Config) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        std::fs::create_dir_all(&cfg.music_dir)?;
+        let store = Store::open(&cfg.data_dir)?;
+        if store.admin().is_none() {
+            let _ = crate::web::ensure_setup_token(&store);
+        }
+        let user_agent = format!("{}/{}", cfg.client_name, cfg.version);
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .user_agent(user_agent.clone())
+            .build()?;
+        let http_stream = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .user_agent(user_agent)
+            .build()?;
+        let ib = IBClient::new(cfg.clone(), store.clone(), http.clone());
+        let library = LibraryService::new(&cfg.data_dir);
+        let sync = SyncManager::new();
+        Ok(Arc::new(Self {
+            cfg,
+            store,
+            http,
+            http_stream,
+            ib,
+            library,
+            sync,
+            started: Instant::now(),
+        }))
+    }
+
+    /// Cached library, refreshed from iBroadcast when the cache is older than the TTL.
+    pub async fn current_library(&self) -> Arc<Library> {
+        self.library.ensure(&self.ib, self.cfg.library_ttl_seconds).await
+    }
+
+    pub fn log(&self, message: impl AsRef<str>) {
+        self.sync.log(message);
+    }
+}

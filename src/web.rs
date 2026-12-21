@@ -1,0 +1,713 @@
+use crate::app::AppState;
+use crate::store::Store;
+use crate::subsonic;
+use crate::sync::{
+    self, compute_plan, compute_update_plan, dry_run_enabled, effective_quality, trigger_sync, two_way_enabled,
+};
+use crate::util::{
+    constant_time_eq, hash_password, now_iso, random_api_key, random_setup_token, ts_iso, verify_password,
+};
+use anyhow::Result;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const SESSION_COOKIE: &str = "nb_session";
+
+// -- Setup token -------------------------------------------------------------
+
+pub fn ensure_setup_token(store: &Store) -> Result<String> {
+    if let Some(existing) = store.get_setting("setup_token").filter(|v| !v.is_empty()) {
+        return Ok(existing);
+    }
+    let token = random_setup_token();
+    store.set_setting("setup_token", &token)?;
+    Ok(token)
+}
+
+pub fn print_banner(state: &AppState) {
+    println!("Navi-Broadcast {} starting", state.cfg.version);
+    println!("  Web UI / Subsonic API: http://<this-host>:{}", state.cfg.port);
+    println!("  Music folder: {}", state.cfg.music_dir.display());
+    println!("  Data folder:  {}", state.cfg.data_dir.display());
+    if state.store.admin().is_none() {
+        match ensure_setup_token(&state.store) {
+            Ok(token) => {
+                println!("--------------------------------------------------------------");
+                println!("  FIRST-RUN SETUP TOKEN: {token}");
+                println!("  Open the web UI and enter this token to create the admin");
+                println!("  account. The token is removed after setup.");
+                println!("--------------------------------------------------------------");
+            }
+            Err(err) => eprintln!("Could not create the setup token: {err}"),
+        }
+    }
+}
+
+// -- Router -------------------------------------------------------------------
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(index_html))
+        .route("/static/app.js", get(app_js))
+        .route("/static/style.css", get(style_css))
+        .route("/health", get(health))
+        .route("/api/setup/status", get(api_setup_status))
+        .route("/api/setup", post(api_setup))
+        .route("/api/login", post(api_login))
+        .route("/api/logout", post(api_logout))
+        .route("/api/session", get(api_session))
+        .route("/api/status", get(api_status))
+        .route("/api/apikey/rotate", post(api_apikey_rotate))
+        .route("/api/ibroadcast/device/start", post(api_device_start))
+        .route("/api/ibroadcast/device/status", get(api_device_status))
+        .route("/api/ibroadcast/disconnect", post(api_disconnect))
+        .route("/api/downtify/connect", post(api_downtify_connect))
+        .route("/api/downtify/disconnect", post(api_downtify_disconnect))
+        .route("/api/library/scan-link", post(api_library_scan_link))
+        .route("/api/library/recheck", post(api_library_recheck))
+        .route("/api/library/status", get(api_library_status))
+        .route("/api/sync/now", post(api_sync_now))
+        .route("/api/settings", post(api_settings))
+        .route("/api/preview", get(api_preview))
+        .route("/api/mirror/folders", post(api_mirror_folders))
+        .route("/rest/{method}", get(subsonic_route).post(subsonic_route))
+        .fallback(fallback)
+        .with_state(state)
+}
+
+pub async fn serve(cfg: crate::config::Config) -> Result<()> {
+    let state = AppState::build(cfg)?;
+    print_banner(&state);
+    sync::start_scheduler(state.clone());
+    if state.ib.connected() {
+        let refresh_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(err) = refresh_state
+                .library
+                .refresh(&refresh_state.ib, true, refresh_state.cfg.library_ttl_seconds)
+                .await
+            {
+                refresh_state.log(format!("Startup library refresh failed: {err}"));
+            }
+        });
+    }
+    let addr = format!("{}:{}", state.cfg.host, state.cfg.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("Listening on http://{addr}");
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+// -- Auth helpers ---------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum AuthKind {
+    Session { username: String },
+    ApiKey,
+}
+
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "Not signed in")
+    }
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({"error": self.message}))).into_response()
+    }
+}
+
+fn api_key_from_headers(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let key = value.trim();
+        if !key.is_empty() {
+            return Some(key.to_string());
+        }
+    }
+    if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = value.trim();
+        if let Some(rest) = trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")) {
+            let key = rest.trim();
+            if !key.is_empty() {
+                return Some(key.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for value in headers.get_all(header::COOKIE).iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for pair in text.split(';') {
+            let pair = pair.trim();
+            if let Some(rest) = pair.strip_prefix(&format!("{name}=")) {
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthKind, ApiError> {
+    if let Some(key) = api_key_from_headers(headers) {
+        if let Some(stored) = state.store.get_setting("api_key").filter(|v| !v.is_empty()) {
+            if constant_time_eq(&stored, &key) {
+                return Ok(AuthKind::ApiKey);
+            }
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Invalid API key"));
+        }
+    }
+    if let Some(token) = cookie_value(headers, SESSION_COOKIE) {
+        if let Some(username) = state.store.session_user(&token) {
+            return Ok(AuthKind::Session { username });
+        }
+    }
+    Err(ApiError::unauthorized())
+}
+
+fn session_cookie(token: &str) -> String {
+    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+}
+
+fn clear_cookie() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn with_cookie(status: StatusCode, cookie: String, body: Value) -> Response {
+    (status, [(header::SET_COOKIE, cookie)], Json(body)).into_response()
+}
+
+// -- Static pages ---------------------------------------------------------------
+
+async fn index_html() -> Html<&'static str> {
+    Html(include_str!("assets/index.html"))
+}
+
+async fn app_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
+        include_str!("assets/app.js"),
+    )
+        .into_response()
+}
+
+async fn style_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
+        include_str!("assets/style.css"),
+    )
+        .into_response()
+}
+
+async fn fallback() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Not found").into_response()
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let sync_status = state.sync.status();
+    Json(json!({
+        "status": "ok",
+        "version": state.cfg.version,
+        "admin_set_up": state.store.admin().is_some(),
+        "ibroadcast_connected": state.ib.connected(),
+        "sync_running": sync_status.running,
+    }))
+}
+
+// -- Web API -------------------------------------------------------------------
+
+async fn api_setup_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"needs_setup": state.store.admin().is_none()}))
+}
+
+async fn api_setup(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    if state.store.admin().is_some() {
+        return ApiError::new(StatusCode::CONFLICT, "The admin account is already set up").into_response();
+    }
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let Some(expected) = state.store.get_setting("setup_token").filter(|v| !v.is_empty()) else {
+        return ApiError::new(StatusCode::FORBIDDEN, "No setup is pending. Check the container log for the token.").into_response();
+    };
+    if token.is_empty() || !constant_time_eq(&token.to_uppercase(), &expected.to_uppercase()) {
+        return ApiError::new(StatusCode::FORBIDDEN, "Wrong setup token. Check the container log.").into_response();
+    }
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let username = if username.is_empty() { "admin".to_string() } else { username };
+    if username.len() > 64
+        || !username.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return ApiError::bad_request("Username may only use letters, digits, '.', '_' and '-'").into_response();
+    }
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if password.chars().count() < 8 {
+        return ApiError::bad_request("Password must be at least 8 characters").into_response();
+    }
+    if let Err(err) = state.store.set_admin(&username, &hash_password(password), password) {
+        return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save admin: {err}")).into_response();
+    }
+    let _ = state.store.delete_setting("setup_token");
+    let api_key = random_api_key();
+    let _ = state.store.set_setting("api_key", &api_key);
+    match state.store.create_session(&username) {
+        Ok(session) => {
+            state.log(format!("Admin account '{username}' created and API key generated"));
+            with_cookie(StatusCode::OK, session_cookie(&session), json!({"ok": true, "username": username}))
+        }
+        Err(err) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not create session: {err}")).into_response(),
+    }
+}
+
+async fn api_login(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let Some(admin) = state.store.admin() else {
+        return ApiError::new(StatusCode::CONFLICT, "The admin account is not set up yet").into_response();
+    };
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if username != admin.username || !verify_password(password, &admin.password_hash) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "Wrong username or password").into_response();
+    }
+    match state.store.create_session(&admin.username) {
+        Ok(session) => with_cookie(StatusCode::OK, session_cookie(&session), json!({"ok": true, "username": admin.username})),
+        Err(err) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not create session: {err}")).into_response(),
+    }
+}
+
+async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
+        state.store.delete_session(&token);
+    }
+    with_cookie(StatusCode::OK, clear_cookie(), json!({"ok": true}))
+}
+
+async fn api_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
+    let needs_setup = state.store.admin().is_none();
+    let mut authenticated = false;
+    let mut username = String::new();
+    let mut via_api_key = false;
+    if !needs_setup {
+        match require_auth(&state, &headers) {
+            Ok(AuthKind::Session { username: user, .. }) => {
+                authenticated = true;
+                username = user;
+            }
+            Ok(AuthKind::ApiKey) => {
+                authenticated = true;
+                via_api_key = true;
+                username = state.store.admin().map(|a| a.username).unwrap_or_default();
+            }
+            Err(_) => {}
+        }
+    }
+    Json(json!({
+        "needs_setup": needs_setup,
+        "authenticated": authenticated,
+        "username": username,
+        "via_api_key": via_api_key
+    }))
+}
+
+async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let auth = require_auth(&state, &headers)?;
+    let username = match &auth {
+        AuthKind::Session { username, .. } => username.clone(),
+        AuthKind::ApiKey => state.store.admin().map(|a| a.username).unwrap_or_default(),
+    };
+    let admin = state.store.admin();
+    let token = state.ib.token_info();
+    let server_info = state.ib.server_info();
+    let (client_id, client_secret) = state.ib.client_creds();
+    let lib = state.library.snapshot();
+    let (tracks, albums, artists, playlists) = lib.counts();
+    let interval = state
+        .store
+        .get_setting("sync_interval_seconds")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(state.cfg.sync_interval_seconds);
+    let quality = effective_quality(&state);
+    let dry = dry_run_enabled(&state);
+    let mut sync_status = state.sync.status();
+    sync_status.dry_run = dry;
+    let mirror_events = state.store.recent_mirror_events(25);
+    let preview_playlists: Vec<Value> = state
+        .store
+        .get_json::<HashMap<String, Value>>("preview_playlists")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, p)| {
+            json!({
+                "id": id,
+                "name": p.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "track_count": p.get("tracks").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "real": p.get("real").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "username": username,
+        "auth_via_api_key": matches!(auth, AuthKind::ApiKey),
+        "ibroadcast": {
+            "connected": state.ib.connected(),
+            "client_id": client_id,
+            "has_client_secret": !client_secret.is_empty(),
+            "user_id": server_info.user_id,
+            "token_expires_at": token.as_ref().map(|t| ts_iso(t.expires_at)),
+            "streaming_server": server_info.streaming_server,
+            "artwork_server": server_info.artwork_server,
+        },
+        "library": {
+            "tracks": tracks,
+            "albums": albums,
+            "artists": artists,
+            "playlists": playlists,
+            "updated_at": state.library.updated_at(),
+            "last_error": state.library.last_error(),
+        },
+        "sync": {
+            "running": sync_status.running,
+            "queued": sync_status.queued,
+            "phase": sync_status.phase,
+            "processed": sync_status.processed,
+            "total": sync_status.total,
+            "downloaded": sync_status.downloaded,
+            "skipped": sync_status.skipped,
+            "failed": sync_status.failed,
+            "metadata_updated": sync_status.metadata_updated,
+            "audio_replaced": sync_status.audio_replaced,
+            "artwork_updated": sync_status.artwork_updated,
+            "update_failed": sync_status.update_failed,
+            "two_way_sync": two_way_enabled(&state),
+            "download_sync_enabled": crate::setup::download_sync_enabled(&state),
+            "last_run": sync_status.last_run,
+            "last_result": sync_status.last_result,
+            "last_error": sync_status.last_error,
+            "interval_seconds": interval,
+            "quality": quality,
+            "dry_run": dry,
+            "music_dir": state.cfg.music_dir.to_string_lossy(),
+        },
+        "setup": crate::setup::setup_info(&state),
+        "api_key": state.store.get_setting("api_key").unwrap_or_default(),
+        "subsonic": {
+            "rest_path": "/rest",
+            "username": admin.as_ref().map(|a| a.username.clone()).unwrap_or_default(),
+            "api_key_works_as_password": true
+        },
+        "mirror": {
+            "events": mirror_events,
+            "preview_playlists": preview_playlists
+        },
+        "logs": state.sync.logs(80),
+        "server": {
+            "version": state.cfg.version,
+            "data_dir": state.cfg.data_dir.to_string_lossy(),
+            "time": now_iso()
+        }
+    })))
+}
+
+async fn api_apikey_rotate(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let new_key = random_api_key();
+    state
+        .store
+        .set_setting("api_key", &new_key)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save API key: {e}")))?;
+    state.log("API key rotated");
+    Ok(Json(json!({"ok": true, "api_key": new_key})))
+}
+
+async fn api_device_start(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let client_id = body.get("client_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let client_secret = body.get("client_secret").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let started = state
+        .ib
+        .device_start(client_id, client_secret)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e}")))?;
+    state.log(format!("iBroadcast connect started (code {})", started.user_code));
+    Ok(Json(json!(started)))
+}
+
+async fn api_device_status(State(state): State<Arc<AppState>>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let flow_id = query.get("flow_id").map(|s| s.as_str()).unwrap_or("");
+    if flow_id.is_empty() {
+        return Err(ApiError::bad_request("Missing flow_id"));
+    }
+    let was_connected = state.ib.connected();
+    let poll = state
+        .ib
+        .device_status(flow_id)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e}")))?;
+    if poll.state == "authorized" {
+        if !was_connected || state.library.snapshot().counts().0 == 0 {
+            // A new account connection starts the checklist again.
+            crate::setup::invalidate_connection(&state, true);
+            let refresh_state = state.clone();
+            tokio::spawn(async move {
+                refresh_state.log("iBroadcast connected; loading library");
+                match refresh_state
+                    .library
+                    .refresh(&refresh_state.ib, true, refresh_state.cfg.library_ttl_seconds)
+                    .await
+                {
+                    Ok(_) => {
+                        let counts = refresh_state.library.snapshot().counts();
+                        refresh_state.log(format!(
+                            "Library loaded: {} tracks, {} albums, {} artists, {} playlists",
+                            counts.0, counts.1, counts.2, counts.3
+                        ));
+                    }
+                    Err(err) => refresh_state.log(format!("Library refresh failed: {err}")),
+                }
+            });
+        }
+        state.log("iBroadcast account connected");
+    }
+    Ok(Json(json!(poll)))
+}
+
+async fn api_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    state.ib.disconnect();
+    state.library.clear();
+    state.store.clear_track_aliases();
+    crate::setup::invalidate_connection(&state, true);
+    let _ = state.store.delete_setting("preview_playlists");
+    state.log("iBroadcast account disconnected");
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn api_downtify_connect(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let url = if raw_url.is_empty() { crate::downtify::saved_url(&state) } else { raw_url };
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let snap = crate::downtify::connect(&state, &url, username, password, token)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e}")))?;
+    Ok(Json(json!({
+        "ok": true,
+        "tracks": snap.tracks.len(),
+        "setup": crate::setup::setup_info(&state)
+    })))
+}
+
+async fn api_downtify_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    crate::downtify::disconnect(&state);
+    Ok(Json(json!({"ok": true, "setup": crate::setup::setup_info(&state)})))
+}
+
+async fn api_library_scan_link(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let report = sync::scan_and_link(&state)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"ok": true, "report": report, "setup": crate::setup::setup_info(&state)})))
+}
+
+async fn api_library_recheck(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let report = sync::recheck_libraries(&state)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"ok": true, "report": report, "setup": crate::setup::setup_info(&state)})))
+}
+
+async fn api_library_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    Ok(Json(json!({
+        "status": crate::setup::library_status(&state),
+        "setup": crate::setup::setup_info(&state)
+    })))
+}
+
+async fn api_sync_now(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect your iBroadcast account first"));
+    }
+    if let Err(msg) = crate::setup::download_sync_ready(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, msg));
+    }
+    trigger_sync(&state);
+    Ok(Json(json!({"ok": true, "started": true, "running": state.sync.status().running})))
+}
+
+async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    if let Some(interval) = body.get("sync_interval_seconds") {
+        let Some(value) = interval.as_u64() else {
+            return Err(ApiError::bad_request("sync_interval_seconds must be a number"));
+        };
+        if value > 7 * 24 * 3600 {
+            return Err(ApiError::bad_request("sync_interval_seconds must be 7 days or less"));
+        }
+        state
+            .store
+            .set_setting("sync_interval_seconds", &value.to_string())
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    }
+    if let Some(quality) = body.get("download_quality").and_then(|v| v.as_str()) {
+        if quality != "orig" && quality != "128" {
+            return Err(ApiError::bad_request("download_quality must be 'orig' or '128'"));
+        }
+        state
+            .store
+            .set_setting("download_quality", quality)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    }
+    if let Some(dry) = body.get("dry_run").and_then(|v| v.as_bool()) {
+        let was_dry = dry_run_enabled(&state);
+        state
+            .store
+            .set_setting("dry_run", if dry { "true" } else { "false" })
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+        if was_dry && !dry {
+            let _ = state.store.delete_setting("preview_playlists");
+            state.log("What-if dry run turned off: downloads, playlist syncs and repair/tag sends now change iBroadcast for real");
+        } else if !was_dry && dry {
+            state.log("What-if dry run turned on: downloads, playlist syncs and repair/tag sends are previews only");
+        }
+    }
+    if let Some(two_way) = body.get("two_way_sync").and_then(|v| v.as_bool()) {
+        let was = two_way_enabled(&state);
+        state
+            .store
+            .set_setting("two_way_sync", if two_way { "true" } else { "false" })
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+        if was != two_way {
+            state.log(if two_way {
+                "Repair/tag sync turned on: local repairs and tag edits are sent to iBroadcast"
+            } else {
+                "Repair/tag sync turned off: local repairs and tag edits stay local"
+            });
+        }
+    }
+    if let Some(enabled) = body.get("download_sync_enabled").and_then(|v| v.as_bool()) {
+        crate::setup::set_download_sync(&state, enabled)
+            .map_err(|msg| ApiError::new(StatusCode::CONFLICT, msg))?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "download_sync_enabled": crate::setup::download_sync_enabled(&state),
+        "sync_interval_seconds": state.store.get_setting("sync_interval_seconds").and_then(|v| v.parse::<u64>().ok()).unwrap_or(state.cfg.sync_interval_seconds),
+        "download_quality": effective_quality(&state),
+        "dry_run": dry_run_enabled(&state),
+        "two_way_sync": two_way_enabled(&state)
+    })))
+}
+
+async fn api_preview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let lib = state.current_library().await;
+    let plan = compute_plan(&state, &lib).await;
+    if state.ib.connected() {
+        sync::prepare_mappings(&state, &lib, &plan).await;
+    }
+    let updates = compute_update_plan(&state, &lib, false).await;
+    let events = state.store.recent_mirror_events(40);
+    Ok(Json(json!({
+        "dry_run": dry_run_enabled(&state),
+        "two_way_sync": updates.enabled,
+        "connected": state.ib.connected(),
+        "plan": plan,
+        "updates": updates,
+        "mirror_events": events
+    })))
+}
+
+/// Create one iBroadcast playlist folder per Downtify user and file the
+/// mirrored playlists in their owner's folder. While What-if is on this only
+/// previews (no iBroadcast writes).
+async fn api_mirror_folders(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    if !crate::downtify::is_connected(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect Downtify first (step 1)"));
+    }
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect iBroadcast first (step 2)"));
+    }
+    let dry = dry_run_enabled(&state);
+    let report = crate::folders::sync_folders(&state, dry, None).await;
+    Ok(Json(json!({
+        "ok": true,
+        "dry_run": dry,
+        "report": report,
+        "setup": crate::setup::setup_info(&state)
+    })))
+}
+
+// -- Subsonic ------------------------------------------------------------------
+
+async fn subsonic_route(
+    State(state): State<Arc<AppState>>,
+    Path(method): Path<String>,
+    http_method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body_slice: &[u8] = if http_method == Method::POST { &body } else { &[] };
+    let params = subsonic::parse_params(uri.query(), body_slice, &content_type);
+    subsonic::handle(state, method, params).await
+}

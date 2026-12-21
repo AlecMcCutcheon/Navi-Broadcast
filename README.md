@@ -1,0 +1,247 @@
+# Navi-Broadcast
+
+A small self-hosted bridge between **iBroadcast** and **Downtify**.
+
+- It speaks the **Navidrome-style Subsonic API**, so Downtify can connect to it as if it were Navidrome and mirror its playlists into iBroadcast.
+- It syncs iBroadcast songs **down** into a folder that you map into the container, usually the same folder Downtify uses.
+- It keeps a **map** of iBroadcast track IDs to local files. When Downtify (or you) repairs or upgrades a mapped file, or edits its tags or cover, the change is sent **back to iBroadcast** on the next sync (**repair & tag sync**).
+- It has a web UI for setup, iBroadcast login, the API key, sync settings, and a **What-if** preview.
+- **One iBroadcast playlist folder per Downtify user.** Downtify can have several users, but its Navidrome integration mirrors all their playlists through one Subsonic login (this server). Navi-Broadcast reads each playlist's owner username from Downtify and files the mirrored playlist in an iBroadcast playlist folder named after that user.
+
+Downtify's Navidrome integration only reads this server and mirrors playlists; it never downloads audio from here. Navi-Broadcast also reads Downtify's own API to get each song's stable Downtify track ID and file path, so the map can follow files when Downtify moves or renames them.
+- A **setup checklist** gates sync: Downtify API details, iBroadcast login, scan & link (build the map with Downtify IDs + iBroadcast matches), recheck both libraries, then turn on download sync. A **Library & sync status** view lists every song with its Downtify ID, iBroadcast ID and sync state.
+
+## What it does
+
+1. **Download sync (one way, iBroadcast → folder)**
+   - Downloads each playable iBroadcast track to `<AlbumArtist>/<Album>/<TrackArtist> - <Title>.<ext>`, the same layout Downtify uses.
+   - Uses the original file first; if that fails, it falls back to the 128 kbps stream (saved as `.mp3` with basic tags).
+   - Each download goes to a temporary `.nbpart` file first and is validated as audio before it is moved into place.
+   - **Each song is confirmed in Downtify before the next one starts.** After a file is moved into place, Navi-Broadcast asks Downtify to rescan its folder (`GET /api/v1/library?since=<cursor>&refresh=true`) and waits until the Downtify API lists the new file path. It then saves that Downtify track ID in the map row and only then starts the next song. If Downtify does not list the file after the configured checks (`NAVI_DOWNTIFY_CONFIRM_ATTEMPTS`, default 10, one second apart), the sync stops with an error. The downloaded file, the download record and the map row stay saved; the next Scan & link, Recheck or sync links the file when Downtify lists it. Each check asks Downtify to rescan its music folder, so on a very large library a check can take a few seconds. If a file stays unlisted, check that Downtify can read it and that its format is supported, and check that both containers see the same music folder. When Downtify lists the new song under a slightly different path (for example after it organizes files), Navi-Broadcast matches it by title, artist and length if the match is unique.
+   - **Duplicates are skipped.** A song is skipped when it was already downloaded (tracked in the database) or when a matching track (same title, artist, and length within 4 s) is already in the music folder, for example a file Downtify downloaded itself.
+2. **Repair & tag sync (folder → iBroadcast, mapped songs only)**
+   - Every iBroadcast song gets a map entry pointing to its local file: songs Navi-Broadcast downloads, and songs already in the folder that match an iBroadcast song (for example files Downtify downloaded). The map lives in `navi.db`.
+   - On each sync, mapped files are checked against their last synced state. **Tag edits** (title, artist, album, album artist, genre, year, track number), **cover changes**, and **audio repairs/upgrades** (new audio format, bitrate, sample rate, channels, or length) are sent to iBroadcast.
+   - Audio replacements are uploaded as a new iBroadcast track. Its tags and cover are set, the old track is moved to the trash, and iBroadcast playlists that had the old track are changed to the new track. Old track IDs still work in Subsonic calls (`getSong`, `stream`, playlists) and point to the new track.
+   - Local changes are pushed only for fields that changed locally since the last sync, so edits made in iBroadcast are not overwritten by unrelated local changes.
+3. **Subsonic API for Downtify**
+   - Navidrome-compatible endpoints (browsing, search, playlists, ratings, starring, cover art, streaming, scan status) with JSON output.
+   - Downtify playlist changes are sent one way to iBroadcast playlists.
+   - **Playlist folders per Downtify user.** See [Playlist mirror and user folders](#playlist-mirror-and-user-folders).
+4. **What-if preview**
+   - Shows which iBroadcast songs would be downloaded, which would be skipped as duplicates, which repairs/tag/cover changes would be sent back, which Downtify playlist changes would be mirrored, and which playlist folder each would use.
+   - A **dry-run** switch makes syncs and playlist mirroring preview-only: nothing is downloaded, no changes are uploaded, and iBroadcast playlists are not changed.
+
+## Quick start (Podman or Docker Compose)
+
+The GitHub Actions workflow (`.github/workflows/container.yml`) tests the code and builds the container image on every push to `main` and on version tags. The image is published to GitHub Container Registry:
+
+`ghcr.io/alecmccutcheon/navi-broadcast:latest`
+
+```bash
+cp .env.example .env        # optional: set APP_DATA_FOLDER and MUSIC_FOLDER on the host
+podman compose pull
+podman compose up -d
+# or: docker compose pull && docker compose up -d
+```
+
+Then open <http://127.0.0.1:4533>.
+
+To build the image on your own machine instead of pulling it:
+
+```bash
+podman compose -f compose.yaml -f compose.build.yaml up -d --build
+# or: docker compose -f compose.yaml -f compose.build.yaml up -d --build
+```
+
+### Host folders to map into the container
+
+Map two host folders and one port:
+
+| Host folder | Container folder | What goes there |
+| --- | --- | --- |
+| App data folder (set `APP_DATA_FOLDER` in `.env`, default `./data`) | `/data` | Everything Navi-Broadcast saves: `navi.db` with settings, tokens, the track map, playlist folder map and sessions, plus the cached iBroadcast library. Back this folder up. |
+| Music folder (set `MUSIC_FOLDER` in `.env`, default `./music`) | `/music` | The shared music folder. Map the same host folder that Downtify uses as its music folder, so downloaded songs appear in Downtify and Scan & link can check the folder. |
+| Port `4533` on the host | Port `4533` in the container | Web UI and Subsonic API (`4533:4533`). |
+
+Example `.env` with host paths:
+
+```dotenv
+APP_DATA_FOLDER=/srv/navi-broadcast/data
+MUSIC_FOLDER=/srv/music
+```
+
+Do not map a folder to `/data` that another app also writes to. Keep it for Navi-Broadcast only.
+
+### First run
+
+On first start, Navi-Broadcast prints a setup token in the container log:
+
+```bash
+podman logs navi-broadcast | grep "FIRST-RUN"
+# or run the helper command inside the container:
+podman exec navi-broadcast navi-broadcast token
+```
+
+Enter that token in the web UI to create the admin account (username `admin` plus your password). After setup the token is removed. The admin password is also the Subsonic password, so use a real password.
+
+### Connect iBroadcast
+
+1. In iBroadcast, create a developer app (Apps → Developer) to get a **Client ID** (and optional **Client Secret**).
+2. In the Navi-Broadcast web UI, enter them and press **Connect**.
+3. Open the shown link, approve the code in iBroadcast, and the UI confirms the connection.
+
+Navi-Broadcast asks for the `user.upload` permission so it can upload repaired audio and covers. If you connected iBroadcast with an older version, press **Disconnect account** and connect again once to grant it.
+
+### Setup checklist (required before any sync)
+
+The web UI shows a checklist at the top. Finish the steps in order; **Sync now**, the timer and downloading stay locked until all steps are done.
+
+1. **Downtify API details (required).** Enter the Downtify URL (default port `8000`, for example `http://downtify:8000` or the host IP), plus the Downtify username and password, or a Downtify token (`dtfy_…`). Navi-Broadcast calls `POST /api/auth/token` once to get a device token (the password is never stored) and reads `GET /api/v1/library` with that token. If Downtify has accounts turned off, leave username and password empty. Downtify gives each track a stable ID (`t` + 16 hex characters) with its file path; Navi-Broadcast stores this ID in the map. Navi-Broadcast also reads `GET /api/v1/playlists` and `GET /api/v1/usernames` to learn user names and playlist owners for playlist folders. A non-admin login only sees its own playlists and the playlists shared with it, so use an account that can see every playlist if you want all of them mirrored. If the saved token is refused, reconnect Downtify.
+2. **Connect iBroadcast** in the iBroadcast card (device code flow above).
+3. **Scan Downtify & link library.** Navi-Broadcast reads both libraries, stores Downtify IDs in the map, matches Downtify songs to iBroadcast songs (by mapped file path, or by title, artist and length), and follows files Downtify moved or renamed. Songs only in Downtify are listed as unmatched; they are never uploaded. The scan also checks the container's music folder (`/music`) against the Downtify API: it compares the file paths Downtify lists with the files inside the folder. If Downtify lists files and fewer than half of them are in `/music`, the scan stops with a folder mismatch error. Mount the same host folder Downtify uses (`MUSIC_FOLDER`), then scan again. Recheck and every sync run the same check and stop on a mismatch. Downtify tracks under its `slskd/` and `ext/` folders live outside the shared music folder and are skipped by this check; an empty Downtify library passes with a note, and a warning shows if `/music` already has audio files.
+4. **Run sync check (recheck both libraries).** Refreshes both libraries, follows renames, and shows the song status list. The **Library & sync status** view lists every song from Downtify and iBroadcast: Synced, Local file changed (sync pending), Linked but file missing, Only in Downtify, Only in iBroadcast, or iBroadcast song gone. You can filter by state and search by title, artist, ID or file.
+5. **Enable download sync.** Only available after steps 1 to 4. New iBroadcast songs are then downloaded by **Sync now** or the timer.
+
+Changing the Downtify or iBroadcast connection clears the checklist (and Downtify IDs on disconnect) so the steps run again. Scan & link and Recheck are refused while a sync is running.
+
+Downtify's track IDs survive in-place re-tagging, moves and renames. If a file is moved and re-tagged in the same Downtify scan, Downtify gives it a new ID; the old ID appears in its deleted list. Scan & link or Recheck clears the stale ID and matches the song again by title, artist and length (a change to the title or artist tag itself needs a manual check, because that no longer matches the iBroadcast song).
+
+### API key
+
+An API key is generated automatically. It is shown in the web UI, with a **Copy** button and a **Rotate** button. Rotating makes the old key invalid immediately. The key works as:
+
+- the Subsonic password (with user `admin`), and
+- a bearer token for the `/api/*` endpoints (`Authorization: Bearer <key>` or `X-API-Key: <key>`).
+
+### Connect Downtify
+
+In Downtify's Navidrome settings use:
+
+| Setting | Value |
+| --- | --- |
+| Navidrome URL | `http://<host>:4533` (no `/rest` suffix) |
+| Username | `admin` |
+| Password | your admin password, or the API key |
+
+Press **Test** in Downtify. Downtify will call `ping`, `getUser`, `search3`, and the playlist endpoints. Use **What-if** in the Navi-Broadcast UI before a real sync to see what Downtify wants to mirror.
+
+## What-if and dry run
+
+The **What-if** panel has three parts:
+
+- **Download preview**: songs to download (with target path), songs already in the folder, and duplicates skipped.
+- **Changes to send to iBroadcast**: tag edits, cover changes, and audio replacements found in mapped local files.
+- **Playlist mirror preview**: Downtify/Subsonic playlist actions that would be applied to iBroadcast.
+
+With dry run on, a sync only plans and logs: it downloads nothing, uploads nothing, and sends no metadata or playlist writes to iBroadcast.
+
+With **dry run** turned on, a sync only plans and logs. Subsonic playlist changes are kept in a local preview list (`preview-N` playlists) and are not sent to iBroadcast, so you can test Downtify safely. Downtify's Subsonic `stream` and `download` calls are refused while dry run is on, so Downtify can not pull audio into the shared folder either. Turning dry run on while a sync is already running stops that sync before the next song. Folder creation and filing are also preview-only in dry run: mirror events show `would_folder` with the target folder.
+
+## Playlist mirror and user folders
+
+Downtify can have multiple user accounts, but its Navidrome integration logs in to the Subsonic server with **one** shared Navidrome username and password, and its playlist writes carry no owner field. Navi-Broadcast therefore reads the owner from Downtify's own mobile API:
+
+- `GET /api/v1/playlists` lists playlists with `name`, `display_name`, and the owner's `username`.
+- `GET /api/v1/usernames` lists every other Downtify account name when the Downtify admin turned on playlist sharing (`Allow users to share playlists`); it returns an empty list when sharing is off. This is how users with no playlists yet get a folder.
+- `GET /api/users` lists every Downtify account, but only a browser admin session may call it. Downtify's device tokens (what Navi-Broadcast uses) get 403, so this call is best effort and normally adds nothing.
+
+When Downtify's Subsonic call creates, replaces or updates a real iBroadcast playlist, Navi-Broadcast finds that playlist's owner in the Downtify playlist list and files it in an iBroadcast **playlist folder named after the owner's username** (for example `claire`).
+
+- **One folder per Downtify user.** On connect, Scan & link, Recheck, each sync, and the **Sync playlist folders** button, Navi-Broadcast makes sure every known Downtify user has a folder: every playlist owner, plus every account name that `GET /api/v1/usernames` lists when playlist sharing is on. An existing iBroadcast folder with the same name (case ignored) is reused, not duplicated. Folders that Navi-Broadcast did not create or adopt (manual folders, M3U import folders) are never changed or removed; delete cleanup only touches folders Navi-Broadcast manages.
+- **Sync playlist folders** (in the Playlist mirror section) creates missing folders and files all owner-matched mirrored playlists at once. The automatic run after each mirrored playlist write only files that playlist.
+- **Owner changes move the playlist.** If a playlist's owner changes in Downtify, the next update of that playlist removes it from the old owner's folder and adds it to the new owner's folder.
+- **Renames stay in the folder.** Playlist IDs in folders are unchanged by a rename, and the new name is matched to the owner on the next update.
+- **Deletes are cleaned up.** When Downtify deletes a playlist through Subsonic, Navi-Broadcast removes its ID from any folder that still lists it (iBroadcast can leave a stale child ID in folders). The folder itself stays.
+- **Unclear owners stay unfiled.** A playlist with no owner in Downtify's list, or whose name is used by two different owners, is not filed until the owner is clear. Check the sync log for the reason.
+- **Subsonic hides folders.** `getPlaylists` and `getPlaylist` skip iBroadcast playlist folders, and update/delete calls on a folder ID return Subsonic error 70 (`Playlist not found`), so Downtify only sees and mirrors real playlists. Folder entries are also left out of the playlist count.
+- **What-if.** With dry run on, folder sync and playlist writes preview only: events `would_create_folder` show folders that would be made and `would_folder` shows the target folder for each playlist; no folders or playlist changes are written to iBroadcast.
+- **Fresh owners for real writes.** A real folder sync reads the Downtify user and owner list again before it writes. If that read fails (for example a refused token), it stops with an error and changes nothing in iBroadcast; What-if previews can use the last saved list. Folder writes are serialized so two runs cannot create the same folder twice.
+
+Limits and notes:
+
+- iBroadcast playlist folders are not in iBroadcast's public developer API docs. Navi-Broadcast uses the calls of the iBroadcast web player: `createplaylistfolder` (`name`) to create a folder, and `appendplaylist` (`playlist` = folder ID, `tracks` = playlist IDs) or `updateplaylist` (`playlist` = folder ID, `tracks` = the folder's child playlist IDs) to change its children. The API modes are posted to `<api_url>/s/API/<mode>`, like the web player. These calls can change without notice; check the result in the iBroadcast web player after the first folder sync.
+- An iBroadcast playlist folder is a playlist entry with `type: "folder"`; its `tracks` array holds child playlist IDs, not song IDs. Navi-Broadcast reads this from the library and caches it in `library.json`.
+- A non-admin Downtify login only sees its own and shared playlists, so other users' private playlists are not mirrored and have no owner to match. Use an account that can see all playlists if you need every playlist mirrored.
+- A Downtify user who has never made a playlist only gets a folder when playlist sharing is on (`GET /api/v1/usernames` lists them) or when `/api/users` is readable. Otherwise their folder appears when they own a playlist.
+- Downtify can leave folders with stale child IDs after a delete; Navi-Broadcast removes the deleted playlist's ID from folders it manages.
+
+Automatic sync does not start when iBroadcast connects or when download sync is enabled. The first scheduled sync runs one sync interval after setup is complete and download sync is on. Use **Sync now** to start a sync at once; it needs the checklist done and download sync enabled.
+
+## Repair and tag sync
+
+The **Repair & tag sync** card in the web UI has a switch to turn this feature on or off (default: on). When it is off, downloads still work, but local repairs and tag edits stay local.
+
+How it works:
+
+- **Mapping.** A song is mapped when Navi-Broadcast downloads it, when Scan & link / a sync matches a Downtify track to an iBroadcast song (by file path or by title, artist and length), or when a sync or What-if preview finds that a file already in the folder matches an iBroadcast song by tags and length. Map rows store the iBroadcast track ID, the Downtify track ID and the local file path. When Downtify moves or renames a mapped file, Navi-Broadcast follows the Downtify ID to the new path before it plans any changes. Mapping is local bookkeeping in `navi.db` only; it writes nothing to iBroadcast or the folder, so What-if can preview changes for files that were already there. Only mapped files are checked; a file that Downtify adds and that is not in iBroadcast is never uploaded.
+- **Change detection.** Each map entry stores the file's MD5, size, modification time, audio facts (format, bitrate, sample rate, channels, length), a tag fingerprint, a cover fingerprint, and the tags last seen locally and in iBroadcast. Files that were not touched are skipped without hashing.
+- **Tag edits** are sent for fields that changed locally and differ in iBroadcast. If you only changed the title, other fields edited in iBroadcast are left alone. New artist names are created in iBroadcast as needed.
+- **Cover changes** upload the new embedded front cover and apply it to the track.
+- **Audio replacement** happens when the audio facts change (for example a repair that changes the length, or an upgrade to a higher bitrate or another format). Navi-Broadcast uploads the local file as a new track, sets its tags and cover, moves the old track to the trash, and updates iBroadcast playlists. The map, the download list, and an old-ID → new-ID alias are updated. Empty local tags keep the old track's values, and the old track's rating is copied to the new track.
+- **Safe retries.** Before uploading, Navi-Broadcast checks iBroadcast's upload checksum list so the same audio is not uploaded twice (this also catches an earlier upload that timed out locally but did arrive). Right after an upload succeeds, the new track ID is saved as a pending replacement. If setting tags, trashing the old track, or updating playlists fails, the next sync finishes those steps with the saved track ID and does not upload the file again.
+- **Confirmation.** After sending changes, Navi-Broadcast reloads the library and checks the result. Fields that iBroadcast did not confirm are logged and the sync ends with `completed with errors`.
+
+Notes and limits:
+
+- Tag edits, cover uploads, trash, and audio uploads use iBroadcast web/uploader endpoints that are not part of the official public API. They can change without notice.
+- A sync can read the local tags that were in the file, not every field: lyrics, comments, composers, and extra artists are not sent.
+- Empty local fields are never pushed, so clearing a tag locally does not clear it in iBroadcast, and removing a cover locally does not remove it there.
+- If a replacement file keeps the same format, bitrate, sample rate, channels, and length (within 1.5 s) and its tags did not change, it is treated as unchanged audio.
+- iBroadcast refuses album edits while the account setting **Combine Multi-Disc Album Sets** is on; album field changes then fail and show as errors.
+- A replacement upload is a new track in iBroadcast. It gets the old album name (with the old tags), but it is not merged back into the old album entry, so an album can be split after a replacement.
+- Uploads have a 30 minute timeout rather than the 60 second API timeout, but the whole file is held in memory while it is sent.
+
+## Folder layout and volumes
+
+Navi-Broadcast keeps everything it remembers in **one app data folder**. Map it to one host folder so it survives container restarts, upgrades and rebuilds.
+
+| Host setting (`.env`) | Container path | Purpose |
+| --- | --- | --- |
+| `APP_DATA_FOLDER` (default `./data`) | `/data` | One app data folder. Holds `navi.db` with all settings and saved data: iBroadcast and Downtify connections (URLs, usernames, tokens, client ID/secret), admin login, sessions and API key, the Downtify track map (`sync_map`, `downloads`, `local_meta`, `track_aliases`), Downtify snapshot and checklist reports, mirror events, previews and pending replacements, the cached Downtify users and playlist owners (`downtify_playlist_directory`), and the iBroadcast folder map (`downtify_playlist_folders`). Also holds the cached iBroadcast library (`library.json`). |
+| `MUSIC_FOLDER` (default `./music`) | `/music` | Downloaded songs. Map it to the same host folder that Downtify uses as its music folder. Scan & link checks this folder against the Downtify API. |
+
+No connection details or map data are kept anywhere else in the container. The `NAVI_*` and `IBROADCAST_*` environment variables are only defaults; values entered in the web UI are saved in the app data folder and win over the defaults. `NAVI_DATA_DIR` can change the container path from `/data` when you run the binary directly. Back up the app data folder to keep all settings and the map.
+
+## Environment variables
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `APP_DATA_FOLDER` | `./data` | Host app data folder with all settings, tokens, map and cached library (Compose only). |
+| `MUSIC_FOLDER` | `./music` | Host music folder (Compose only). |
+| `NAVI_DATA_DIR` | `/data` | App data folder inside the container. |
+| `NAVI_MUSIC_DIR` | `/music` | Music folder inside the container. |
+| `NAVI_PORT` | `4533` | HTTP port. |
+| `NAVI_HOST` | `0.0.0.0` | Listen address. |
+| `NAVI_SYNC_INTERVAL_SECONDS` | `3600` | Seconds between automatic syncs; `0` disables scheduled sync. Can also be changed in the UI. |
+| `NAVI_DOWNLOAD_QUALITY` | `orig` | `orig` or `128`. Can also be changed in the UI. |
+| `NAVI_DOWNTIFY_URL` | empty | Optional default Downtify URL (for example `http://downtify:8000`). The URL and login are normally entered in the setup checklist. |
+| `NAVI_DOWNTIFY_CONFIRM_ATTEMPTS` | `10` | How many times to ask Downtify for a new download (with a folder rescan) before the sync stops. |
+| `NAVI_DOWNTIFY_CONFIRM_DELAY_MS` | `1000` | Milliseconds between those Downtify checks. |
+| `IBROADCAST_CLIENT_ID` | empty | Optional fallback app credentials. Normally entered in the UI. |
+| `IBROADCAST_CLIENT_SECRET` | empty | Optional fallback app secret. |
+| `NAVI_OAUTH_URL`, `NAVI_API_URL`, `NAVI_LIBRARY_URL`, `NAVI_STREAMING_URL`, `NAVI_ARTWORK_URL` | iBroadcast servers | Override endpoints (used by tests/mocks). |
+| `NAVI_UPLOAD_URL`, `NAVI_ARTWORK_UPLOAD_URL` | iBroadcast upload servers | Override audio/cover upload endpoints (used by tests/mocks). |
+| `NAVI_LIBRARY_TTL_SECONDS` | `120` | Library cache lifetime. |
+
+## Limits
+
+- Downloads are one way: new songs come only from iBroadcast → folder. Repair & tag sync sends changes back only for mapped songs that already exist in iBroadcast; it is not a general upload tool for new files.
+- Downtify can mirror playlists, but it does not upload the songs it downloads into iBroadcast. A new file from Downtify appears in iBroadcast only if it matches an iBroadcast song in the shared folder, and then only through the repair/upgrade path above.
+- Repair & tag sync is new. Its write and upload calls follow iBroadcast's web and uploader traffic, not the public developer API, so the live account paths need real-world checking.
+- Navi-Broadcast is a Subsonic bridge, not a full Navidrome replacement. It serves the endpoints Downtify needs plus common browse/search/cover/stream calls.
+- The Downtify connection uses Downtify's own API (`/api/auth/token`, `/api/v1/library`). A sync stops with an error if Downtify can not be reached; the timer waits a full interval before trying again. The Downtify API was tested against a fake server; check it with your running Downtify instance. `NAVI_DOWNTIFY_URL` is only a default URL; the settings saved in the UI win.
+
+## Development
+
+```bash
+cargo check
+cargo test          # integration tests use a fake iBroadcast server
+cargo run -- serve  # uses NAVI_DATA_DIR and NAVI_MUSIC_DIR, defaults /data and /music
+```
+
+The container workflow builds `linux/amd64` images. On a push to `main` it pushes `latest`, the branch name and the short commit SHA; a `v*` tag also pushes the version tag. Pull requests run the tests only.
+
+Commands: `navi-broadcast serve` (default), `navi-broadcast token` (print the first-run setup token), `navi-broadcast version`.
+
+> Note: the Compose file mounts the folders with `:Z` so Podman on SELinux systems (for example Fedora) can read and write them. Docker and non-SELinux systems ignore this label.

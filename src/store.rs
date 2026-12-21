@@ -1,0 +1,567 @@
+use crate::util::{now_iso, now_unix};
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+    pub data_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdminRow {
+    pub username: String,
+    pub password_hash: String,
+    pub subsonic_password: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DownloadRow {
+    pub track_id: String,
+    pub relpath: String,
+    pub size: i64,
+    pub mtime: f64,
+    pub quality: String,
+    pub downloaded_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalMeta {
+    pub artist: String,
+    pub title: String,
+    pub album: String,
+    pub duration: f64,
+}
+
+/// Tags that Navi-Broadcast can send back to iBroadcast for a mapped song.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackMeta {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_artist: String,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub year: i64,
+    #[serde(default)]
+    pub track: i64,
+}
+
+impl TrackMeta {
+    pub fn field(&self, name: &str) -> String {
+        match name {
+            "title" => self.title.clone(),
+            "artist" => self.artist.clone(),
+            "album" => self.album.clone(),
+            "album_artist" => self.album_artist.clone(),
+            "genre" => self.genre.clone(),
+            "year" => if self.year > 0 { self.year.to_string() } else { String::new() },
+            "track" => if self.track > 0 { self.track.to_string() } else { String::new() },
+            _ => String::new(),
+        }
+    }
+}
+
+/// Technical audio facts plus tag and cover fingerprints of a local file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioProps {
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub bitrate: u32,
+    #[serde(default)]
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub channels: u32,
+    #[serde(default)]
+    pub cover_hash: String,
+    #[serde(default)]
+    pub has_cover: bool,
+}
+
+/// What iBroadcast had for the song at the last check or sync.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteMeta {
+    #[serde(default)]
+    pub meta: TrackMeta,
+    #[serde(default)]
+    pub album_id: String,
+    #[serde(default)]
+    pub album_year: i64,
+}
+
+/// One mapped song: iBroadcast track id <-> local file in the shared folder.
+#[derive(Clone, Debug)]
+pub struct SyncMapRow {
+    pub track_id: String,
+    pub relpath: String,
+    pub downtify_id: String,
+    pub audio_md5: String,
+    pub file_size: i64,
+    pub file_mtime: f64,
+    pub props: AudioProps,
+    pub local_meta: TrackMeta,
+    pub remote: RemoteMeta,
+    pub updated_at: String,
+}
+
+impl Store {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir).with_context(|| format!("create data dir {}", data_dir.display()))?;
+        let db_path = data_dir.join("navi.db");
+        let conn = Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode=WAL;
+            PRAGMA busy_timeout=30000;
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                subsonic_password TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS downloads (
+                track_id TEXT PRIMARY KEY,
+                relpath TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                mtime REAL NOT NULL DEFAULT 0,
+                quality TEXT NOT NULL DEFAULT 'orig',
+                downloaded_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_meta (
+                relpath TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime REAL NOT NULL,
+                artist TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                album TEXT NOT NULL DEFAULT '',
+                duration REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sync_map (
+                track_id TEXT PRIMARY KEY,
+                relpath TEXT NOT NULL,
+                downtify_id TEXT NOT NULL DEFAULT '',
+                audio_md5 TEXT NOT NULL DEFAULT '',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                file_mtime REAL NOT NULL DEFAULT 0,
+                props TEXT NOT NULL DEFAULT '{}',
+                local_meta TEXT NOT NULL DEFAULT '{}',
+                remote_meta TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS track_aliases (
+                old_id TEXT PRIMARY KEY,
+                new_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mirror_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                action TEXT NOT NULL,
+                playlist_name TEXT NOT NULL DEFAULT '',
+                playlist_id TEXT NOT NULL DEFAULT '',
+                track_count INTEGER NOT NULL DEFAULT 0,
+                matched INTEGER NOT NULL DEFAULT 0,
+                unmatched INTEGER NOT NULL DEFAULT 0,
+                dry_run INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT '[]'
+            );
+            ",
+        )?;
+        // Upgrade databases created before the Downtify track ID column existed.
+        let has_downtify_id = conn
+            .prepare("PRAGMA table_info(sync_map)")
+            .ok()
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(1))
+                    .ok()
+                    .map(|rows| rows.flatten().any(|n| n == "downtify_id"))
+            })
+            .unwrap_or(true);
+        if !has_downtify_id {
+            conn.execute_batch("ALTER TABLE sync_map ADD COLUMN downtify_id TEXT NOT NULL DEFAULT ''")?;
+        }
+        drop(conn);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { conn: Arc::new(Mutex::new(Connection::open(&db_path)?)), data_dir: data_dir.to_path_buf() })
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // -- settings ---------------------------------------------------------
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.db()
+            .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.db().execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn get_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let raw = self.get_setting(key)?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let raw = serde_json::to_string(value)?;
+        self.set_setting(key, &raw)
+    }
+
+    // -- admin ------------------------------------------------------------
+    pub fn admin(&self) -> Option<AdminRow> {
+        self.db()
+            .query_row(
+                "SELECT username, password_hash, subsonic_password, created_at FROM admin WHERE id = 1",
+                [],
+                |r| {
+                    Ok(AdminRow {
+                        username: r.get(0)?,
+                        password_hash: r.get(1)?,
+                        subsonic_password: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_admin(&self, username: &str, password_hash: &str, subsonic_password: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO admin(id, username, password_hash, subsonic_password, created_at) VALUES(1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET username = excluded.username, password_hash = excluded.password_hash,
+             subsonic_password = excluded.subsonic_password",
+            params![username, password_hash, subsonic_password, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    // -- sessions ---------------------------------------------------------
+    pub fn create_session(&self, username: &str) -> Result<String> {
+        let token = crate::util::random_hex(32);
+        let expires_at = now_unix() + 7 * 24 * 3600;
+        let db = self.db();
+        db.execute("DELETE FROM sessions WHERE expires_at < ?1", params![now_unix()])?;
+        db.execute(
+            "INSERT INTO sessions(token, username, expires_at) VALUES(?1, ?2, ?3)",
+            params![token, username, expires_at],
+        )?;
+        Ok(token)
+    }
+
+    pub fn session_user(&self, token: &str) -> Option<String> {
+        self.db()
+            .query_row(
+                "SELECT username FROM sessions WHERE token = ?1 AND expires_at >= ?2",
+                params![token, now_unix()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn delete_session(&self, token: &str) {
+        let _ = self.db().execute("DELETE FROM sessions WHERE token = ?1", params![token]);
+    }
+
+    // -- downloads --------------------------------------------------------
+    pub fn all_downloads(&self) -> HashMap<String, DownloadRow> {
+        let mut out = HashMap::new();
+        let db = self.db();
+        if let Ok(mut stmt) = db.prepare("SELECT track_id, relpath, size, mtime, quality, downloaded_at FROM downloads") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(DownloadRow {
+                    track_id: r.get(0)?,
+                    relpath: r.get(1)?,
+                    size: r.get(2)?,
+                    mtime: r.get(3)?,
+                    quality: r.get(4)?,
+                    downloaded_at: r.get(5)?,
+                })
+            }) {
+                for row in rows.flatten() {
+                    out.insert(row.track_id.clone(), row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_download(&self, track_id: &str, relpath: &str, size: i64, mtime: f64, quality: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO downloads(track_id, relpath, size, mtime, quality, downloaded_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_id) DO UPDATE SET relpath = excluded.relpath, size = excluded.size, mtime = excluded.mtime,
+             quality = excluded.quality, downloaded_at = excluded.downloaded_at",
+            params![track_id, relpath, size, mtime, quality, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, track_id: &str) {
+        let _ = self.db().execute("DELETE FROM downloads WHERE track_id = ?1", params![track_id]);
+    }
+
+    // -- local tag cache --------------------------------------------------
+    pub fn get_local_meta(&self, relpath: &str, size: i64, mtime: f64) -> Option<LocalMeta> {
+        self.db()
+            .query_row(
+                "SELECT size, mtime, artist, title, album, duration FROM local_meta WHERE relpath = ?1",
+                params![relpath],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        LocalMeta { artist: r.get(2)?, title: r.get(3)?, album: r.get(4)?, duration: r.get(5)? },
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|(s, m, meta)| {
+                if s == size && (m - mtime).abs() <= 0.001 {
+                    Some(meta)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn set_local_meta(&self, relpath: &str, size: i64, mtime: f64, meta: &LocalMeta) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO local_meta(relpath, size, mtime, artist, title, album, duration) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(relpath) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, artist = excluded.artist,
+             title = excluded.title, album = excluded.album, duration = excluded.duration",
+            params![relpath, size, mtime, meta.artist, meta.title, meta.album, meta.duration],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_local_meta(&self, existing: &HashSet<String>) {
+        let db = self.db();
+        let stale: Vec<String> = match db.prepare("SELECT relpath FROM local_meta") {
+            Ok(mut stmt) => stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map(|rows| rows.flatten().filter(|p| !existing.contains(p)).collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        for path in stale {
+            let _ = db.execute("DELETE FROM local_meta WHERE relpath = ?1", params![path]);
+        }
+    }
+
+    // -- track map (iBroadcast id <-> local file) --------------------------
+    fn map_row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncMapRow> {
+        let props: String = r.get(6)?;
+        let local_meta: String = r.get(7)?;
+        let remote_meta: String = r.get(8)?;
+        Ok(SyncMapRow {
+            track_id: r.get(0)?,
+            relpath: r.get(1)?,
+            downtify_id: r.get(2)?,
+            audio_md5: r.get(3)?,
+            file_size: r.get(4)?,
+            file_mtime: r.get(5)?,
+            props: serde_json::from_str(&props).unwrap_or_default(),
+            local_meta: serde_json::from_str(&local_meta).unwrap_or_default(),
+            remote: serde_json::from_str(&remote_meta).unwrap_or_default(),
+            updated_at: r.get(9)?,
+        })
+    }
+
+    pub fn all_sync_map(&self) -> HashMap<String, SyncMapRow> {
+        let mut out = HashMap::new();
+        let db = self.db();
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at FROM sync_map",
+        ) {
+            if let Ok(rows) = stmt.query_map([], Self::map_row_from) {
+                for row in rows.flatten() {
+                    out.insert(row.track_id.clone(), row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_sync_map(&self, track_id: &str) -> Option<SyncMapRow> {
+        self.db()
+            .query_row(
+                "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at FROM sync_map WHERE track_id = ?1",
+                params![track_id],
+                Self::map_row_from,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_sync_map(&self, row: &SyncMapRow) -> Result<()> {
+        let props = serde_json::to_string(&row.props)?;
+        let local_meta = serde_json::to_string(&row.local_meta)?;
+        let remote_meta = serde_json::to_string(&row.remote)?;
+        self.db().execute(
+            "INSERT INTO sync_map(track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(track_id) DO UPDATE SET relpath = excluded.relpath, downtify_id = excluded.downtify_id,
+             audio_md5 = excluded.audio_md5, file_size = excluded.file_size, file_mtime = excluded.file_mtime,
+             props = excluded.props, local_meta = excluded.local_meta, remote_meta = excluded.remote_meta,
+             updated_at = excluded.updated_at",
+            params![
+                row.track_id,
+                row.relpath,
+                row.downtify_id,
+                row.audio_md5,
+                row.file_size,
+                row.file_mtime,
+                props,
+                local_meta,
+                remote_meta,
+                now_iso()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sync_map(&self, track_id: &str) {
+        let _ = self.db().execute("DELETE FROM sync_map WHERE track_id = ?1", params![track_id]);
+    }
+
+    pub fn set_track_alias(&self, old_id: &str, new_id: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO track_aliases(old_id, new_id, created_at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(old_id) DO UPDATE SET new_id = excluded.new_id, created_at = excluded.created_at",
+            params![old_id, new_id, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track_alias(&self, old_id: &str) -> Option<String> {
+        self.db()
+            .query_row("SELECT new_id FROM track_aliases WHERE old_id = ?1", params![old_id], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn clear_track_aliases(&self) {
+        let _ = self.db().execute("DELETE FROM track_aliases", []);
+    }
+
+    pub fn clear_sync_map_downtify_ids(&self) {
+        let _ = self.db().execute("UPDATE sync_map SET downtify_id = '' WHERE downtify_id <> ''", []);
+    }
+
+    pub fn count_linked_downtify(&self) -> usize {
+        self.db()
+            .query_row("SELECT COUNT(*) FROM sync_map WHERE downtify_id <> ''", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize
+    }
+
+    // -- Downtify mirror events -------------------------------------------
+    pub fn add_mirror_event(
+        &self,
+        action: &str,
+        playlist_name: &str,
+        playlist_id: &str,
+        track_count: i64,
+        matched: i64,
+        unmatched: i64,
+        dry_run: bool,
+        detail: &Value,
+    ) {
+        let db = self.db();
+        let _ = db.execute(
+            "INSERT INTO mirror_events(ts, action, playlist_name, playlist_id, track_count, matched, unmatched, dry_run, detail)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                now_iso(),
+                action,
+                playlist_name,
+                playlist_id,
+                track_count,
+                matched,
+                unmatched,
+                if dry_run { 1 } else { 0 },
+                detail.to_string()
+            ],
+        );
+        let _ = db.execute("DELETE FROM mirror_events WHERE id NOT IN (SELECT id FROM mirror_events ORDER BY id DESC LIMIT 200)", []);
+    }
+
+    pub fn recent_mirror_events(&self, limit: usize) -> Vec<Value> {
+        let mut out = Vec::new();
+        let db = self.db();
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT id, ts, action, playlist_name, playlist_id, track_count, matched, unmatched, dry_run, detail
+             FROM mirror_events ORDER BY id DESC LIMIT ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+                let detail: String = r.get(9)?;
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "ts": r.get::<_, String>(1)?,
+                    "action": r.get::<_, String>(2)?,
+                    "playlist_name": r.get::<_, String>(3)?,
+                    "playlist_id": r.get::<_, String>(4)?,
+                    "track_count": r.get::<_, i64>(5)?,
+                    "matched": r.get::<_, i64>(6)?,
+                    "unmatched": r.get::<_, i64>(7)?,
+                    "dry_run": r.get::<_, i64>(8)? != 0,
+                    "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
+                }))
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+}

@@ -1,0 +1,7 @@
+# Optional override to build the image on this machine instead of pulling it:
+#   podman compose -f compose.yaml -f compose.build.yaml up -d --build
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+services:
+  navi-broadcast:
+    image: navi-broadcast:local
+    build: .

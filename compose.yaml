@@ -1,0 +1,18 @@
+services:
+  navi-broadcast:
+    # Built and published by .github/workflows/container.yml on every push to main.
+    image: ghcr.io/alecmccutcheon/navi-broadcast:latest
+    container_name: navi-broadcast
+    ports:
+      - "4533:4533"
+    volumes:
+      # One host folder holds all app data (settings, tokens, map, library cache).
+      - ${APP_DATA_FOLDER:-./data}:/data:Z
+      - ${MUSIC_FOLDER:-./music}:/music:Z
+    environment:
+      NAVI_SYNC_INTERVAL_SECONDS: ${NAVI_SYNC_INTERVAL_SECONDS:-3600}
+      NAVI_DOWNLOAD_QUALITY: ${NAVI_DOWNLOAD_QUALITY:-orig}
+      NAVI_DOWNTIFY_URL: ${NAVI_DOWNTIFY_URL:-}
+      IBROADCAST_CLIENT_ID: ${IBROADCAST_CLIENT_ID:-}
+      IBROADCAST_CLIENT_SECRET: ${IBROADCAST_CLIENT_SECRET:-}
+    restart: unless-stopped

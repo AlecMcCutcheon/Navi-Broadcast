@@ -1,0 +1,838 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    status: null,
+    preview: null,
+    flowId: null,
+    flowTimer: null,
+    statusTimer: null,
+    previewTimer: null,
+    statusLoadedOnce: false,
+    lastSyncRun: null,
+    lastPreviewAt: 0,
+    inputsDirty: false,
+    settingsDirty: false,
+    dryBusy: false,
+    twoWayBusy: false,
+    libraryData: null,
+    downUrlDirty: false,
+    scanBusy: false,
+    recheckBusy: false,
+    downBusy: false,
+  };
+
+  const esc = (value) => String(value == null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+  async function api(path, options = {}) {
+    const opts = { credentials: "same-origin", headers: {}, ...options };
+    if (opts.body !== undefined && typeof opts.body !== "string") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, opts);
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (!res.ok) {
+      const message = (data && data.error) || `Request failed (${res.status})`;
+      const err = new Error(message);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function show(view) {
+    for (const id of ["setup-view", "login-view", "app-view"]) {
+      $(id).classList.toggle("hidden", id !== view);
+    }
+  }
+
+  function showError(id, message) {
+    const el = $(id);
+    if (!message) { el.classList.add("hidden"); el.textContent = ""; return; }
+    el.textContent = message;
+    el.classList.remove("hidden");
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    return date.toLocaleString();
+  }
+
+  function fmtDuration(seconds) {
+    const s = Math.max(0, Math.round(Number(seconds) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm ? `${h}h ${rm}m` : `${h}h`;
+  }
+
+  async function copyText(text, button) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        document.body.removeChild(area);
+      }
+      if (button) {
+        const old = button.textContent;
+        button.textContent = "Copied";
+        setTimeout(() => { button.textContent = old; }, 1200);
+      }
+    } catch (_) {
+      if (button) {
+        const old = button.textContent;
+        button.textContent = "Copy failed";
+        setTimeout(() => { button.textContent = old; }, 1500);
+      }
+    }
+  }
+
+  // -- Boot -----------------------------------------------------------------
+
+  async function boot() {
+    try {
+      const session = await api("/api/session");
+      if (session.needs_setup) { show("setup-view"); $("setup-token").focus(); return; }
+      if (!session.authenticated) { show("login-view"); $("login-username").focus(); return; }
+      await enterApp();
+    } catch (err) {
+      show("login-view");
+      showError("login-error", err.message);
+    }
+  }
+
+  async function enterApp() {
+    show("app-view");
+    state.statusLoadedOnce = false;
+    state.settingsDirty = false;
+    await refreshStatus();
+    await refreshPreview();
+    await refreshLibrary();
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    state.statusTimer = setInterval(() => { refreshStatus().catch(() => {}); }, 3000);
+    if (state.previewTimer) clearInterval(state.previewTimer);
+    state.previewTimer = setInterval(() => {
+      if (document.visibilityState === "visible") refreshPreview().catch(() => {});
+    }, 12000);
+    if (state.libraryTimer) clearInterval(state.libraryTimer);
+    state.libraryTimer = setInterval(() => {
+      if (document.visibilityState === "visible" && !state.libraryLoading) refreshLibrary().catch(() => {});
+    }, 15000);
+  }
+
+  function stopTimers() {
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    if (state.previewTimer) clearInterval(state.previewTimer);
+    if (state.libraryTimer) clearInterval(state.libraryTimer);
+    if (state.flowTimer) clearInterval(state.flowTimer);
+    state.statusTimer = state.previewTimer = state.libraryTimer = state.flowTimer = null;
+  }
+
+  // -- Setup / login / logout ------------------------------------------------
+
+  $("setup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showError("setup-error", "");
+    const token = $("setup-token").value.trim();
+    const username = $("setup-username").value.trim();
+    const password = $("setup-password").value;
+    const password2 = $("setup-password2").value;
+    if (password.length < 8) { showError("setup-error", "Password must be at least 8 characters."); return; }
+    if (password !== password2) { showError("setup-error", "Passwords do not match."); return; }
+    try {
+      await api("/api/setup", { method: "POST", body: { token, username, password } });
+      await enterApp();
+    } catch (err) {
+      showError("setup-error", err.message);
+    }
+  });
+
+  $("login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showError("login-error", "");
+    try {
+      await api("/api/login", {
+        method: "POST",
+        body: { username: $("login-username").value.trim(), password: $("login-password").value },
+      });
+      $("login-password").value = "";
+      await enterApp();
+    } catch (err) {
+      showError("login-error", err.message);
+    }
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+    stopTimers();
+    show("login-view");
+  });
+
+  // -- Status ---------------------------------------------------------------
+
+  async function refreshStatus() {
+    let data;
+    try {
+      data = await api("/api/status");
+    } catch (err) {
+      if (err.status === 401) {
+        stopTimers();
+        show("login-view");
+      }
+      throw err;
+    }
+    state.status = data;
+    renderStatus(data);
+  }
+
+  function renderStatus(data) {
+    $("who").textContent = data.username + (data.auth_via_api_key ? " (API key)" : "");
+    $("server-version").textContent = "Navi-Broadcast " + (data.server.version || "");
+    const lib = data.library || {};
+    $("stat-tracks").textContent = lib.tracks ?? "-";
+    $("stat-albums").textContent = lib.albums ?? "-";
+    $("stat-artists").textContent = lib.artists ?? "-";
+    $("stat-playlists").textContent = lib.playlists ?? "-";
+    $("stat-library-time").textContent = lib.updated_at ? fmtTime(lib.updated_at) : "never";
+
+    const ib = data.ibroadcast || {};
+    $("ib-disconnected").classList.toggle("hidden", ib.connected || !!state.flowId);
+    $("ib-connecting").classList.toggle("hidden", !state.flowId);
+    $("ib-connected").classList.toggle("hidden", !ib.connected);
+    if (ib.client_id && !state.inputsDirty) {
+      $("ib-client-id").value = ib.client_id;
+    }
+    if (ib.connected) {
+      $("ib-user-line").textContent = ib.user_id ? `iBroadcast user ${ib.user_id}` : "Token saved";
+      $("ib-expires").textContent = ib.token_expires_at ? fmtTime(ib.token_expires_at) : "-";
+      $("ib-library-time").textContent = lib.updated_at ? fmtTime(lib.updated_at) : "not loaded yet";
+      const libError = lib.last_error || "-";
+      $("ib-library-error").textContent = libError;
+    }
+
+    // Subsonic card
+    $("subsonic-url").textContent = window.location.origin;
+    $("subsonic-user").textContent = (data.subsonic && data.subsonic.username) || data.username || "admin";
+
+    // API key
+    $("api-key").textContent = data.api_key || "(not generated)";
+
+    // Sync settings + state
+    const sync = data.sync || {};
+    if (!state.settingsDirty && document.activeElement !== $("sync-interval") && document.activeElement !== $("sync-quality")) {
+      $("sync-interval").value = sync.interval_seconds ?? 3600;
+      $("sync-quality").value = sync.quality || "orig";
+    }
+    $("music-dir").textContent = sync.music_dir || "/music";
+    $("data-dir").textContent = (data.server && data.server.data_dir) || "/data";
+    const phase = $("sync-phase");
+    phase.textContent = sync.running ? (sync.phase || "running") : "idle";
+    phase.className = "badge" + (sync.running ? " warn" : (sync.last_result && sync.last_result.indexOf("failed") === 0 ? " bad" : (sync.last_error ? " bad" : "")));
+    const total = sync.total || 0;
+    const processed = sync.processed || 0;
+    const pct = sync.running && total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+    $("sync-bar").style.width = (sync.running ? (total > 0 ? pct : 15) : 0) + "%";
+    $("sync-msg").textContent = "";
+    if (sync.running) {
+      $("sync-summary").textContent = total > 0 ? `${processed}/${total} tracks` : "working…";
+    } else {
+      $("sync-summary").textContent = "";
+    }
+    const bits = [];
+    if (sync.last_result) bits.push(`Last result: ${sync.last_result}`);
+    if (sync.downloaded) bits.push(`${sync.downloaded} downloaded`);
+    if (sync.skipped) bits.push(`${sync.skipped} skipped`);
+    if (sync.failed) bits.push(`${sync.failed} failed`);
+    if (sync.metadata_updated) bits.push(`${sync.metadata_updated} metadata updated`);
+    if (sync.audio_replaced) bits.push(`${sync.audio_replaced} audio replaced`);
+    if (sync.artwork_updated) bits.push(`${sync.artwork_updated} cover updated`);
+    if (sync.update_failed) bits.push(`${sync.update_failed} change(s) failed`);
+    if (sync.last_run) bits.push(fmtTime(sync.last_run));
+    if (sync.last_error) bits.push(`Error: ${sync.last_error}`);
+    $("sync-last").textContent = bits.length ? bits.join(" · ") : "No sync has run yet.";
+    const logs = data.logs || [];
+    const pre = $("sync-logs");
+    const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = logs.length ? logs.join("\n") : "No log lines yet.";
+    if (stick) pre.scrollTop = pre.scrollHeight;
+
+    // What-if toggle + preview refresh when a sync finishes
+    const dry = !!sync.dry_run;
+    if (!state.dryBusy) $("dry-run-toggle").checked = dry;
+    $("dry-run-note").textContent = dry
+      ? "What-if mode is ON: Sync now only lists what it would download and which repair, tag or cover changes it would send. Downtify stream requests are blocked, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
+      : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes to iBroadcast, and Downtify playlist syncs change iBroadcast playlists for real. The previews below are read-only in both modes.";
+    // Repair/tag sync toggle
+    const twoWay = sync.two_way_sync !== false;
+    if (!state.twoWayBusy) $("two-way-toggle").checked = twoWay;
+    $("two-way-note").textContent = twoWay
+      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs. What-if mode lists them without sending."
+      : "Repair & tag sync is OFF: local repairs and tag edits stay local. Downloads from iBroadcast still continue.";
+    // Setup checklist and status view gating
+    $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
+    $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
+    renderSetup(data.setup, data);
+    if (state.lastSyncRun !== null && state.lastSyncRun !== sync.last_run && !sync.running) {
+      refreshPreview().catch(() => {});
+      refreshLibrary().catch(() => {});
+    }
+    state.lastSyncRun = sync.last_run || "";
+  }
+
+  // -- Setup checklist -------------------------------------------------------
+
+  function renderSetup(setup, data) {
+    if (!setup) return;
+    const steps = setup.steps || [];
+    $("checklist-steps").innerHTML = steps.map((s) => `
+      <li class="check-step ${s.done ? "done" : ""}">
+        <span class="mark">${s.done ? "✓" : "•"}</span>
+        <div><div class="check-step-title">${esc(s.title)}</div><div class="check-step-detail muted small">${esc(s.detail)}</div></div>
+      </li>`).join("");
+    const next = setup.next_step;
+    const badge = $("checklist-next");
+    if (next === "done") {
+      badge.textContent = "All steps done";
+      badge.className = "badge ok";
+    } else {
+      const idx = steps.findIndex((s) => s.id === next);
+      badge.textContent = `Next: step ${idx >= 0 ? idx + 1 : 1}`;
+      badge.className = "badge warn";
+    }
+    const d = setup.downtify || {};
+    if (d.url && !state.downUrlDirty && document.activeElement !== $("downtify-url") && !$("downtify-url").value) {
+      $("downtify-url").value = d.url;
+    }
+    if (d.username && !state.downUrlDirty && document.activeElement !== $("downtify-username") && !$("downtify-username").value) {
+      $("downtify-username").value = d.username;
+    }
+    $("downtify-disconnect").classList.toggle("hidden", !d.connected);
+    let downStatus = "Not connected.";
+    if (d.connected) {
+      downStatus = `Connected to ${d.url}${d.username ? " as " + d.username : " (no login)"} · ${d.tracks} track(s) · ${d.linked} linked`;
+      if (d.last_error) downStatus += ` · Last error: ${d.last_error}`;
+    } else if (d.url) {
+      downStatus = `Not connected. Saved URL: ${d.url}`;
+    }
+    $("downtify-status").textContent = downStatus;
+    const fc = setup.folder_check;
+    const fcEl = $("folder-check");
+    if (fc) {
+      fcEl.textContent = fc.detail || "";
+      fcEl.className = fc.ok ? (fc.warning ? "warn-text small" : "muted small") : "error";
+    } else {
+      fcEl.textContent = "Music folder check: not run yet. Connect Downtify and run Scan & link.";
+      fcEl.className = "muted small";
+    }
+    const both = !!(d.connected && data && data.ibroadcast && data.ibroadcast.connected);
+    $("scan-link-btn").disabled = !both || state.scanBusy;
+    $("scan-link-btn").title = both ? "" : "Finish steps 1 and 2 first.";
+    const linked = both && !!setup.link;
+    $("recheck-btn").disabled = !linked || state.recheckBusy;
+    $("recheck-btn").title = linked ? "" : "Run Scan & link first.";
+    const canEnable = !!setup.ready_to_enable_download;
+    const enabled = !!setup.download_sync_enabled;
+    const toggle = $("download-sync-toggle");
+    if (!state.downBusy) toggle.checked = enabled;
+    toggle.disabled = !enabled && !canEnable;
+    if (enabled && setup.ready_for_sync) {
+      $("download-sync-msg").textContent = "Download sync is ON. Sync now and the timer can download new iBroadcast songs.";
+    } else if (enabled) {
+      $("download-sync-msg").textContent = "Checklist is not complete. Run Scan & link, then Recheck. Sync is paused.";
+    } else if (canEnable) {
+      $("download-sync-msg").textContent = "Ready. Turn this on to allow downloads from iBroadcast.";
+    } else {
+      $("download-sync-msg").textContent = "Locked until steps 1 to 4 are done.";
+    }
+  }
+
+  // -- Library status --------------------------------------------------------
+
+  async function refreshLibrary() {
+    if (!state.status) return;
+    state.libraryLoading = true;
+    try {
+      const data = await api("/api/library/status");
+      state.libraryData = data;
+      renderLibrary();
+    } catch (err) {
+      if (err.status === 401) return;
+    } finally {
+      state.libraryLoading = false;
+    }
+  }
+
+  function renderLibrary() {
+    const data = state.libraryData;
+    if (!data) return;
+    const st = data.status || {};
+    const sum = st.summary || {};
+    const notes = st.notes || [];
+    $("library-notes").innerHTML = notes.map((n) => `<div>${esc(n)}</div>`).join("");
+    const chips = [
+      ["Songs listed", sum.total ?? 0],
+      ["In Downtify", sum.downtify_tracks ?? 0],
+      ["In iBroadcast", sum.ibroadcast_tracks ?? 0],
+      ["Linked in map", sum.linked ?? 0],
+      ["Synced", sum.synced ?? 0],
+      ["Changed locally", sum.changed ?? 0],
+      ["Missing file", sum.missing_file ?? 0],
+      ["Only in Downtify", sum.only_downtify ?? 0],
+      ["Only in iBroadcast", sum.only_ibroadcast ?? 0],
+    ];
+    if (sum.ibroadcast_missing) chips.push(["iBroadcast song gone", sum.ibroadcast_missing]);
+    $("library-summary").innerHTML = chips.map(([label, value]) =>
+      `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+    const filter = $("library-filter").value;
+    const q = $("library-search").value.trim().toLowerCase();
+    const items = (st.items || []).filter((it) => {
+      if (filter !== "all" && it.status !== filter) return false;
+      if (!q) return true;
+      return [it.title, it.artist, it.album, it.downtify_id, it.ibroadcast_id, it.file]
+        .some((v) => String(v || "").toLowerCase().includes(q));
+    });
+    const shown = items.slice(0, 200);
+    $("library-count").textContent = items.length
+      ? `Showing ${shown.length} of ${items.length} song(s).` + (items.length > shown.length ? " Use search or the filter to narrow the list." : "")
+      : "No songs match this view.";
+    const tagClass = (status) => status === "synced" ? "skip"
+      : (status === "changed" || status === "missing_file" || status === "ibroadcast_missing") ? "warn" : "new";
+    $("library-list").innerHTML = shown.length ? shown.map((it) => `
+      <div class="item">
+        <div class="item-main">
+          <div class="item-title">${esc(it.title || "(no title)")} <span class="muted small">— ${esc(it.artist || "unknown artist")}${it.album ? " · " + esc(it.album) : ""}</span></div>
+          <div class="item-sub">File: ${it.file ? `<code>${esc(it.file)}</code>` : "(no local file yet)"}</div>
+          <div class="item-sub lib-ids">Downtify: ${esc(it.downtify_id || "-")} · iBroadcast: ${esc(it.ibroadcast_id || "-")}${it.downtify_file && it.downtify_file !== it.file ? " · Downtify file: " + esc(it.downtify_file) : ""}</div>
+        </div>
+        <span class="item-tag ${tagClass(it.status)}">${esc(it.status_text || it.status)}</span>
+      </div>`).join("") : `<div class="empty">No songs to show yet.</div>`;
+  }
+
+  // -- iBroadcast OAuth device flow -------------------------------------------
+
+  function stopFlowPolling() {
+    if (state.flowTimer) clearInterval(state.flowTimer);
+    state.flowTimer = null;
+  }
+
+  async function pollFlow() {
+    if (!state.flowId) return;
+    try {
+      const data = await api(`/api/ibroadcast/device/status?flow_id=${encodeURIComponent(state.flowId)}`);
+      if (data.state === "authorized") {
+        stopFlowPolling();
+        state.flowId = null;
+        await refreshStatus();
+        await refreshPreview();
+        return;
+      }
+      if (data.state === "expired" || data.state === "error") {
+        stopFlowPolling();
+        $("ib-wait").textContent = (data.error || "The connection attempt ended.") + " Press \"Start again\".";
+        $("ib-wait").className = "error";
+        $("ib-cancel").textContent = "Start again";
+        state.flowId = null;
+        return;
+      }
+    } catch (err) {
+      stopFlowPolling();
+      state.flowId = null;
+      await refreshStatus().catch(() => {});
+      showError("ib-error", err.message);
+    }
+  }
+
+  $("ib-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showError("ib-error", "");
+    const clientId = $("ib-client-id").value.trim();
+    const clientSecret = $("ib-client-secret").value.trim();
+    try {
+      const data = await api("/api/ibroadcast/device/start", { method: "POST", body: { client_id: clientId, client_secret: clientSecret } });
+      state.inputsDirty = false;
+      state.flowId = data.flow_id;
+      $("ib-user-code").textContent = data.user_code;
+      const link = $("ib-verify-link");
+      link.href = data.verification_uri_complete || data.verification_uri;
+      link.textContent = "the iBroadcast approval page";
+      $("ib-wait").textContent = `Waiting for approval… (open the link and approve the app)` + (data.expires_in ? ` Code expires in ${fmtDuration(data.expires_in)}.` : "");
+      $("ib-wait").className = "muted";
+      $("ib-cancel").textContent = "Cancel";
+      await refreshStatus();
+      stopFlowPolling();
+      state.flowTimer = setInterval(() => { pollFlow(); }, Math.max(2000, (data.interval || 5) * 1000));
+    } catch (err) {
+      showError("ib-error", err.message);
+    }
+  });
+
+  $("ib-cancel").addEventListener("click", async () => {
+    stopFlowPolling();
+    state.flowId = null;
+    $("ib-wait").textContent = "Waiting for approval…";
+    $("ib-wait").className = "muted";
+    await refreshStatus().catch(() => {});
+  });
+
+  $("ib-disconnect").addEventListener("click", async () => {
+    if (!confirm("Disconnect the iBroadcast account? Downloaded files and API keys stay as they are.")) return;
+    try {
+      await api("/api/ibroadcast/disconnect", { method: "POST" });
+      await refreshStatus();
+      await refreshPreview();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  // -- Settings, sync, API key -------------------------------------------------
+
+  $("sync-interval").addEventListener("input", () => { state.settingsDirty = true; });
+  $("sync-quality").addEventListener("change", () => { state.settingsDirty = true; });
+
+  $("sync-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const interval = Number($("sync-interval").value);
+    const quality = $("sync-quality").value;
+    try {
+      await api("/api/settings", { method: "POST", body: { sync_interval_seconds: interval, download_quality: quality } });
+      state.settingsDirty = false;
+      $("sync-msg").textContent = "Saved.";
+      setTimeout(() => { if ($("sync-msg").textContent === "Saved.") $("sync-msg").textContent = ""; }, 2500);
+      await refreshStatus();
+    } catch (err) {
+      $("sync-msg").textContent = err.message;
+    }
+  });
+
+  $("sync-now").addEventListener("click", async () => {
+    try {
+      await api("/api/sync/now", { method: "POST" });
+      $("sync-msg").textContent = "Sync queued.";
+      setTimeout(() => { if ($("sync-msg").textContent === "Sync queued.") $("sync-msg").textContent = ""; }, 2500);
+      await refreshStatus();
+    } catch (err) {
+      $("sync-msg").textContent = err.message;
+    }
+  });
+
+  $("rotate-key").addEventListener("click", async () => {
+    if (!confirm("Rotate the API key? The old key stops working at once.")) return;
+    try {
+      const data = await api("/api/apikey/rotate", { method: "POST" });
+      $("api-key").textContent = data.api_key;
+      $("key-msg").textContent = "Key rotated. Copy the new key now.";
+      await refreshStatus();
+    } catch (err) {
+      $("key-msg").textContent = err.message;
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest(".copy");
+    if (!button) return;
+    const target = $(button.dataset.copy);
+    if (target) copyText(target.textContent.trim(), button);
+  });
+
+  // -- What-if preview ---------------------------------------------------------
+
+  $("dry-run-toggle").addEventListener("change", async (event) => {
+    const wanted = event.target.checked;
+    state.dryBusy = true;
+    try {
+      await api("/api/settings", { method: "POST", body: { dry_run: wanted } });
+      state.dryBusy = false;
+      await refreshStatus();
+      await refreshPreview();
+    } catch (err) {
+      state.dryBusy = false;
+      alert(err.message);
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("two-way-toggle").addEventListener("change", async (event) => {
+    const wanted = event.target.checked;
+    state.twoWayBusy = true;
+    try {
+      await api("/api/settings", { method: "POST", body: { two_way_sync: wanted } });
+      state.twoWayBusy = false;
+      await refreshStatus();
+      await refreshPreview();
+    } catch (err) {
+      state.twoWayBusy = false;
+      alert(err.message);
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("preview-refresh").addEventListener("click", () => { refreshPreview().catch(() => {}); });
+
+  async function refreshPreview() {
+    if (!state.status || !state.status.ibroadcast.connected) {
+      renderPreview({
+        dry_run: state.status ? state.status.sync.dry_run : false,
+        connected: false,
+        plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, items: [] },
+        updates: { enabled: false, scanned: 0, unchanged: 0, missing: 0, items: [] },
+        mirror_events: (state.status && state.status.mirror && state.status.mirror.events) || [],
+      });
+      return;
+    }
+    try {
+      const data = await api("/api/preview");
+      renderPreview(data);
+    } catch (err) {
+      if (err.status === 401) return;
+    }
+  }
+
+  function renderPreview(data) {
+    state.preview = data;
+    const plan = data.plan || { items: [], total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0 };
+    const items = plan.items || [];
+    const toDownload = items.filter((i) => i.action === "download");
+    const skipped = items.filter((i) => i.action === "skip");
+    const chips = [
+      ["Total in iBroadcast", plan.total ?? 0],
+      ["Would download", plan.to_download ?? toDownload.length],
+      ["Already in folder", plan.already_present ?? skipped.length],
+      ["Duplicates skipped", plan.duplicates_skipped ?? 0],
+    ];
+    $("plan-summary").innerHTML = chips.map(([label, value]) =>
+      `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+    $("dup-count").textContent = `${plan.duplicates_skipped ?? 0} duplicate${(plan.duplicates_skipped ?? 0) === 1 ? "" : "s"}`;
+
+    const dl = $("plan-download-list");
+    if (!data.connected) {
+      dl.innerHTML = `<div class="empty">Connect your iBroadcast account to preview downloads.</div>`;
+    } else if (!toDownload.length) {
+      dl.innerHTML = `<div class="empty">Nothing new to download. Everything in iBroadcast is already in the folder.</div>`;
+    } else {
+      dl.innerHTML = toDownload.slice(0, 400).map((item) => `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">${esc(item.artist)} — ${esc(item.title)}</div>
+            <div class="item-sub">${esc(item.album)} · ${esc(item.target)}</div>
+          </div>
+          <span class="item-tag new">new</span>
+        </div>`).join("") + (toDownload.length > 400 ? `<div class="empty">…and ${toDownload.length - 400} more</div>` : "");
+    }
+
+    const sk = $("plan-skip-list");
+    if (!skipped.length) {
+      sk.innerHTML = `<div class="empty">No songs are skipped yet.</div>`;
+    } else {
+      sk.innerHTML = skipped.slice(0, 400).map((item) => {
+        const tag = item.reason === "already_in_folder" ? "in folder" : "downloaded";
+        const sub = item.reason === "already_in_folder"
+          ? `Matches existing file: ${item.matched_file || item.target}`
+          : `Already downloaded: ${item.target}`;
+        return `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">${esc(item.artist)} — ${esc(item.title)}</div>
+            <div class="item-sub">${esc(sub)}</div>
+          </div>
+          <span class="item-tag skip">${esc(tag)}</span>
+        </div>`;
+      }).join("") + (skipped.length > 400 ? `<div class="empty">…and ${skipped.length - 400} more</div>` : "");
+    }
+
+    const updates = data.updates || { enabled: data.two_way_sync !== false, scanned: 0, items: [] };
+    const updateItems = updates.items || [];
+    $("update-count").textContent = `${updateItems.length} change${updateItems.length === 1 ? "" : "s"}`;
+    const ul = $("update-list");
+    if (!updates.enabled) {
+      ul.innerHTML = `<div class="empty">Repair &amp; tag sync is off. Turn it on to send local repairs and tag edits to iBroadcast.</div>`;
+    } else if (!updateItems.length) {
+      ul.innerHTML = `<div class="empty">No repairs or tag changes to send. ${updates.scanned ? esc(updates.scanned) + " mapped song(s) checked." : "Songs get mapped when they are downloaded or matched to files already in the folder (a real sync registers new matches)."}</div>`;
+    } else {
+      ul.innerHTML = updateItems.slice(0, 200).map((item) => {
+        const tag = item.action === "replace_audio" ? "replace audio" : (item.action === "artwork" ? "cover" : "tags");
+        const sub = item.action === "replace_audio"
+          ? `${item.detail}${item.fields && item.fields.length ? " · tags: " + item.fields.join(", ") : ""} · ${item.relpath}`
+          : `${item.detail} · ${item.relpath}`;
+        return `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">${esc(item.artist)} — ${esc(item.title)}</div>
+            <div class="item-sub">${esc(sub)}</div>
+          </div>
+          <span class="item-tag new">${esc(tag)}</span>
+        </div>`;
+      }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
+    }
+
+    const ml = $("mirror-list");
+    const events = data.mirror_events || [];
+    if (!events.length) {
+      ml.innerHTML = `<div class="empty">No playlist sync from Downtify yet. When Downtify's Navidrome integration creates or updates a playlist, it appears here with the tracks it matched to iBroadcast.</div>`;
+    } else {
+      ml.innerHTML = events.map((event) => {
+        const detail = (event.detail && typeof event.detail === "object" && !Array.isArray(event.detail)) ? event.detail : {};
+        const details = Array.isArray(event.detail) ? event.detail : (detail.added || []);
+        const tracks = (details || []).slice(0, 8).map((t) => `${t.artist ? t.artist + " — " : ""}${t.title || t.id}`).join(", ");
+        const more = (details || []).length > 8 ? ` …+${details.length - 8} more` : "";
+        const tagClass = event.dry_run ? "skip" : "new";
+        const tagText = event.dry_run ? "what-if" : "live";
+        const isFolder = detail.kind === "folder" || event.action === "folder_created" || event.action === "would_create_folder";
+        const actionText = event.action === "folder_created" ? "created folder" : event.action === "would_create_folder" ? "would create folder" : event.action.replace(/_/g, " ");
+        const folderNote = detail.folder ? ` · folder “${esc(detail.folder)}”` : "";
+        return `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">${esc(actionText)} “${esc(event.playlist_name || "(unnamed)")}”${isFolder ? "" : folderNote}</div>
+            <div class="item-sub">${isFolder ? "iBroadcast playlist folder" : esc(event.track_count) + " track(s) · " + esc(event.matched) + " matched · " + esc(event.unmatched) + " unmatched" + (tracks ? " · " + esc(tracks + more) : "")}</div>
+            <div class="item-sub">${esc(fmtTime(event.ts))} · ${isFolder ? "folder" : "playlist"} id ${esc(event.playlist_id || "-")}</div>
+          </div>
+          <span class="item-tag ${tagClass}">${tagText}</span>
+        </div>`;
+      }).join("");
+    }
+  }
+
+  // -- Downtify connect, scan/link, recheck, download switch -------------------
+
+  for (const id of ["downtify-url", "downtify-username"]) {
+    $(id).addEventListener("input", () => { state.downUrlDirty = true; });
+  }
+
+  $("downtify-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showError("downtify-error", "");
+    const body = {
+      url: $("downtify-url").value.trim(),
+      username: $("downtify-username").value.trim(),
+      password: $("downtify-password").value,
+      token: $("downtify-token").value.trim(),
+    };
+    try {
+      const data = await api("/api/downtify/connect", { method: "POST", body });
+      $("downtify-password").value = "";
+      $("downtify-token").value = "";
+      state.downUrlDirty = false;
+      $("scan-link-msg").textContent = `Downtify library read: ${data.tracks} track(s).`;
+      await refreshStatus();
+      await refreshLibrary();
+      await refreshPreview();
+    } catch (err) {
+      showError("downtify-error", err.message);
+    }
+  });
+
+  $("downtify-disconnect").addEventListener("click", async () => {
+    if (!confirm("Disconnect Downtify? Track IDs are removed from the map and the checklist starts over.")) return;
+    try {
+      await api("/api/downtify/disconnect", { method: "POST" });
+      state.downUrlDirty = false;
+      $("scan-link-msg").textContent = "";
+      $("recheck-msg").textContent = "";
+      await refreshStatus();
+      await refreshLibrary();
+    } catch (err) {
+      showError("downtify-error", err.message);
+    }
+  });
+
+  $("scan-link-btn").addEventListener("click", async () => {
+    state.scanBusy = true;
+    $("scan-link-btn").disabled = true;
+    $("scan-link-msg").textContent = "Scanning both libraries and linking the map…";
+    try {
+      const data = await api("/api/library/scan-link", { method: "POST" });
+      const r = data.report || {};
+      $("scan-link-msg").textContent = `Linked ${r.linked} of ${r.downtify_tracks} Downtify track(s) (${r.new_links} new). ${r.only_downtify} only in Downtify. ${r.moved} moved file(s).`;
+      $("recheck-msg").textContent = "Now run the sync check (step 4).";
+      state.scanBusy = false;
+      await refreshStatus();
+      await refreshLibrary();
+      await refreshPreview();
+    } catch (err) {
+      state.scanBusy = false;
+      $("scan-link-msg").textContent = err.message;
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("recheck-btn").addEventListener("click", async () => {
+    state.recheckBusy = true;
+    $("recheck-btn").disabled = true;
+    $("recheck-msg").textContent = "Checking both libraries…";
+    try {
+      const data = await api("/api/library/recheck", { method: "POST" });
+      const r = data.report || {};
+      $("recheck-msg").textContent = `Checked: ${r.downtify_tracks} in Downtify, ${r.ibroadcast_tracks} in iBroadcast, ${r.linked} linked, ${r.synced} synced.`;
+      state.recheckBusy = false;
+      await refreshStatus();
+      await refreshLibrary();
+    } catch (err) {
+      state.recheckBusy = false;
+      $("recheck-msg").textContent = err.message;
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("download-sync-toggle").addEventListener("change", async (event) => {
+    const wanted = event.target.checked;
+    state.downBusy = true;
+    try {
+      await api("/api/settings", { method: "POST", body: { download_sync_enabled: wanted } });
+      state.downBusy = false;
+      await refreshStatus();
+      await refreshLibrary();
+    } catch (err) {
+      state.downBusy = false;
+      alert(err.message);
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("mirror-folders-btn").addEventListener("click", async () => {
+    const btn = $("mirror-folders-btn");
+    btn.disabled = true;
+    $("mirror-msg").textContent = "Syncing playlist folders…";
+    try {
+      const data = await api("/api/mirror/folders", { method: "POST" });
+      const r = data.report || {};
+      const dry = !!data.dry_run;
+      let msg = dry
+        ? `What-if preview: ${r.users ?? 0} Downtify user(s), ${r.folders_created ?? 0} folder(s) to create, ${r.playlists_filed ?? 0} playlist(s) to file, ${r.playlists_moved ?? 0} to move.`
+        : `Done: ${r.users ?? 0} Downtify user(s), ${r.folders_created ?? 0} folder(s) created, ${r.playlists_filed ?? 0} playlist(s) filed, ${r.playlists_moved ?? 0} moved.`;
+      if (r.errors && r.errors.length) msg += ` ${r.errors.length} error(s): ${r.errors[0]}`;
+      $("mirror-msg").textContent = msg;
+      await refreshStatus();
+      await refreshPreview();
+    } catch (err) {
+      $("mirror-msg").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("library-refresh").addEventListener("click", () => { refreshLibrary().catch(() => {}); });
+  $("library-filter").addEventListener("change", renderLibrary);
+  $("library-search").addEventListener("input", renderLibrary);
+
+  // Track edits on the iBroadcast form so status polling does not overwrite typing.
+  $("ib-client-id").addEventListener("input", () => { state.inputsDirty = true; });
+
+  boot();
+})();

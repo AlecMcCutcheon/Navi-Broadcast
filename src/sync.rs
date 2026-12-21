@@ -1,0 +1,2256 @@
+use crate::app::AppState;
+use crate::downtify::{DwnSnapshot, DwnTrack};
+use crate::library::Library;
+use crate::setup::{LinkReport, RecheckReport};
+use crate::store::{AudioProps, DownloadRow, LocalMeta, RemoteMeta, SyncMapRow, TrackMeta};
+use crate::util::{
+    duration_close, is_audio_path, norm_text, now_iso, now_iso_ms, now_unix, val_f64, val_i64, val_id, val_str,
+    val_truthy,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use lofty::config::WriteOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::PictureType;
+use lofty::tag::{Accessor, ItemKey, Tag, TagType};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+use walkdir::WalkDir;
+
+const LOG_LIMIT: usize = 300;
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct SyncStatus {
+    pub running: bool,
+    pub queued: bool,
+    pub phase: String,
+    pub processed: usize,
+    pub total: usize,
+    pub downloaded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub metadata_updated: usize,
+    pub audio_replaced: usize,
+    pub artwork_updated: usize,
+    pub update_failed: usize,
+    pub last_run: Option<String>,
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+    pub dry_run: bool,
+}
+
+pub struct SyncManager {
+    status: Mutex<SyncStatus>,
+    logs: Mutex<VecDeque<String>>,
+    notify: Notify,
+    pending: AtomicBool,
+    running_flag: AtomicBool,
+    last_finish_unix: Mutex<Option<i64>>,
+}
+
+impl SyncManager {
+    pub fn new() -> Self {
+        Self {
+            status: Mutex::new(SyncStatus { phase: "idle".to_string(), ..Default::default() }),
+            logs: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            pending: AtomicBool::new(false),
+            running_flag: AtomicBool::new(false),
+            last_finish_unix: Mutex::new(None),
+        }
+    }
+
+    pub fn log(&self, message: impl AsRef<str>) {
+        let line = format!("{} {}", now_iso(), message.as_ref());
+        println!("{line}");
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        logs.push_back(line);
+        while logs.len() > LOG_LIMIT {
+            logs.pop_front();
+        }
+    }
+
+    pub fn logs(&self, limit: usize) -> Vec<String> {
+        let logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        let skip = logs.len().saturating_sub(limit);
+        logs.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn update<F: FnOnce(&mut SyncStatus)>(&self, f: F) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut status);
+    }
+}
+
+fn effective_interval(state: &AppState) -> u64 {
+    state
+        .store
+        .get_setting("sync_interval_seconds")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(state.cfg.sync_interval_seconds)
+}
+
+pub fn effective_quality(state: &AppState) -> String {
+    match state.store.get_setting("download_quality").as_deref() {
+        Some("128") => "128".to_string(),
+        Some("orig") => "orig".to_string(),
+        _ => state.cfg.download_quality.clone(),
+    }
+}
+
+pub fn dry_run_enabled(state: &AppState) -> bool {
+    state.store.get_setting("dry_run").as_deref() == Some("true")
+}
+
+/// Ask the worker for a sync. Returns false when iBroadcast is not connected.
+pub fn trigger_sync(state: &Arc<AppState>) -> bool {
+    if !state.ib.connected() {
+        return false;
+    }
+    state
+        .sync
+        .update(|s| s.queued = s.running || s.queued);
+    state.sync.pending.store(true, Ordering::SeqCst);
+    state.sync.notify.notify_one();
+    true
+}
+
+pub fn start_scheduler(state: Arc<AppState>) {
+    // The first automatic sync runs one full interval after startup or after
+    // iBroadcast connects. Connecting never starts a download by itself.
+    *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_unix());
+    tokio::spawn(async move {
+        loop {
+            let _ = tokio::time::timeout(Duration::from_secs(5), state.sync.notify.notified()).await;
+            let manual = state.sync.pending.swap(false, Ordering::SeqCst);
+            let not_ready = crate::setup::download_sync_ready(&state).err();
+            if !state.ib.connected() || not_ready.is_some() {
+                if manual {
+                    state.sync.update(|s| s.queued = false);
+                    if let Some(msg) = not_ready.as_deref() {
+                        state.sync.log(format!("Sync not started: {msg}"));
+                    }
+                }
+                // Keep the interval clock at "now" while sync is not ready, so
+                // the countdown starts when setup is done and download sync is on.
+                *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_unix());
+                continue;
+            }
+            let interval = effective_interval(&state);
+            let due = {
+                let last = *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner());
+                match last {
+                    Some(t) => interval > 0 && now_unix() - t >= interval as i64,
+                    None => false,
+                }
+            };
+            if manual || due {
+                if manual {
+                    state.sync.update(|s| s.queued = false);
+                }
+                let trigger = if manual { "manual" } else { "schedule" };
+                run_sync(&state, trigger).await;
+            }
+        }
+    });
+}
+
+pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
+    if state.sync.running_flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        state.sync.update(|s| s.queued = true);
+        state.sync.pending.store(true, Ordering::SeqCst);
+        return false;
+    }
+    let dry = dry_run_enabled(state);
+    state.sync.update(|s| {
+        s.running = true;
+        s.queued = false;
+        s.phase = "starting".to_string();
+        s.processed = 0;
+        s.total = 0;
+        s.downloaded = 0;
+        s.skipped = 0;
+        s.failed = 0;
+        s.metadata_updated = 0;
+        s.audio_replaced = 0;
+        s.artwork_updated = 0;
+        s.update_failed = 0;
+        s.last_error = None;
+        s.dry_run = dry;
+    });
+    state.sync.log(format!("Sync started ({trigger}{})", if dry { ", what-if dry run" } else { "" }));
+    let result = run_sync_inner(state, dry).await;
+    match result {
+        Ok((result_label, last_error)) => {
+            let finished = now_unix();
+            *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner()) = Some(finished);
+            state.sync.update(|s| {
+                s.running = false;
+                s.phase = "idle".to_string();
+                s.last_run = Some(now_iso_ms());
+                s.last_result = Some(result_label.to_string());
+                s.last_error = last_error;
+            });
+        }
+        Err(err) => {
+            // Count the failed run too, so the scheduler waits a full interval
+            // before it tries again instead of retrying every loop tick.
+            *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_unix());
+            state.sync.log(format!("Sync failed: {err}"));
+            state.sync.update(|s| {
+                s.running = false;
+                s.phase = "idle".to_string();
+                s.last_run = Some(now_iso_ms());
+                s.last_result = Some("failed".to_string());
+                s.last_error = Some(err.to_string());
+            });
+        }
+    }
+    state.sync.running_flag.store(false, Ordering::SeqCst);
+    if state.sync.pending.swap(false, Ordering::SeqCst) {
+        state.sync.notify.notify_one();
+    }
+    true
+}
+
+async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Option<String>)> {
+    if !state.ib.connected() {
+        bail!("iBroadcast account is not connected");
+    }
+    if let Err(msg) = crate::setup::download_sync_ready(state) {
+        bail!("{msg}");
+    }
+    state.sync.update(|s| s.phase = "refreshing library".to_string());
+    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.sync.update(|s| s.phase = "reading Downtify library".to_string());
+    // Downtify is required: without its track IDs the sync cannot keep the map correct.
+    let mut dwn_snapshot = crate::downtify::refresh_snapshot(state)
+        .await
+        .context("Downtify library could not be read; sync stopped")?;
+    // Never download into a folder that does not hold the files Downtify lists.
+    folder_guard(state, &dwn_snapshot, "Sync", false).await?;
+    let cleanup_dir = state.cfg.music_dir.clone();
+    let removed = tokio::task::spawn_blocking(move || cleanup_part_files(&cleanup_dir)).await.unwrap_or(0);
+    if removed > 0 {
+        state.sync.log(format!("Removed {removed} leftover partial download(s)"));
+    }
+    let lib = state.library.snapshot();
+    backfill_sync_map(state, &lib).await;
+    let before_linked = state.store.count_linked_downtify();
+    let applied = apply_downtify_map(state, &dwn_snapshot);
+    let link = link_pass(state, &lib, &dwn_snapshot, !dry).await;
+    if applied.moved > 0 {
+        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", applied.moved));
+    }
+    let new_links = state.store.count_linked_downtify().saturating_sub(before_linked);
+    if new_links > 0 {
+        state.sync.log(format!(
+            "Linked {new_links} Downtify track(s) to iBroadcast ({} linked in total, {} only in Downtify)",
+            link.linked, link.only_downtify
+        ));
+    }
+    let plan = compute_plan(state, &lib).await;
+    state.sync.update(|s| {
+        s.total = plan.to_download;
+        s.skipped = plan.already_present;
+    });
+    state.sync.log(format!(
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder ({} duplicate(s) skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.duplicates_skipped
+    ));
+    register_existing_mappings(state, &lib, &plan, dry).await;
+    // Attach Downtify IDs to rows that folder matching just registered.
+    apply_downtify_map(state, &dwn_snapshot);
+    // Finish any audio replacement that stopped halfway in an earlier sync (no second upload).
+    let resumed_audio = if dry { 0 } else { resume_pending_replacements(state).await };
+    let update_plan = compute_update_plan(state, &lib, !dry).await;
+    log_update_summary(state, &update_plan);
+    if dry {
+        for item in plan.items.iter().filter(|i| i.action == "download").take(25) {
+            state.sync.log(format!("Would download: {} - {} -> {}", item.artist, item.title, item.target));
+        }
+        if plan.to_download > 25 {
+            state.sync.log(format!("... and {} more", plan.to_download - 25));
+        }
+        log_update_preview(state, &update_plan);
+        // Preview which iBroadcast playlist folders the mirrored playlists would use.
+        let _ = crate::folders::sync_folders(state, true, None).await;
+        state.sync.update(|s| s.dry_run = true);
+        return Ok(("dry-run".to_string(), None));
+    }
+    state.sync.update(|s| s.phase = "downloading".to_string());
+    let quality = effective_quality(state);
+    let mut last_error: Option<String> = None;
+    let mut stopped_for_dry = false;
+    for item in plan.items.iter().filter(|i| i.action == "download") {
+        if dry_run_enabled(state) {
+            // What-if mode was turned on while this sync was running: stop now.
+            stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+            state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+            break;
+        }
+        let Some(track) = lib.track(&item.track_id) else {
+            state.sync.update(|s| s.processed += 1);
+            continue;
+        };
+        match download_track(state, track, &item.target, &quality).await {
+            Ok(done) => {
+                state.store.set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
+                let mut row = match build_map_row(state, &lib, track, &done.relpath).await {
+                    Some(row) => row,
+                    None => bail!(
+                        "Downloaded {} but its map entry could not be built from the file; sync stopped",
+                        done.relpath
+                    ),
+                };
+                row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
+                if let Err(err) = state.store.set_sync_map(&row) {
+                    bail!(
+                        "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
+                        done.relpath
+                    );
+                }
+                state.sync.update(|s| {
+                    s.processed += 1;
+                    s.downloaded += 1;
+                });
+                state.sync.log(format!("Downloaded: {} ({})", done.relpath, done.quality));
+                // Wait for Downtify to list the new file and save its track ID in the
+                // map before the next song starts.
+                let title = val_str(track, "title");
+                let artist = lib.track_artist(track);
+                let duration = val_f64(track, "length");
+                let dwn_id = match confirm_download_in_downtify(
+                    state,
+                    &mut dwn_snapshot,
+                    &done.relpath,
+                    &title,
+                    &artist,
+                    duration,
+                )
+                .await?
+                {
+                    ConfirmWait::Found(id) => id,
+                    ConfirmWait::DryRun => {
+                        stopped_for_dry = true;
+                        state.sync.update(|s| s.dry_run = true);
+                        state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+                        break;
+                    }
+                };
+                row.downtify_id = dwn_id.clone();
+                row.updated_at = now_iso();
+                if let Err(err) = state.store.set_sync_map(&row) {
+                    bail!(
+                        "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
+                        done.relpath
+                    );
+                }
+                state.sync.log(format!("Downtify confirmed: {} -> {}", done.relpath, dwn_id));
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+                state.sync.update(|s| {
+                    s.processed += 1;
+                    s.failed += 1;
+                });
+                state.sync.log(format!("Failed: {} - {}: {err}", item.artist, item.title));
+            }
+        }
+    }
+    // Attach Downtify IDs to any rows whose file Downtify listed during the
+    // confirmation scans (for example a download stopped early by What-if, or a
+    // file left unconfirmed last time).
+    let after = apply_downtify_map(state, &dwn_snapshot);
+    if after.moved > 0 {
+        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", after.moved));
+    }
+    // File Downtify's mirrored playlists in iBroadcast playlist folders, one
+    // folder per Downtify user. If What-if is on, this only previews.
+    let folder_dry = dry_run_enabled(state);
+    let _ = crate::folders::sync_folders(state, folder_dry, None).await;
+    if folder_dry {
+        stopped_for_dry = true;
+        state.sync.update(|s| s.dry_run = true);
+    }
+    let mut counts = UpdateCounts::default();
+    counts.audio = resumed_audio;
+    let mut update_last_error: Option<String> = None;
+    if update_plan.enabled && !update_plan.items.is_empty() && !stopped_for_dry {
+        state.sync.update(|s| s.phase = "sending changes to iBroadcast".to_string());
+        let outcome = apply_update_plan(state, &update_plan).await;
+        if outcome.stopped_for_dry {
+            stopped_for_dry = true;
+        }
+        counts.metadata += outcome.counts.metadata;
+        counts.artwork += outcome.counts.artwork;
+        counts.audio += outcome.counts.audio;
+        counts.failed += outcome.counts.failed;
+        update_last_error = outcome.last_error;
+    }
+    state.sync.update(|s| {
+        s.metadata_updated = counts.metadata;
+        s.audio_replaced = counts.audio;
+        s.artwork_updated = counts.artwork;
+        s.update_failed = counts.failed;
+    });
+    if let Some(err) = update_last_error {
+        last_error = Some(err);
+    }
+    let status = state.sync.status();
+    let label = if stopped_for_dry {
+        "dry-run"
+    } else if status.failed > 0 || status.update_failed > 0 {
+        "completed with errors"
+    } else {
+        "completed"
+    };
+    let mut summary = format!(
+        "Sync finished: {} downloaded, {} skipped, {} failed",
+        status.downloaded, status.skipped, status.failed
+    );
+    if status.metadata_updated > 0 {
+        summary.push_str(&format!(", {} metadata updated", status.metadata_updated));
+    }
+    if status.audio_replaced > 0 {
+        summary.push_str(&format!(", {} audio replaced", status.audio_replaced));
+    }
+    if status.artwork_updated > 0 {
+        summary.push_str(&format!(", {} cover updated", status.artwork_updated));
+    }
+    if status.update_failed > 0 {
+        summary.push_str(&format!(", {} change(s) failed", status.update_failed));
+    }
+    state.sync.log(summary);
+    Ok((label.to_string(), last_error))
+}
+
+// -- Download plan (also used by the What-if preview) ---------------------
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PlanItem {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: i64,
+    pub target: String,
+    pub action: String,
+    pub reason: String,
+    pub matched_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct Plan {
+    pub connected: bool,
+    pub dry_run: bool,
+    pub generated_at: String,
+    pub total: usize,
+    pub to_download: usize,
+    pub already_present: usize,
+    pub duplicates_skipped: usize,
+    pub items: Vec<PlanItem>,
+}
+
+#[derive(Clone, Debug)]
+struct LocalEntry {
+    relpath: String,
+    artist_norm: String,
+    duration: f64,
+}
+
+#[derive(Default)]
+struct LocalIndex {
+    files: HashSet<String>,
+    by_title: HashMap<String, Vec<LocalEntry>>,
+}
+
+fn artist_matches(local: &str, track: &str, album_artist: &str) -> bool {
+    if local.is_empty() || (track.is_empty() && album_artist.is_empty()) {
+        return true;
+    }
+    if !track.is_empty() && (local == track || local.contains(track) || track.contains(local)) {
+        return true;
+    }
+    if !album_artist.is_empty() && (local == album_artist || local.contains(album_artist) || album_artist.contains(local)) {
+        return true;
+    }
+    false
+}
+
+impl LocalIndex {
+    fn find(&self, track_artist: &str, album_artist: &str, title_norm: &str, duration: f64) -> Option<&LocalEntry> {
+        let entries = self.by_title.get(title_norm)?;
+        entries
+            .iter()
+            .find(|e| duration_close(duration, e.duration, 4.0) && artist_matches(&e.artist_norm, track_artist, album_artist))
+    }
+}
+
+fn read_tagged(path: &Path) -> Option<lofty::file::TaggedFile> {
+    let probe = lofty::probe::Probe::open(path).ok()?.guess_file_type().ok()?;
+    probe.read().ok()
+}
+
+fn read_local_meta(path: &Path, relpath: &str) -> LocalMeta {
+    use lofty::tag::Accessor as _;
+    if let Some(tagged) = read_tagged(path) {
+        let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+        let artist = tag.and_then(|t| t.artist()).map(|v| v.to_string()).unwrap_or_default();
+        let title = tag.and_then(|t| t.title()).map(|v| v.to_string()).unwrap_or_default();
+        let album = tag.and_then(|t| t.album()).map(|v| v.to_string()).unwrap_or_default();
+        let duration = tagged.properties().duration().as_secs_f64();
+        if !title.is_empty() || !artist.is_empty() {
+            return LocalMeta { artist, title, album, duration };
+        }
+    }
+    let stem = Path::new(relpath)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(relpath);
+    let (artist, title) = match stem.split_once(" - ") {
+        Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
+        None => (String::new(), stem.trim().to_string()),
+    };
+    LocalMeta { artist, title, album: String::new(), duration: 0.0 }
+}
+
+fn scan_local_index_blocking(store: crate::store::Store, music_dir: PathBuf) -> LocalIndex {
+    let mut index = LocalIndex::default();
+    if !music_dir.is_dir() {
+        return index;
+    }
+    let walker = WalkDir::new(&music_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .map(|name| !name.starts_with('.'))
+                .unwrap_or(true)
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(&music_dir) else { continue };
+        let relpath = rel.to_string_lossy().replace('\\', "/");
+        if relpath.contains(".part-") || !is_audio_path(&relpath) {
+            continue;
+        }
+        let Ok(meta_fs) = entry.metadata() else { continue };
+        let size = meta_fs.len() as i64;
+        let mtime = meta_fs
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let meta = match store.get_local_meta(&relpath, size, mtime) {
+            Some(meta) => meta,
+            None => {
+                let meta = read_local_meta(path, &relpath);
+                let _ = store.set_local_meta(&relpath, size, mtime, &meta);
+                meta
+            }
+        };
+        let title_norm = norm_text(&meta.title);
+        if title_norm.is_empty() {
+            continue;
+        }
+        index.files.insert(relpath.clone());
+        index.by_title.entry(title_norm).or_default().push(LocalEntry {
+            relpath,
+            artist_norm: norm_text(&meta.artist),
+            duration: meta.duration,
+        });
+    }
+    store.prune_local_meta(&index.files);
+    index
+}
+
+async fn scan_local_index(state: &Arc<AppState>) -> LocalIndex {
+    let store = state.store.clone();
+    let music_dir = state.cfg.music_dir.clone();
+    tokio::task::spawn_blocking(move || scan_local_index_blocking(store, music_dir))
+        .await
+        .unwrap_or_default()
+}
+
+/// Remove our own temp files (".nbpart") left behind by an interrupted download,
+/// for example a container stop. Other temp files in the folder are left alone.
+fn cleanup_part_files(music_dir: &Path) -> usize {
+    let mut removed = 0;
+    if !music_dir.is_dir() {
+        return 0;
+    }
+    for entry in WalkDir::new(music_dir).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let is_ours = entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("nbpart"))
+            .unwrap_or(false);
+        if is_ours && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn unique_target(target: &str, track_id: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(target) {
+        return target.to_string();
+    }
+    let path = Path::new(target);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
+    let parent = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let name = if ext.is_empty() {
+        format!("{} [{}]", stem, track_id)
+    } else {
+        format!("{} [{}].{}", stem, track_id, ext)
+    };
+    if parent.is_empty() {
+        name
+    } else {
+        format!("{}/{}", parent, name)
+    }
+}
+
+fn plan_from(state: &AppState, lib: &Library, downloads: &HashMap<String, DownloadRow>, index: &LocalIndex) -> Plan {
+    let mut taken: HashSet<String> = index.files.clone();
+    for row in downloads.values() {
+        taken.insert(row.relpath.clone());
+    }
+    let mut plan = Plan {
+        connected: state.ib.connected(),
+        dry_run: dry_run_enabled(state),
+        generated_at: now_iso(),
+        ..Default::default()
+    };
+    for track in lib.playable_tracks() {
+        let track_id = val_id(track, "id");
+        let title = val_str(track, "title");
+        let artist = lib.track_artist(track);
+        let album = lib.track_album(track);
+        let duration = val_f64(track, "length").round() as i64;
+        let predicted = lib.predicted_relpath(track, None);
+        plan.total += 1;
+        let existing_row = downloads.get(&track_id).filter(|row| {
+            state.cfg.music_dir.join(&row.relpath).is_file() || index.files.contains(&row.relpath)
+        });
+        if let Some(row) = existing_row {
+            plan.already_present += 1;
+            plan.items.push(PlanItem {
+                track_id,
+                title,
+                artist,
+                album,
+                duration,
+                target: row.relpath.clone(),
+                action: "skip".to_string(),
+                reason: "already_downloaded".to_string(),
+                matched_file: Some(row.relpath.clone()),
+            });
+            continue;
+        }
+        let title_norm = norm_text(&title);
+        let track_artist_norm = norm_text(&lib.track_artist(track));
+        let album_artist_norm = norm_text(&lib.album_artist_name(track));
+        if let Some(found) = index.find(&track_artist_norm, &album_artist_norm, &title_norm, val_f64(track, "length")) {
+            plan.already_present += 1;
+            plan.duplicates_skipped += 1;
+            plan.items.push(PlanItem {
+                track_id,
+                title,
+                artist,
+                album,
+                duration,
+                target: found.relpath.clone(),
+                action: "skip".to_string(),
+                reason: "already_in_folder".to_string(),
+                matched_file: Some(found.relpath.clone()),
+            });
+            continue;
+        }
+        let target = unique_target(&predicted, &track_id, &taken);
+        taken.insert(target.clone());
+        plan.to_download += 1;
+        plan.items.push(PlanItem {
+            track_id,
+            title,
+            artist,
+            album,
+            duration,
+            target,
+            action: "download".to_string(),
+            reason: String::new(),
+            matched_file: None,
+        });
+    }
+    plan
+}
+
+/// Compute what a sync would do right now, without touching the music folder.
+pub async fn compute_plan(state: &Arc<AppState>, lib: &Arc<Library>) -> Plan {
+    let downloads = state.store.all_downloads();
+    let index = scan_local_index(state).await;
+    plan_from(state, lib, &downloads, &index)
+}
+
+// -- Downloading -----------------------------------------------------------
+
+struct DownloadDone {
+    relpath: String,
+    quality: String,
+    size: u64,
+    mtime: f64,
+}
+
+fn swap_to_mp3(target: &str) -> String {
+    let path = Path::new(target);
+    if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false) {
+        return target.to_string();
+    }
+    let parent = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
+    let name = format!("{}.mp3", stem);
+    if parent.is_empty() { name } else { format!("{}/{}", parent, name) }
+}
+
+fn file_mtime(path: &Path) -> f64 {
+    std::fs::metadata(path).map(|m| mtime_of(&m)).unwrap_or(0.0)
+}
+
+fn mtime_of(meta: &std::fs::Metadata) -> f64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, quality: &str) -> Result<DownloadDone> {
+    let mut candidates: Vec<(&str, String)> = Vec::new();
+    if quality == "128" {
+        candidates.push(("128", swap_to_mp3(target)));
+    } else {
+        candidates.push(("orig", target.to_string()));
+        candidates.push(("128", swap_to_mp3(target)));
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for (q, relpath) in candidates {
+        let abs = state.cfg.music_dir.join(&relpath);
+        match download_attempt(state, track, &abs, q).await {
+            Ok(size) => {
+                if q == "128" {
+                    let abs_clone = abs.clone();
+                    let title = val_str(track, "title");
+                    let artist = {
+                        let lib = state.library.snapshot();
+                        lib.track_artist(track)
+                    };
+                    let album = {
+                        let lib = state.library.snapshot();
+                        lib.track_album(track)
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        write_basic_tags(&abs_clone, &title, &artist, &album);
+                    })
+                    .await;
+                }
+                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime: file_mtime(&abs) });
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("download failed")))
+}
+
+async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, quality: &str) -> Result<u64> {
+    let url = state.ib.stream_url(track, quality).await?;
+    if let Some(parent) = abs.parent() {
+        tokio::fs::create_dir_all(parent).await.with_context(|| format!("create {}", parent.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.nbpart", abs.to_string_lossy()));
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let resp = state
+        .http_stream
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| "contact iBroadcast streaming server")?;
+    if !resp.status().is_success() {
+        bail!("streaming server returned HTTP {}", resp.status());
+    }
+    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut stream = resp.bytes_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("read audio stream")?;
+        file.write_all(&chunk).await?;
+        total += chunk.len() as u64;
+    }
+    file.flush().await?;
+    drop(file);
+    if total == 0 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("streaming server returned an empty file");
+    }
+    let tmp_check = tmp.clone();
+    let valid = tokio::task::spawn_blocking(move || read_tagged(&tmp_check).is_some())
+        .await
+        .unwrap_or(false);
+    if !valid {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!("downloaded file is not valid audio");
+    }
+    tokio::fs::rename(&tmp, abs).await.with_context(|| "move download into place")?;
+    Ok(total)
+}
+
+fn write_basic_tags(path: &Path, title: &str, artist: &str, album: &str) {
+    let Some(mut tagged) = read_tagged(path) else { return };
+    if tagged.primary_tag().is_none() && tagged.first_tag().is_none() {
+        tagged.insert_tag(Tag::new(TagType::Id3v2));
+    }
+    let tag = if let Some(tag) = tagged.primary_tag_mut() { tag } else if let Some(tag) = tagged.first_tag_mut() { tag } else { return };
+    if !title.is_empty() {
+        tag.set_title(title.to_string());
+    }
+    if !artist.is_empty() {
+        tag.set_artist(artist.to_string());
+    }
+    if !album.is_empty() {
+        tag.set_album(album.to_string());
+    }
+    let _ = tagged.save_to_path(path, WriteOptions::default());
+}
+
+// -- Repair and tag sync (mapped songs sent back to iBroadcast) -------------
+
+const META_FIELDS: [&str; 7] = ["title", "artist", "album", "album_artist", "genre", "year", "track"];
+const MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
+
+/// Repair and tag sync is on by default; the web UI can turn it off.
+pub fn two_way_enabled(state: &AppState) -> bool {
+    state.store.get_setting("two_way_sync").as_deref() != Some("false")
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UpdateItem {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub relpath: String,
+    /// "metadata", "artwork" or "replace_audio"
+    pub action: String,
+    pub fields: Vec<String>,
+    pub artwork: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UpdatePlan {
+    pub enabled: bool,
+    pub scanned: usize,
+    pub unchanged: usize,
+    pub missing: usize,
+    pub items: Vec<UpdateItem>,
+}
+
+struct LocalSnapshot {
+    meta: TrackMeta,
+    props: AudioProps,
+    md5: String,
+    size: i64,
+    mtime: f64,
+    cover: Option<(Vec<u8>, String)>,
+}
+
+fn md5_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Read the tags, audio facts, cover fingerprint and MD5 of one local file.
+fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
+    let fs = std::fs::metadata(path).ok()?;
+    let md5 = md5_file(path)?;
+    let tagged = read_tagged(path)?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let text = |v: Option<std::borrow::Cow<'_, str>>| v.map(|s| s.trim().to_string()).unwrap_or_default();
+    let (mut title, mut artist, album) = if let Some(t) = tag {
+        (text(t.title()), text(t.artist()), text(t.album()))
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    if title.is_empty() && artist.is_empty() {
+        let stem = Path::new(relpath).file_stem().and_then(|s| s.to_str()).unwrap_or(relpath);
+        match stem.split_once(" - ") {
+            Some((a, t)) => {
+                artist = a.trim().to_string();
+                title = t.trim().to_string();
+            }
+            None => title = stem.trim().to_string(),
+        }
+    }
+    // Only an explicit AlbumArtist tag counts here. If it fell back to the artist,
+    // editing the artist tag would look like an album artist change for the whole album.
+    let album_artist = tag.and_then(|t| t.get_string(&ItemKey::AlbumArtist)).map(|s| s.trim().to_string()).unwrap_or_default();
+    let meta = TrackMeta {
+        title,
+        artist,
+        album,
+        album_artist,
+        genre: text(tag.and_then(|t| t.genre())),
+        year: tag.and_then(|t| t.year()).map(|v| v as i64).unwrap_or(0),
+        track: tag.and_then(|t| t.track()).map(|v| v as i64).unwrap_or(0),
+    };
+    let mut cover_hash = String::new();
+    let mut cover = None;
+    let mut has_cover = false;
+    if let Some(t) = tag {
+        let pic = t
+            .pictures()
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or_else(|| t.pictures().first());
+        if let Some(pic) = pic {
+            let mime = pic.mime_type().map(|m| m.to_string()).unwrap_or_else(|| "image/jpeg".to_string());
+            let data = pic.data();
+            has_cover = true;
+            let mut h = Md5::new();
+            h.update(mime.as_bytes());
+            h.update(b"\0");
+            h.update(data);
+            cover_hash = hex::encode(h.finalize());
+            if data.len() <= MAX_COVER_BYTES {
+                cover = Some((data.to_vec(), mime));
+            }
+        }
+    }
+    let props_obj = tagged.properties();
+    let props = AudioProps {
+        format: format!("{:?}", tagged.file_type()),
+        duration_ms: props_obj.duration().as_millis() as i64,
+        bitrate: props_obj.audio_bitrate().or_else(|| props_obj.overall_bitrate()).unwrap_or(0),
+        sample_rate: props_obj.sample_rate().unwrap_or(0),
+        channels: props_obj.channels().map(|c| c as u32).unwrap_or(0),
+        cover_hash,
+        has_cover,
+    };
+    Some(LocalSnapshot { meta, props, md5, size: fs.len() as i64, mtime: mtime_of(&fs), cover })
+}
+
+fn remote_meta_for(lib: &Library, track: &Value) -> RemoteMeta {
+    let album_id = val_id(track, "album_id");
+    let album = lib.album(&album_id);
+    RemoteMeta {
+        meta: TrackMeta {
+            title: val_str(track, "title").trim().to_string(),
+            artist: lib.track_artist(track).trim().to_string(),
+            album: lib.track_album(track).trim().to_string(),
+            album_artist: lib.album_artist_name(track).trim().to_string(),
+            genre: val_str(track, "genre").trim().to_string(),
+            year: val_i64(track, "year"),
+            track: val_i64(track, "track"),
+        },
+        album_id,
+        album_year: album.map(|a| val_i64(a, "year")).unwrap_or(0),
+    }
+}
+
+async fn build_map_row(state: &Arc<AppState>, lib: &Library, track: &Value, relpath: &str) -> Option<SyncMapRow> {
+    let abs = state.cfg.music_dir.join(relpath);
+    let rel = relpath.to_string();
+    let local = tokio::task::spawn_blocking(move || local_snapshot(&abs, &rel)).await.ok()??;
+    Some(SyncMapRow {
+        track_id: val_id(track, "id"),
+        relpath: relpath.to_string(),
+        downtify_id: String::new(),
+        audio_md5: local.md5,
+        file_size: local.size,
+        file_mtime: local.mtime,
+        props: local.props,
+        local_meta: local.meta,
+        remote: remote_meta_for(lib, track),
+        updated_at: now_iso(),
+    })
+}
+
+/// Make sure every earlier download has a map row (needed after an upgrade).
+async fn backfill_sync_map(state: &Arc<AppState>, lib: &Library) {
+    let downloads = state.store.all_downloads();
+    let existing = state.store.all_sync_map();
+    let mut added = 0usize;
+    for (track_id, row) in &downloads {
+        if existing.contains_key(track_id) {
+            continue;
+        }
+        let Some(track) = lib.track(track_id) else { continue };
+        if !state.cfg.music_dir.join(&row.relpath).is_file() {
+            continue;
+        }
+        if let Some(map_row) = build_map_row(state, lib, track, &row.relpath).await {
+            if state.store.set_sync_map(&map_row).is_ok() {
+                added += 1;
+            }
+        }
+    }
+    if added > 0 {
+        state.sync.log(format!("Mapped {added} earlier download(s) for repair/tag sync"));
+    }
+}
+
+/// Songs already in the shared folder (for example from Downtify) that match an
+/// iBroadcast song are mapped too, so later repairs and tag edits flow back.
+async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: &Plan, dry: bool) {
+    let existing = state.store.all_sync_map();
+    let downloads = state.store.all_downloads();
+    let mut used: HashSet<String> = existing.values().map(|r| r.relpath.clone()).collect();
+    let mut added = 0usize;
+    for item in &plan.items {
+        if item.action != "skip" || item.reason != "already_in_folder" {
+            continue;
+        }
+        let Some(relpath) = item.matched_file.as_deref() else { continue };
+        // Mapping is local bookkeeping only (no iBroadcast or file writes), so What-if
+        // can register matches too and preview changes for files that were already there.
+        if let Some(row) = existing.get(&item.track_id) {
+            // Mapped by an earlier What-if run: a real sync pins it as downloaded.
+            if !dry && !downloads.contains_key(&item.track_id) {
+                let _ = state.store.set_download(&item.track_id, &row.relpath, row.file_size, row.file_mtime, "existing");
+            }
+            continue;
+        }
+        if !used.insert(relpath.to_string()) {
+            continue;
+        }
+        let Some(track) = lib.track(&item.track_id) else { continue };
+        let Some(map_row) = build_map_row(state, lib, track, relpath).await else { continue };
+        if state.store.set_sync_map(&map_row).is_ok() {
+            if !dry {
+                let _ = state.store.set_download(&item.track_id, relpath, map_row.file_size, map_row.file_mtime, "existing");
+            }
+            added += 1;
+        }
+    }
+    if added > 0 {
+        state.sync.log(format!("Mapped {added} existing file(s) in the folder to iBroadcast songs"));
+    }
+}
+
+/// Local-only map refresh used by the What-if preview: adds missing map rows for
+/// earlier downloads and registers matches for files already in the folder.
+/// It writes nothing to iBroadcast and nothing to the music folder.
+pub async fn prepare_mappings(state: &Arc<AppState>, lib: &Arc<Library>, plan: &Plan) {
+    backfill_sync_map(state, lib).await;
+    let snapshot = crate::downtify::live_or_stored(state).await;
+    if let Some(snap) = snapshot.as_ref() {
+        apply_downtify_map(state, snap);
+        link_pass(state, lib, snap, false).await;
+    }
+    register_existing_mappings(state, lib, plan, true).await;
+    if let Some(snap) = snapshot.as_ref() {
+        apply_downtify_map(state, snap);
+    }
+}
+
+// -- Downtify track map -----------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct ApplyReport {
+    pub tracks: usize,
+    pub linked: usize,
+    pub moved: usize,
+}
+
+/// Store Downtify track IDs in the map and follow files that Downtify moved or
+/// renamed. The baseline snapshot stays as it was, so a real content change is
+/// still found by `compute_update_plan`.
+pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyReport {
+    let rows: Vec<SyncMapRow> = state.store.all_sync_map().into_values().collect();
+    let downloads = state.store.all_downloads();
+    let by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut by_file: HashMap<String, &DwnTrack> = HashMap::new();
+    for t in &snap.tracks {
+        by_file.entry(crate::downtify::normalize_rel(&t.file)).or_insert(t);
+    }
+    let mut moved = 0usize;
+    for mut row in rows {
+        let mut found = if row.downtify_id.is_empty() { None } else { by_id.get(row.downtify_id.as_str()).copied() };
+        if found.is_none() {
+            found = by_file.get(&crate::downtify::normalize_rel(&row.relpath)).copied();
+        }
+        let Some(d) = found else {
+            // The library read is complete (since=0), so an ID that is no longer in
+            // it is stale: the track was deleted, or a move plus tag edit gave the
+            // file a new ID. Clearing it lets the next link pass match the song again.
+            if !row.downtify_id.is_empty() && !by_id.contains_key(row.downtify_id.as_str()) {
+                row.downtify_id.clear();
+                row.updated_at = now_iso();
+                let _ = state.store.set_sync_map(&row);
+            }
+            continue;
+        };
+        let file = crate::downtify::normalize_rel(&d.file);
+        let mut changed = false;
+        if row.downtify_id != d.id {
+            row.downtify_id = d.id.clone();
+            changed = true;
+        }
+        if !file.is_empty() && file != row.relpath && state.cfg.music_dir.join(&file).is_file() {
+            let abs = state.cfg.music_dir.join(&file);
+            let size = std::fs::metadata(&abs).map(|m| m.len() as i64).unwrap_or(row.file_size);
+            let mtime = file_mtime(&abs);
+            let quality = downloads
+                .get(&row.track_id)
+                .map(|d| d.quality.clone())
+                .unwrap_or_else(|| "existing".to_string());
+            row.relpath = file;
+            changed = true;
+            moved += 1;
+            let _ = state.store.set_download(&row.track_id, &row.relpath, size, mtime, &quality);
+        }
+        if changed {
+            row.updated_at = now_iso();
+            let _ = state.store.set_sync_map(&row);
+        }
+    }
+    ApplyReport {
+        tracks: snap.tracks.len(),
+        linked: state.store.count_linked_downtify(),
+        moved,
+    }
+}
+
+/// Link Downtify tracks to iBroadcast songs: by an existing map row at the same
+/// file path, or by title, artist and length. Writes only the local map (and,
+/// when `add_downloads` is true, download rows for files already in the folder).
+async fn link_pass(state: &Arc<AppState>, lib: &Arc<Library>, snap: &DwnSnapshot, add_downloads: bool) -> LinkReport {
+    let mut map = state.store.all_sync_map();
+    let snap_ids: HashSet<&str> = snap.tracks.iter().map(|d| d.id.as_str()).collect();
+    let mut linked_now: HashSet<String> = map
+        .values()
+        .filter(|r| !r.downtify_id.is_empty() && snap_ids.contains(r.downtify_id.as_str()))
+        .map(|r| r.downtify_id.clone())
+        .collect();
+    let mut by_relpath: HashMap<String, String> = HashMap::new();
+    for row in map.values() {
+        if !row.relpath.is_empty() {
+            by_relpath
+                .entry(crate::downtify::normalize_rel(&row.relpath))
+                .or_insert_with(|| row.track_id.clone());
+        }
+    }
+    let ib_tracks: Vec<Value> = lib.playable_tracks().into_iter().cloned().collect();
+    // Group iBroadcast songs by normalized title so unmatched Downtify songs do
+    // not scan the whole library each time.
+    let mut title_index: HashMap<String, Vec<&Value>> = HashMap::new();
+    for t in &ib_tracks {
+        title_index.entry(norm_text(&val_str(t, "title"))).or_default().push(t);
+    }
+    let mut new_links = 0usize;
+    for d in &snap.tracks {
+        if linked_now.contains(&d.id) {
+            continue;
+        }
+        let file = crate::downtify::normalize_rel(&d.file);
+        // 1) A mapped song at the same file path.
+        if let Some(tid) = by_relpath.get(&file).cloned() {
+            let playable = lib.track(&tid).map(Library::is_playable).unwrap_or(false);
+            if playable {
+                if let Some(row) = map.get_mut(&tid) {
+                    if row.downtify_id.is_empty() {
+                        row.downtify_id = d.id.clone();
+                        row.updated_at = now_iso();
+                        let _ = state.store.set_sync_map(row);
+                        linked_now.insert(d.id.clone());
+                        new_links += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 2) Match by title, artist and length (the same rules as folder matching).
+        let title_norm = norm_text(&d.title);
+        if title_norm.is_empty() {
+            continue;
+        }
+        let Some(by_title) = title_index.get(&title_norm) else { continue };
+        let d_artist = norm_text(&d.artist);
+        let d_album_artist = norm_text(&d.album_artist);
+        let mut candidates: Vec<&Value> = by_title
+            .iter()
+            .copied()
+            .filter(|t| {
+                if !crate::util::duration_close(val_f64(t, "length"), d.duration, 4.0) {
+                    return false;
+                }
+                let ib_artist = norm_text(&lib.track_artist(t));
+                let ib_album_artist = norm_text(&lib.album_artist_name(t));
+                if artist_matches(&d_artist, &ib_artist, &ib_album_artist) {
+                    return true;
+                }
+                !d_album_artist.is_empty() && (d_album_artist == ib_album_artist || d_album_artist == ib_artist)
+            })
+            .collect();
+        if candidates.len() > 1 {
+            let album_norm = norm_text(&d.album);
+            if !album_norm.is_empty() {
+                let narrowed: Vec<&Value> = candidates
+                    .iter()
+                    .filter(|t| norm_text(&lib.track_album(t)) == album_norm)
+                    .copied()
+                    .collect();
+                if !narrowed.is_empty() {
+                    candidates = narrowed;
+                }
+            }
+        }
+        if candidates.len() != 1 {
+            continue;
+        }
+        let track = candidates[0];
+        let tid = val_id(track, "id");
+        if let Some(existing) = map.get(&tid) {
+            // A real link to another current Downtify track wins. A missing or
+            // stale ID is replaced by this match.
+            if !existing.downtify_id.is_empty() && snap_ids.contains(existing.downtify_id.as_str()) {
+                continue;
+            }
+            let mut row = existing.clone();
+            row.downtify_id = d.id.clone();
+            row.updated_at = now_iso();
+            if state.store.set_sync_map(&row).is_ok() {
+                map.insert(tid.clone(), row);
+                linked_now.insert(d.id.clone());
+                new_links += 1;
+            }
+            continue;
+        }
+        let local_present = !file.is_empty() && state.cfg.music_dir.join(&file).is_file();
+        let rel = if local_present { file.clone() } else { lib.predicted_relpath(track, None) };
+        if by_relpath.contains_key(&rel) {
+            continue;
+        }
+        let has_local = state.cfg.music_dir.join(&rel).is_file();
+        let mut row = if has_local {
+            match build_map_row(state, lib, track, &rel).await {
+                Some(r) => r,
+                None => continue,
+            }
+        } else {
+            SyncMapRow {
+                track_id: tid.clone(),
+                relpath: rel.clone(),
+                downtify_id: String::new(),
+                audio_md5: String::new(),
+                file_size: 0,
+                file_mtime: 0.0,
+                props: AudioProps::default(),
+                local_meta: TrackMeta {
+                    title: d.title.clone(),
+                    artist: d.artist.clone(),
+                    album: d.album.clone(),
+                    album_artist: d.album_artist.clone(),
+                    genre: d.genre.clone(),
+                    year: d.year,
+                    track: d.track_number,
+                },
+                remote: remote_meta_for(lib, track),
+                updated_at: now_iso(),
+            }
+        };
+        row.downtify_id = d.id.clone();
+        if let Err(err) = state.store.set_sync_map(&row) {
+            state.sync.log(format!("Could not save map row for {}: {err}", row.relpath));
+            continue;
+        }
+        map.insert(tid.clone(), row.clone());
+        by_relpath.insert(rel.clone(), tid.clone());
+        if add_downloads && has_local {
+            let abs = state.cfg.music_dir.join(&rel);
+            let size = std::fs::metadata(&abs).map(|m| m.len() as i64).unwrap_or(row.file_size);
+            let mtime = file_mtime(&abs);
+            let _ = state.store.set_download(&tid, &rel, size, mtime, "existing");
+        }
+        linked_now.insert(d.id.clone());
+        new_links += 1;
+    }
+    let mut linked_ids: HashSet<&str> = HashSet::new();
+    let mut linked = 0usize;
+    for row in map.values() {
+        if row.downtify_id.is_empty() || !snap_ids.contains(row.downtify_id.as_str()) {
+            continue;
+        }
+        linked_ids.insert(row.downtify_id.as_str());
+        if lib.track(&row.track_id).map(Library::is_playable).unwrap_or(false) {
+            linked += 1;
+        }
+    }
+    let only_downtify = snap.tracks.iter().filter(|d| !linked_ids.contains(d.id.as_str())).count();
+    LinkReport {
+        at: now_iso(),
+        downtify_tracks: snap.tracks.len(),
+        ibroadcast_tracks: lib.playable_tracks().len(),
+        linked,
+        new_links,
+        moved: 0,
+        only_downtify,
+    }
+}
+
+struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One sync-like job at a time: scan/link and recheck must not write the map
+/// while a sync is downloading or sending changes.
+fn acquire_busy(state: &AppState) -> Result<BusyGuard<'_>> {
+    if state.sync.running_flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        bail!("A sync is running. Wait for it to finish, then try again.");
+    }
+    Ok(BusyGuard(&state.sync.running_flag))
+}
+
+enum ConfirmWait {
+    Found(String),
+    DryRun,
+}
+
+/// Match a newly listed Downtify track to a downloaded file: exact path first,
+/// then a unique title + artist + length match among tracks that were not in the
+/// snapshot before this reply (for example when Downtify saved the file under
+/// another name or folder).
+fn match_downloaded_track(
+    snap: &DwnSnapshot,
+    new_tracks: &[DwnTrack],
+    relpath: &str,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Option<String> {
+    if let Some(id) = crate::downtify::track_id_for_file(snap, relpath) {
+        return Some(id);
+    }
+    let title_norm = norm_text(title);
+    if title_norm.is_empty() {
+        return None;
+    }
+    let artist_norm = norm_text(artist);
+    let mut matches = new_tracks.iter().filter(|t| {
+        norm_text(&t.title) == title_norm
+            && duration_close(t.duration, duration, 4.0)
+            && (artist_norm.is_empty()
+                || artist_matches(&artist_norm, &norm_text(&t.artist), &norm_text(&t.album_artist)))
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        // More than one candidate: do not guess.
+        return None;
+    }
+    Some(first.id.clone()).filter(|id| !id.is_empty())
+}
+
+/// After one download, ask Downtify (with a folder rescan) until its API lists
+/// the new file, and return its Downtify track ID. The caller saves the ID in
+/// the map before it starts the next song. Stops early if What-if mode is on.
+async fn confirm_download_in_downtify(
+    state: &Arc<AppState>,
+    snap: &mut DwnSnapshot,
+    relpath: &str,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Result<ConfirmWait> {
+    enum Outcome {
+        Found(String),
+        DryRun,
+        NotListed(Option<String>),
+    }
+    let attempts = state.cfg.downtify_confirm_attempts.max(1);
+    let delay_ms = state.cfg.downtify_confirm_delay_ms;
+    let mut outcome = Outcome::NotListed(None);
+    for attempt in 1..=attempts {
+        if dry_run_enabled(state) {
+            outcome = Outcome::DryRun;
+            break;
+        }
+        match crate::downtify::poll_library_changes(state, snap.cursor).await {
+            Ok(change) => {
+                let known_files: HashSet<String> = snap
+                    .tracks
+                    .iter()
+                    .map(|t| crate::downtify::normalize_rel(&t.file))
+                    .collect();
+                let new_tracks: Vec<DwnTrack> = change
+                    .tracks
+                    .iter()
+                    .filter(|t| !known_files.contains(&crate::downtify::normalize_rel(&t.file)))
+                    .cloned()
+                    .collect();
+                crate::downtify::apply_library_changes(snap, change);
+                if let Some(id) = match_downloaded_track(snap, &new_tracks, relpath, title, artist, duration) {
+                    outcome = Outcome::Found(id);
+                    break;
+                }
+                outcome = Outcome::NotListed(None);
+                if attempt < attempts {
+                    state.sync.log(format!(
+                        "Downtify has not listed the new file yet ({attempt}/{attempts}): {relpath}"
+                    ));
+                }
+            }
+            Err(err) => {
+                if dry_run_enabled(state) {
+                    outcome = Outcome::DryRun;
+                    break;
+                }
+                state.sync.log(format!(
+                    "Downtify library check failed ({attempt}/{attempts}): {err}"
+                ));
+                outcome = Outcome::NotListed(Some(err.to_string()));
+            }
+        }
+        if attempt < attempts {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    crate::downtify::save_snapshot(state, snap)?;
+    match outcome {
+        Outcome::Found(id) => Ok(ConfirmWait::Found(id)),
+        Outcome::DryRun => Ok(ConfirmWait::DryRun),
+        Outcome::NotListed(last_error) => {
+            let detail = match last_error {
+                Some(err) => format!(" Last Downtify error: {err}."),
+                None => String::new(),
+            };
+            bail!(
+                "Downtify did not report the downloaded file {relpath} after {attempts} check(s).{detail} The file and its map entry are saved; sync stopped before the next song, and the next scan or sync will link it when Downtify lists it."
+            )
+        }
+    }
+}
+
+/// Stop a job when the container's music folder does not match the Downtify
+/// API. Scan & link and Recheck also clear the checklist results, so sync stays
+/// locked until the folder is fixed and the steps are run again.
+async fn folder_guard(state: &Arc<AppState>, snap: &DwnSnapshot, action: &str, clear_steps: bool) -> Result<()> {
+    let folder = crate::setup::check_and_save_folder(state, snap).await?;
+    if folder.ok {
+        return Ok(());
+    }
+    if clear_steps {
+        let _ = state.store.delete_setting(crate::setup::K_LINK);
+        let _ = state.store.delete_setting(crate::setup::K_RECHECK);
+        state.sync.update(|s| s.phase = "idle".to_string());
+    }
+    let msg = format!("Music folder check failed. {}", folder.detail);
+    if action != "Sync" {
+        state.sync.log(format!("{action} stopped: {}", folder.detail));
+    }
+    bail!("{msg}")
+}
+
+/// Checklist step 3: refresh both libraries, build the map from Downtify IDs,
+/// and match Downtify songs with iBroadcast songs. Local map writes only.
+pub async fn scan_and_link(state: &Arc<AppState>) -> Result<LinkReport> {
+    let _busy = acquire_busy(state)?;
+    if !crate::downtify::is_connected(state) {
+        bail!("Step 1: add the Downtify API details first.");
+    }
+    if !state.ib.connected() {
+        bail!("Step 2: connect your iBroadcast account first.");
+    }
+    state.sync.update(|s| s.phase = "scanning libraries".to_string());
+    state
+        .library
+        .refresh(&state.ib, true, 0)
+        .await
+        .context("Could not refresh the iBroadcast library")?;
+    let snap = crate::downtify::refresh_snapshot(state)
+        .await
+        .context("Could not read the Downtify library")?;
+    folder_guard(state, &snap, "Scan & link", true).await?;
+    crate::folders::refresh_cache_quietly(state).await;
+    let lib = state.library.snapshot();
+    backfill_sync_map(state, &lib).await;
+    let before = state.store.count_linked_downtify();
+    let applied = apply_downtify_map(state, &snap);
+    let mut report = link_pass(state, &lib, &snap, true).await;
+    let applied_after = apply_downtify_map(state, &snap);
+    report.new_links = state.store.count_linked_downtify().saturating_sub(before);
+    report.moved = applied.moved + applied_after.moved;
+    report.ibroadcast_tracks = lib.playable_tracks().len();
+    state.sync.update(|s| s.phase = "idle".to_string());
+    state.store.set_json(crate::setup::K_LINK, &report)?;
+    // The recheck has to run again after a new scan before download sync can be enabled.
+    let _ = state.store.delete_setting(crate::setup::K_RECHECK);
+    state.log(format!(
+        "Scan & link: {} Downtify track(s), {} iBroadcast track(s), {} linked ({} new), {} only in Downtify, {} moved file(s)",
+        report.downtify_tracks, report.ibroadcast_tracks, report.linked, report.new_links, report.only_downtify, report.moved
+    ));
+    Ok(report)
+}
+
+/// Checklist step 4: run a check of both libraries and save the song status counts.
+pub async fn recheck_libraries(state: &Arc<AppState>) -> Result<RecheckReport> {
+    let _busy = acquire_busy(state)?;
+    if let Err(msg) = crate::setup::ready_to_enable(state) {
+        // Step 4 itself needs steps 1 to 3 done.
+        if !crate::downtify::is_connected(state) || !state.ib.connected() || state.store.get_setting(crate::setup::K_LINK).is_none() {
+            bail!("{msg}");
+        }
+    }
+    state.sync.update(|s| s.phase = "checking libraries".to_string());
+    state
+        .library
+        .refresh(&state.ib, true, 0)
+        .await
+        .context("Could not refresh the iBroadcast library")?;
+    let snap = crate::downtify::refresh_snapshot(state)
+        .await
+        .context("Could not read the Downtify library")?;
+    folder_guard(state, &snap, "Recheck", true).await?;
+    crate::folders::refresh_cache_quietly(state).await;
+    let lib = state.library.snapshot();
+    backfill_sync_map(state, &lib).await;
+    let applied = apply_downtify_map(state, &snap);
+    link_pass(state, &lib, &snap, true).await;
+    let applied_after = apply_downtify_map(state, &snap);
+    state.sync.update(|s| s.phase = "idle".to_string());
+    let status = crate::setup::library_status(state);
+    let s = status.summary;
+    let report = RecheckReport {
+        at: now_iso(),
+        downtify_tracks: snap.tracks.len(),
+        ibroadcast_tracks: lib.playable_tracks().len(),
+        linked: s.linked,
+        only_downtify: s.only_downtify,
+        only_ibroadcast: s.only_ibroadcast,
+        synced: s.synced,
+        changed: s.changed,
+        missing_file: s.missing_file,
+    };
+    state.store.set_json(crate::setup::K_RECHECK, &report)?;
+    state.log(format!(
+        "Recheck: {} in Downtify, {} in iBroadcast, {} linked, {} synced, {} changed, {} missing file(s), {} only in Downtify, {} only in iBroadcast ({} moved file(s))",
+        report.downtify_tracks, report.ibroadcast_tracks, report.linked, report.synced, report.changed, report.missing_file, report.only_downtify, report.only_ibroadcast, applied.moved + applied_after.moved
+    ));
+    Ok(report)
+}
+
+/// Compare mapped local files with their last synced state and with iBroadcast.
+/// With `persist` false (preview / What-if) this changes nothing in the database.
+pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, persist: bool) -> UpdatePlan {
+    let mut plan = UpdatePlan { enabled: two_way_enabled(state), ..Default::default() };
+    if !plan.enabled {
+        return plan;
+    }
+    let map = state.store.all_sync_map();
+    let downloads = state.store.all_downloads();
+    let music_dir = state.cfg.music_dir.clone();
+    let mut rows: Vec<SyncMapRow> = map.into_values().collect();
+    rows.sort_by(|a, b| a.relpath.cmp(&b.relpath));
+    for mut row in rows {
+        let Some(track) = lib.track(&row.track_id) else { continue };
+        if !Library::is_playable(track) {
+            continue;
+        }
+        plan.scanned += 1;
+        let mut relpath = row.relpath.clone();
+        let mut abs = music_dir.join(&relpath);
+        if !abs.is_file() {
+            if let Some(d) = downloads.get(&row.track_id) {
+                let alt = music_dir.join(&d.relpath);
+                if alt.is_file() {
+                    relpath = d.relpath.clone();
+                    abs = alt;
+                }
+            }
+        }
+        let Ok(fs) = std::fs::metadata(&abs) else {
+            plan.missing += 1;
+            continue;
+        };
+        if relpath != row.relpath {
+            row.relpath = relpath.clone();
+            if persist {
+                let _ = state.store.set_sync_map(&row);
+            }
+        }
+        let size = fs.len() as i64;
+        let mtime = mtime_of(&fs);
+        let remote = remote_meta_for(lib, track);
+        // Fast path: nothing touched the file since the last snapshot.
+        if !row.audio_md5.is_empty() && size == row.file_size && (mtime - row.file_mtime).abs() <= 0.001 {
+            plan.unchanged += 1;
+            continue;
+        }
+        let task_abs = abs.clone();
+        let task_rel = relpath.clone();
+        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+            plan.missing += 1;
+            continue;
+        };
+        if row.audio_md5.is_empty() {
+            row.relpath = relpath.clone();
+            row.audio_md5 = local.md5.clone();
+            row.file_size = local.size;
+            row.file_mtime = local.mtime;
+            row.props = local.props.clone();
+            row.local_meta = local.meta.clone();
+            row.remote = remote;
+            if persist {
+                let _ = state.store.set_sync_map(&row);
+            }
+            plan.unchanged += 1;
+            continue;
+        }
+        let file_changed = local.md5 != row.audio_md5;
+        let mut fields: Vec<String> = Vec::new();
+        if file_changed {
+            for f in META_FIELDS {
+                let now = local.meta.field(f);
+                if !now.is_empty() && now != row.local_meta.field(f) && now != remote.meta.field(f) {
+                    fields.push(f.to_string());
+                }
+            }
+        }
+        let cover_changed = local.props.has_cover && (!row.props.has_cover || local.props.cover_hash != row.props.cover_hash);
+        let audio_changed = local.props.format != row.props.format
+            || local.props.bitrate.abs_diff(row.props.bitrate) > 16
+            || local.props.sample_rate != row.props.sample_rate
+            || local.props.channels != row.props.channels
+            || (local.props.duration_ms - row.props.duration_ms).abs() > 1500;
+        let title = if local.meta.title.is_empty() { remote.meta.title.clone() } else { local.meta.title.clone() };
+        let artist = if local.meta.artist.is_empty() { remote.meta.artist.clone() } else { local.meta.artist.clone() };
+        let (action, item_fields, artwork, detail) = if file_changed && audio_changed {
+            let all: Vec<String> = META_FIELDS
+                .iter()
+                .filter(|f| {
+                    let want = local.meta.field(f);
+                    !want.is_empty() && want != remote.meta.field(f)
+                })
+                .map(|f| f.to_string())
+                .collect();
+            let detail = format!(
+                "{} {} kbps -> {} {} kbps",
+                if row.props.format.is_empty() { "?" } else { row.props.format.as_str() },
+                row.props.bitrate,
+                if local.props.format.is_empty() { "?" } else { local.props.format.as_str() },
+                local.props.bitrate
+            );
+            ("replace_audio", all, cover_changed, detail)
+        } else if !fields.is_empty() || cover_changed {
+            let mut detail_parts = fields.clone();
+            if cover_changed {
+                detail_parts.push("cover".to_string());
+            }
+            let action = if fields.is_empty() { "artwork" } else { "metadata" };
+            (action, fields, cover_changed, detail_parts.join(", "))
+        } else {
+            plan.unchanged += 1;
+            continue;
+        };
+        plan.items.push(UpdateItem {
+            track_id: row.track_id.clone(),
+            title,
+            artist,
+            relpath,
+            action: action.to_string(),
+            fields: item_fields,
+            artwork,
+            detail,
+        });
+    }
+    plan
+}
+
+fn update_counts(plan: &UpdatePlan) -> (usize, usize, usize) {
+    let meta = plan.items.iter().filter(|i| i.action == "metadata").count();
+    let audio = plan.items.iter().filter(|i| i.action == "replace_audio").count();
+    let art = plan.items.iter().filter(|i| i.action != "metadata" && i.action != "replace_audio").count()
+        + plan.items.iter().filter(|i| i.action == "metadata" && i.artwork).count();
+    (meta, audio, art)
+}
+
+fn log_update_summary(state: &Arc<AppState>, plan: &UpdatePlan) {
+    if !plan.enabled {
+        return;
+    }
+    let (meta, audio, art) = update_counts(plan);
+    if plan.items.is_empty() {
+        state.sync.log(format!(
+            "Repair/tag sync: {} mapped song(s) checked, no changes to send to iBroadcast",
+            plan.scanned
+        ));
+    } else {
+        state.sync.log(format!(
+            "Repair/tag sync: {} mapped song(s) checked, {} metadata update(s), {} audio replacement(s), {} cover update(s) to send to iBroadcast",
+            plan.scanned, meta, audio, art
+        ));
+    }
+}
+
+fn log_update_preview(state: &Arc<AppState>, plan: &UpdatePlan) {
+    if !plan.enabled {
+        return;
+    }
+    for item in plan.items.iter().take(25) {
+        match item.action.as_str() {
+            "replace_audio" => state.sync.log(format!(
+                "Would replace audio in iBroadcast: {} ({}){}",
+                item.relpath,
+                item.detail,
+                if item.fields.is_empty() { String::new() } else { format!("; tags: {}", item.fields.join(", ")) }
+            )),
+            "artwork" => state.sync.log(format!("Would update cover art in iBroadcast: {}", item.relpath)),
+            _ => state.sync.log(format!(
+                "Would update metadata in iBroadcast: {} - {} ({}){}",
+                item.artist,
+                item.title,
+                item.fields.join(", "),
+                if item.artwork { "; cover" } else { "" }
+            )),
+        }
+    }
+    if plan.items.len() > 25 {
+        state.sync.log(format!("... and {} more change(s)", plan.items.len() - 25));
+    }
+}
+
+#[derive(Default)]
+struct UpdateCounts {
+    metadata: usize,
+    artwork: usize,
+    audio: usize,
+    failed: usize,
+}
+
+struct UpdateOutcome {
+    counts: UpdateCounts,
+    stopped_for_dry: bool,
+    last_error: Option<String>,
+}
+
+struct ArtistResolver {
+    name_to_id: HashMap<String, i64>,
+}
+
+impl ArtistResolver {
+    fn new(lib: &Library) -> Self {
+        let mut name_to_id = HashMap::new();
+        for (id, artist) in &lib.artists {
+            let key = val_str(artist, "name").trim().to_lowercase();
+            let numeric = id.parse::<i64>().unwrap_or(0);
+            if !key.is_empty() && numeric > 0 && !val_truthy(artist, "trashed") {
+                name_to_id.entry(key).or_insert(numeric);
+            }
+        }
+        Self { name_to_id }
+    }
+
+    async fn resolve(&mut self, state: &Arc<AppState>, name: &str) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("empty artist name");
+        }
+        let key = name.to_lowercase();
+        if let Some(id) = self.name_to_id.get(&key).copied().filter(|id| *id > 0) {
+            return Ok(id);
+        }
+        let id = state.ib.create_artist(name).await?;
+        self.name_to_id.insert(key, id);
+        Ok(id)
+    }
+}
+
+/// Send the metadata differences in `allowed` to iBroadcast for one song.
+async fn apply_metadata_patch(
+    state: &Arc<AppState>,
+    resolver: &mut ArtistResolver,
+    track_id: i64,
+    remote: &RemoteMeta,
+    local: &TrackMeta,
+    allowed: &[String],
+) -> Result<Vec<String>> {
+    let is_allowed = |f: &str| allowed.iter().any(|a| a == f);
+    let album_id = remote.album_id.parse::<i64>().ok().filter(|id| *id > 0);
+    let mut track_fields = Map::new();
+    let mut album_fields = Map::new();
+    let mut applied: Vec<String> = Vec::new();
+    for field in META_FIELDS {
+        if !is_allowed(field) {
+            continue;
+        }
+        match field {
+            "title" if !local.title.is_empty() && local.title != remote.meta.title => {
+                track_fields.insert("title".into(), json!(local.title));
+                applied.push(field.to_string());
+            }
+            "genre" if !local.genre.is_empty() && local.genre != remote.meta.genre => {
+                track_fields.insert("genre".into(), json!(local.genre));
+                track_fields.insert("genres_additional".into(), json!([]));
+                applied.push(field.to_string());
+            }
+            "year" if local.year > 0 && local.year != remote.meta.year => {
+                track_fields.insert("year".into(), json!(local.year.to_string()));
+                applied.push(field.to_string());
+            }
+            "track" if local.track > 0 && local.track != remote.meta.track => {
+                track_fields.insert("track_no".into(), json!(local.track));
+                applied.push(field.to_string());
+            }
+            "artist" if !local.artist.is_empty() && local.artist != remote.meta.artist => {
+                let id = resolver.resolve(state, &local.artist).await?;
+                track_fields.insert("artist_id".into(), json!(id));
+                applied.push(field.to_string());
+            }
+            "album" if album_id.is_some() && !local.album.is_empty() && local.album != remote.meta.album => {
+                album_fields.insert("name".into(), json!(local.album));
+                applied.push(field.to_string());
+            }
+            "album_artist" if album_id.is_some() && !local.album_artist.is_empty() && local.album_artist != remote.meta.album_artist => {
+                let id = resolver.resolve(state, &local.album_artist).await?;
+                album_fields.insert("artist_id".into(), json!(id));
+                applied.push(field.to_string());
+            }
+            _ => {}
+        }
+    }
+    if is_allowed("year") && album_id.is_some() && local.year > 0 && local.year != remote.album_year {
+        album_fields.insert("year".into(), json!(local.year.to_string()));
+        applied.push("album_year".to_string());
+    }
+    if !track_fields.is_empty() {
+        state.ib.update_track_metadata(track_id, &track_fields).await?;
+    }
+    if let (Some(album_id), false) = (album_id, album_fields.is_empty()) {
+        state.ib.update_album_metadata(album_id, &album_fields).await?;
+    }
+    Ok(applied)
+}
+
+async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapshot, cache: &mut HashMap<String, i64>) -> Result<()> {
+    let Some((data, mime)) = local.cover.clone() else {
+        bail!("local file has no cover image to upload");
+    };
+    let artwork_id = if let Some(id) = cache.get(&local.props.cover_hash).copied() {
+        id
+    } else {
+        let ext = if mime.contains("png") {
+            "png"
+        } else if mime.contains("webp") {
+            "webp"
+        } else {
+            "jpg"
+        };
+        let id = state.ib.upload_artwork(data, &format!("cover.{ext}"), &mime).await?;
+        cache.insert(local.props.cover_hash.clone(), id);
+        id
+    };
+    state.ib.set_artwork(&[track_id], artwork_id).await?;
+    Ok(())
+}
+
+struct Touched {
+    track_id: String,
+    relpath: String,
+    local: LocalSnapshot,
+    pushed: Vec<String>,
+    artist: String,
+    title: String,
+}
+
+/// After changes were sent, refresh the library, keep the map in step with the
+/// local files, and report fields that iBroadcast did not confirm.
+async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: &mut UpdateCounts) -> Option<String> {
+    if touched.is_empty() {
+        return None;
+    }
+    if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
+        state.sync.log(format!("Could not refresh the library after changes: {err}"));
+        return None;
+    }
+    let fresh_lib = state.library.snapshot();
+    let mut last_error = None;
+    for t in touched {
+        let Some(mut row) = state.store.get_sync_map(&t.track_id) else { continue };
+        row.relpath = t.relpath.clone();
+        row.local_meta = t.local.meta.clone();
+        row.props = t.local.props.clone();
+        row.audio_md5 = t.local.md5.clone();
+        if let Ok(md) = std::fs::metadata(state.cfg.music_dir.join(&t.relpath)) {
+            row.file_size = md.len() as i64;
+            row.file_mtime = mtime_of(&md);
+        }
+        let mut unconfirmed: Vec<String> = Vec::new();
+        if let Some(track) = fresh_lib.track(&t.track_id) {
+            let remote = remote_meta_for(&fresh_lib, track);
+            for f in &t.pushed {
+                let confirmed = if f == "album_year" {
+                    remote.album_year == t.local.meta.year
+                } else {
+                    t.local.meta.field(f) == remote.meta.field(f)
+                };
+                if !confirmed {
+                    unconfirmed.push(f.clone());
+                }
+            }
+            row.remote = remote;
+        }
+        let _ = state.store.set_sync_map(&row);
+        if !unconfirmed.is_empty() {
+            counts.failed += 1;
+            let msg = format!(
+                "iBroadcast did not confirm the metadata update for {} - {} ({})",
+                t.artist,
+                t.title,
+                unconfirmed.join(", ")
+            );
+            state.sync.log(msg.clone());
+            last_error = Some(msg);
+        }
+    }
+    last_error
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingReplacement {
+    new_id: i64,
+    relpath: String,
+}
+
+fn load_pending(state: &AppState) -> HashMap<String, PendingReplacement> {
+    state.store.get_json("pending_replacements").unwrap_or_default()
+}
+
+fn save_pending(state: &AppState, pending: &HashMap<String, PendingReplacement>) {
+    if pending.is_empty() {
+        let _ = state.store.delete_setting("pending_replacements");
+    } else {
+        let _ = state.store.set_json("pending_replacements", pending);
+    }
+}
+
+fn playlists_with_track(lib: &Library, track_id: i64) -> Vec<(i64, Vec<i64>)> {
+    lib.playlists
+        .iter()
+        .filter_map(|(pid, pl)| {
+            let tracks = Library::playlist_track_ids(pl);
+            if tracks.contains(&track_id) {
+                pid.parse::<i64>().ok().map(|id| (id, tracks))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Finish earlier audio replacements that stopped halfway: keep using the uploaded
+/// track (never upload again), set tags and cover, trash the old track, move playlists.
+async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
+    let pending = load_pending(state);
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut resumed = 0usize;
+    for (old_key, p) in pending {
+        let Ok(old_id) = old_key.parse::<i64>() else { continue };
+        let abs = state.cfg.music_dir.join(&p.relpath);
+        let task_abs = abs.clone();
+        let task_rel = p.relpath.clone();
+        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+            state.sync.log(format!("Earlier replacement for {} cannot continue: file is missing", p.relpath));
+            continue;
+        };
+        let live = state.library.snapshot();
+        let mut resolver = ArtistResolver::new(&live);
+        let mut artwork_cache: HashMap<String, i64> = HashMap::new();
+        match finish_replacement(state, &old_key, old_id, p.new_id, &p.relpath, &local, &mut resolver, &mut artwork_cache).await {
+            Ok(()) => resumed += 1,
+            Err(err) => state.sync.log(format!("Could not finish earlier replacement for {}: {err}", p.relpath)),
+        }
+    }
+    if resumed > 0 {
+        state.sync.log(format!("Finished {resumed} earlier audio replacement(s) without uploading again"));
+    }
+    resumed
+}
+
+/// Upload repaired or upgraded audio as a new iBroadcast track. The upload is
+/// recorded as pending before anything else happens, so a failure later never
+/// causes a second upload of the same file.
+async fn replace_audio_track(
+    state: &Arc<AppState>,
+    track_id: &str,
+    old_id: i64,
+    relpath: &str,
+    local: &LocalSnapshot,
+    resolver: &mut ArtistResolver,
+    artwork_cache: &mut HashMap<String, i64>,
+) -> Result<()> {
+    let pending = load_pending(state);
+    if let Some(p) = pending.get(track_id) {
+        return finish_replacement(state, track_id, old_id, p.new_id, &p.relpath, local, resolver, artwork_cache).await;
+    }
+    // Do not upload audio that iBroadcast already has. This also catches an earlier
+    // upload that timed out locally but did reach iBroadcast.
+    if let Ok(md5s) = state.ib.remote_md5s().await {
+        if md5s.contains(&local.md5.to_lowercase()) {
+            bail!("this audio is already in iBroadcast (same file checksum), so it was not uploaded again; check iBroadcast for an existing copy");
+        }
+    }
+    let abs = state.cfg.music_dir.join(relpath);
+    let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
+    let new_id = state.ib.upload_audio(&abs, &filename, relpath).await?;
+    let mut pending = load_pending(state);
+    pending.insert(track_id.to_string(), PendingReplacement { new_id, relpath: relpath.to_string() });
+    save_pending(state, &pending);
+    finish_replacement(state, track_id, old_id, new_id, relpath, local, resolver, artwork_cache).await
+}
+
+/// Second half of an audio replacement: tags, cover, rating, trash, playlists, map.
+/// Can run again safely after a failure; it never uploads.
+async fn finish_replacement(
+    state: &Arc<AppState>,
+    old_key: &str,
+    old_id: i64,
+    new_id: i64,
+    relpath: &str,
+    local: &LocalSnapshot,
+    resolver: &mut ArtistResolver,
+    artwork_cache: &mut HashMap<String, i64>,
+) -> Result<()> {
+    let live = state.library.snapshot();
+    let playlists = playlists_with_track(&live, old_id);
+    let old_track = live.track(old_key).cloned();
+    let old_remote = old_track.as_ref().map(|t| remote_meta_for(&live, t)).unwrap_or_default();
+    let old_rating = old_track.as_ref().map(|t| val_i64(t, "rating")).unwrap_or(0);
+    // Refresh so the uploaded track shows up in the library.
+    state.library.refresh(&state.ib, true, 0).await?;
+    let fresh = state.library.snapshot();
+    let new_key = new_id.to_string();
+    let Some(new_track) = fresh.track(&new_key).cloned() else {
+        bail!("uploaded track {new_id} is not in the iBroadcast library yet; the next sync will finish the replacement without uploading again");
+    };
+    // Local tags win. Empty local tags keep the old track's values (a tag-stripped repair).
+    let mut desired = local.meta.clone();
+    if desired.title.is_empty() {
+        desired.title = old_remote.meta.title.clone();
+    }
+    if desired.artist.is_empty() {
+        desired.artist = old_remote.meta.artist.clone();
+    }
+    if desired.album.is_empty() {
+        desired.album = old_remote.meta.album.clone();
+    }
+    if desired.album_artist.is_empty() {
+        desired.album_artist = old_remote.meta.album_artist.clone();
+    }
+    if desired.genre.is_empty() {
+        desired.genre = old_remote.meta.genre.clone();
+    }
+    if desired.year == 0 {
+        desired.year = old_remote.meta.year;
+    }
+    if desired.track == 0 {
+        desired.track = old_remote.meta.track;
+    }
+    let new_remote = remote_meta_for(&fresh, &new_track);
+    let all_fields: Vec<String> = META_FIELDS.iter().map(|f| f.to_string()).collect();
+    apply_metadata_patch(state, resolver, new_id, &new_remote, &desired, &all_fields)
+        .await
+        .with_context(|| format!("could not set tags on uploaded track {new_id}; the next sync will try again without uploading again"))?;
+    if local.props.has_cover {
+        if let Err(err) = push_artwork(state, new_id, local, artwork_cache).await {
+            state.sync.log(format!("Uploaded replacement {new_id}, but could not set its cover: {err}"));
+        }
+    }
+    if old_rating != 0 && val_i64(&new_track, "rating") == 0 {
+        if let Err(err) = state.ib.rate_track(new_id, old_rating).await {
+            state.sync.log(format!("Uploaded replacement {new_id}, but could not copy its rating: {err}"));
+        }
+    }
+    // Move the old track to the trash once (skip when that already happened).
+    let old_gone = fresh.track(old_key).map(|t| val_truthy(t, "trashed")).unwrap_or(true);
+    if !old_gone {
+        state.ib.trash_tracks(&[old_id]).await.with_context(|| {
+            format!("could not move old track {old_id} to trash; the next sync will try again without uploading again")
+        })?;
+    }
+    // Point playlists at the new track.
+    let mut playlist_error: Option<String> = None;
+    for (pid, tracks) in &playlists {
+        let updated: Vec<i64> = tracks.iter().map(|id| if *id == old_id { new_id } else { *id }).collect();
+        if let Err(err) = state.ib.playlist_update(*pid, Some(&updated), None, None).await {
+            state.sync.log(format!("Replaced track in iBroadcast, but could not update playlist {pid}: {err}"));
+            playlist_error = Some(format!("playlist {pid}: {err}"));
+        }
+    }
+    let _ = state.library.refresh(&state.ib, true, 0).await;
+    let fresh = state.library.snapshot();
+    let remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
+    let abs = state.cfg.music_dir.join(relpath);
+    let size = std::fs::metadata(&abs).map(|m| m.len() as i64).unwrap_or(local.size);
+    let mtime = file_mtime(&abs);
+    let old_quality = state
+        .store
+        .all_downloads()
+        .get(old_key)
+        .map(|d| d.quality.clone())
+        .unwrap_or_else(|| "orig".to_string());
+    let old_downtify_id = state.store.get_sync_map(old_key).map(|r| r.downtify_id).unwrap_or_default();
+    state.store.set_download(&new_key, relpath, size, mtime, &old_quality)?;
+    state.store.delete_download(old_key);
+    state.store.delete_sync_map(old_key);
+    state.store.set_sync_map(&SyncMapRow {
+        track_id: new_key.clone(),
+        relpath: relpath.to_string(),
+        downtify_id: old_downtify_id,
+        audio_md5: local.md5.clone(),
+        file_size: size,
+        file_mtime: mtime,
+        props: local.props.clone(),
+        local_meta: local.meta.clone(),
+        remote,
+        updated_at: now_iso(),
+    })?;
+    state.store.set_track_alias(old_key, &new_key)?;
+    if let Some(err) = playlist_error {
+        bail!("audio was replaced, but the playlist update failed ({err}); the next sync will retry the playlist update");
+    }
+    let mut pending = load_pending(state);
+    pending.remove(old_key);
+    save_pending(state, &pending);
+    state.sync.log(format!(
+        "Replaced audio in iBroadcast: {relpath} (new track {new_id}; old track {old_id} moved to trash{})",
+        if playlists.is_empty() { String::new() } else { format!("; {} playlist(s) updated", playlists.len()) }
+    ));
+    Ok(())
+}
+
+async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOutcome {
+    let mut outcome = UpdateOutcome { counts: UpdateCounts::default(), stopped_for_dry: false, last_error: None };
+    let lib = state.library.snapshot();
+    let mut resolver = ArtistResolver::new(&lib);
+    let mut artwork_cache: HashMap<String, i64> = HashMap::new();
+    let mut touched: Vec<Touched> = Vec::new();
+    for item in &plan.items {
+        if dry_run_enabled(state) {
+            outcome.stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+            state.sync.log("What-if mode turned on while sync was running: stopped sending changes to iBroadcast");
+            break;
+        }
+        let abs = state.cfg.music_dir.join(&item.relpath);
+        let task_abs = abs.clone();
+        let task_rel = item.relpath.clone();
+        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+            outcome.counts.failed += 1;
+            let msg = format!("file is no longer readable: {}", item.relpath);
+            state.sync.log(format!("Failed to sync {} - {}: {msg}", item.artist, item.title));
+            outcome.last_error = Some(msg);
+            continue;
+        };
+        let Some(track) = lib.track(&item.track_id) else { continue };
+        let remote = remote_meta_for(&lib, track);
+        let Some(track_id) = item.track_id.parse::<i64>().ok().filter(|id| *id > 0) else {
+            outcome.counts.failed += 1;
+            outcome.last_error = Some(format!("bad iBroadcast track id {}", item.track_id));
+            continue;
+        };
+        if item.action == "replace_audio" {
+            match replace_audio_track(state, &item.track_id, track_id, &item.relpath, &local, &mut resolver, &mut artwork_cache).await {
+                Ok(()) => outcome.counts.audio += 1,
+                Err(err) => {
+                    outcome.counts.failed += 1;
+                    state.sync.log(format!("Could not replace audio for {}: {err}", item.relpath));
+                    outcome.last_error = Some(err.to_string());
+                }
+            }
+            continue;
+        }
+        let mut pushed: Vec<String> = Vec::new();
+        let mut did_artwork = false;
+        let mut errors: Vec<String> = Vec::new();
+        if item.action == "metadata" && !item.fields.is_empty() {
+            match apply_metadata_patch(state, &mut resolver, track_id, &remote, &local.meta, &item.fields).await {
+                Ok(fields) => pushed = fields,
+                Err(err) => errors.push(format!("metadata: {err}")),
+            }
+        }
+        if errors.is_empty() && (item.artwork || item.action == "artwork") {
+            match push_artwork(state, track_id, &local, &mut artwork_cache).await {
+                Ok(()) => did_artwork = true,
+                Err(err) => errors.push(format!("cover: {err}")),
+            }
+        }
+        if !errors.is_empty() {
+            outcome.counts.failed += 1;
+            let msg = errors.join("; ");
+            state.sync.log(format!("Failed to update iBroadcast for {} - {}: {msg}", item.artist, item.title));
+            outcome.last_error = Some(msg);
+            continue;
+        }
+        if !pushed.is_empty() {
+            outcome.counts.metadata += 1;
+            state.sync.log(format!("Updated metadata in iBroadcast: {} - {} ({})", item.artist, item.title, pushed.join(", ")));
+        }
+        if did_artwork {
+            outcome.counts.artwork += 1;
+            state.sync.log(format!("Updated cover art in iBroadcast: {}", item.relpath));
+        }
+        touched.push(Touched {
+            track_id: item.track_id.clone(),
+            relpath: item.relpath.clone(),
+            local,
+            pushed,
+            artist: item.artist.clone(),
+            title: item.title.clone(),
+        });
+    }
+    if let Some(err) = finalize_touched(state, touched, &mut outcome.counts).await {
+        outcome.last_error = Some(err);
+    }
+    outcome
+}
+

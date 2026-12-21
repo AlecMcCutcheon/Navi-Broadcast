@@ -1,0 +1,8 @@
+target
+data
+music
+.env
+.git
+*.part
+*.nbpart
+*.part-*

@@ -1,0 +1,42 @@
+[package]
+name = "navi-broadcast"
+version = "1.0.0"
+edition = "2021"
+description = "A Navidrome-style Subsonic API and download sync for iBroadcast"
+license = "MIT"
+
+[lib]
+name = "navi_broadcast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "navi-broadcast"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+lofty = "0.22"
+md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = true
+lto = "thin"
