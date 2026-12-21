@@ -3,6 +3,8 @@ data
 music
 .env
 .git
+.github
+compose*.yaml
 *.part
 *.nbpart
 *.part-*

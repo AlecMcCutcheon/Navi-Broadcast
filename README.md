@@ -71,6 +71,17 @@ APP_DATA_FOLDER=/srv/navi-broadcast/data
 MUSIC_FOLDER=/srv/music
 ```
 
+Without Compose, map the same two folders and port with `podman run` or `docker run`:
+
+```bash
+podman run -d --name navi-broadcast --restart unless-stopped \
+  -p 4533:4533 \
+  -v /srv/navi-broadcast/data:/data:Z \
+  -v /srv/music:/music:Z \
+  ghcr.io/alecmccutcheon/navi-broadcast:latest
+# docker uses the same command; drop :Z on Docker or non-SELinux systems.
+```
+
 Do not map a folder to `/data` that another app also writes to. Keep it for Navi-Broadcast only.
 
 ### First run
