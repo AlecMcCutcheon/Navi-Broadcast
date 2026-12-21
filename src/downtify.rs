@@ -33,6 +33,17 @@ pub struct DwnPlaylistInfo {
     pub name: String,
     pub display_name: String,
     pub owner: String,
+    pub liked: bool,
+    pub manual: bool,
+    pub can_edit_tracks: bool,
+    pub track_ids: Vec<String>,
+}
+
+impl DwnPlaylistInfo {
+    /// True when Navi-Broadcast may add or remove songs in this Downtify playlist.
+    pub fn editable_manual(&self) -> bool {
+        self.manual && self.can_edit_tracks && !self.liked
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -544,24 +555,12 @@ pub async fn fetch_directory(state: &AppState) -> Result<DwnDirectoryReply> {
             }
         }
     }
-    let playlists_url = format!("{base}/api/v1/playlists");
-    let mut req = state.http.get(&playlists_url).timeout(DIRECTORY_TIMEOUT);
-    if let Some(t) = auth {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
-            "Downtify refused the saved login/token. Reconnect Downtify so it can read users and playlist owners.".to_string()
-        } else {
-            let snip = text.trim().chars().take(160).collect::<String>();
-            format!("Downtify playlists returned HTTP {status}: {snip}")
-        };
-        bail!("{msg}");
-    }
-    let value: Value = serde_json::from_str(&text).context("Downtify playlists reply is not valid JSON")?;
+    let playlists = fetch_playlists(state).await?;
+    Ok(DwnDirectoryReply { users, playlists })
+}
+
+fn parse_playlists(text: &str) -> Result<Vec<DwnPlaylistInfo>> {
+    let value: Value = serde_json::from_str(text).context("Downtify playlists reply is not valid JSON")?;
     let list = value.as_array().ok_or_else(|| anyhow!("Downtify playlists reply is not a list"))?;
     let mut playlists = Vec::new();
     for item in list {
@@ -576,9 +575,118 @@ pub async fn fetch_directory(state: &AppState) -> Result<DwnDirectoryReply> {
             .trim()
             .to_string();
         let owner = item.get("owner").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        playlists.push(DwnPlaylistInfo { name, display_name, owner });
+        let liked = item.get("liked").and_then(|v| v.as_bool()).unwrap_or(false);
+        let manual = item.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mine = item.get("mine").and_then(|v| v.as_bool()).unwrap_or(false);
+        let can_edit_tracks = item.get("can_edit_tracks").and_then(|v| v.as_bool()).unwrap_or(false) || mine;
+        let track_ids = item
+            .get("track_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        playlists.push(DwnPlaylistInfo {
+            name,
+            display_name,
+            owner,
+            liked,
+            manual,
+            can_edit_tracks,
+            track_ids,
+        });
     }
-    Ok(DwnDirectoryReply { users, playlists })
+    Ok(playlists)
+}
+
+/// Read every playlist Downtify shows the saved account, including its track
+/// IDs, owner, liked flag and whether the account may edit its songs.
+pub async fn fetch_playlists(state: &AppState) -> Result<Vec<DwnPlaylistInfo>> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Add the Downtify URL and login first.");
+    }
+    let base = saved_url(state);
+    let token = auth_token(state);
+    let playlists_url = format!("{base}/api/v1/playlists");
+    let mut req = state.http.get(&playlists_url).timeout(DIRECTORY_TIMEOUT);
+    if let Some(t) = token.as_deref().filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
+            "Downtify refused the saved login/token. Reconnect Downtify so it can read users and playlist owners.".to_string()
+        } else {
+            let snip = text.trim().chars().take(160).collect::<String>();
+            format!("Downtify playlists returned HTTP {status}: {snip}")
+        };
+        bail!("{msg}");
+    }
+    parse_playlists(&text)
+}
+
+async fn write_request(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Add the Downtify URL and login first.");
+    }
+    let base = saved_url(state);
+    let url = format!("{base}{path}");
+    let token = auth_token(state);
+    let mut req = state.http.request(method, &url).timeout(REQUEST_TIMEOUT);
+    if let Some(t) = token.as_deref().filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            bail!("Downtify refused the saved login/token while changing a playlist. Reconnect Downtify.");
+        }
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(String::from))
+            .unwrap_or_else(|| text.trim().chars().take(160).collect());
+        bail!("Downtify returned HTTP {status}: {detail}");
+    }
+    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Create an empty manual Downtify playlist owned by the connected account.
+pub async fn create_playlist(state: &AppState, name: &str) -> Result<()> {
+    write_request(state, reqwest::Method::POST, "/api/v1/playlists", Some(json!({ "name": name }))).await.map(|_| ())
+}
+
+/// Add or remove track IDs in a manual Downtify playlist, addressed by name.
+pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], remove: &[String]) -> Result<()> {
+    if add.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), json!(name));
+    if !add.is_empty() {
+        body.insert("add".into(), json!(add));
+    }
+    if !remove.is_empty() {
+        body.insert("remove".into(), json!(remove));
+    }
+    write_request(state, reqwest::Method::POST, "/api/v1/playlists/tracks", Some(Value::Object(body))).await.map(|_| ())
+}
+
+/// Like or unlike one track for the connected Downtify account.
+pub async fn set_like(state: &AppState, track_id: &str, liked: bool) -> Result<()> {
+    write_request(state, reqwest::Method::PUT, "/api/v1/likes", Some(json!({ "track_id": track_id, "liked": liked }))).await.map(|_| ())
 }
 
 /// Read the live Downtify library and store it as the current snapshot.
@@ -665,6 +773,8 @@ pub fn disconnect(state: &AppState) {
         "pending_uploads",
         crate::folders::K_DIRECTORY,
         crate::folders::K_FOLDERS,
+        crate::playlists::K_STATE,
+        crate::playlists::K_STATUS,
     ] {
         let _ = state.store.delete_setting(key);
     }

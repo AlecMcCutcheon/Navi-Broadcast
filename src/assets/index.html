@@ -37,248 +37,317 @@
 
     <section id="app-view" class="hidden">
       <header class="topbar">
-        <div class="brand"><span class="logo">NB</span><div><h1>Navi-Broadcast</h1><p class="muted">Subsonic API and download sync for iBroadcast</p></div></div>
+        <div class="brand"><span class="logo">NB</span><div><h1>Navi-Broadcast</h1><p class="muted">Subsonic API and two-way sync for iBroadcast</p></div></div>
+        <nav class="tabs" role="tablist" aria-label="Sections">
+          <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="dashboard">Dashboard</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="library">Library</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="playlists">Playlists</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="activity">Activity</button>
+          <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+        </nav>
         <div class="topbar-right"><span id="who" class="pill"></span><button id="logout-btn" class="btn ghost">Sign out</button></div>
       </header>
 
       <div id="banner" class="banner hidden"></div>
 
-      <section class="stats">
-        <div class="stat"><span id="stat-tracks" class="stat-num">-</span><span class="stat-label">Tracks in iBroadcast</span></div>
-        <div class="stat"><span id="stat-albums" class="stat-num">-</span><span class="stat-label">Albums</span></div>
-        <div class="stat"><span id="stat-artists" class="stat-num">-</span><span class="stat-label">Artists</span></div>
-        <div class="stat"><span id="stat-playlists" class="stat-num">-</span><span class="stat-label">Playlists</span></div>
-        <div class="stat"><span id="stat-library-time" class="stat-small">-</span><span class="stat-label">Library updated</span></div>
+      <!-- ============================================================ Dashboard -->
+      <section class="tab-panel" id="panel-dashboard" data-panel="dashboard" role="tabpanel">
+        <section class="stats">
+          <div class="stat"><span id="stat-tracks" class="stat-num">-</span><span class="stat-label">Tracks in iBroadcast</span></div>
+          <div class="stat"><span id="stat-albums" class="stat-num">-</span><span class="stat-label">Albums</span></div>
+          <div class="stat"><span id="stat-artists" class="stat-num">-</span><span class="stat-label">Artists</span></div>
+          <div class="stat"><span id="stat-playlists" class="stat-num">-</span><span class="stat-label">Playlists</span></div>
+          <div class="stat"><span id="stat-library-time" class="stat-small">-</span><span class="stat-label">Library updated</span></div>
+        </section>
+
+        <article class="card wide" id="checklist-card">
+          <div class="card-head">
+            <div>
+              <h2>Setup checklist</h2>
+              <p class="muted">Finish these steps in order before Navi-Broadcast downloads or changes anything. The Downtify API details are required: they give every song its Downtify track ID in the map.</p>
+            </div>
+            <span id="checklist-next" class="badge warn">Step 1</span>
+          </div>
+          <ol id="checklist-steps" class="checklist"></ol>
+          <div class="stack">
+            <div id="step-downtify" class="step-body">
+              <h3>Step 1: Downtify API details</h3>
+              <p class="muted small">Downtify gives each song a stable track ID and serves its library at <code>/api/v1/library</code> (port 8000 by default). Enter the address this server can reach, for example <code>http://downtify:8000</code>. Username and password are used once to get a device token; the password is never stored. If Downtify has accounts turned off, leave both empty.</p>
+              <form id="downtify-form" class="stack">
+                <div class="row wrap">
+                  <label class="grow">Downtify URL<input id="downtify-url" autocomplete="off" placeholder="http://downtify:8000" required></label>
+                  <label>Username<input id="downtify-username" autocomplete="off" placeholder="Downtify login"></label>
+                  <label>Password<input id="downtify-password" type="password" autocomplete="off" placeholder="Never stored"></label>
+                </div>
+                <details><summary>Use a Downtify token instead</summary>
+                  <label>Token<input id="downtify-token" autocomplete="off" placeholder="dtfy_…"></label>
+                  <p class="muted small">A token from Downtify's <code>POST /api/auth/token</code>. Leave blank to use username and password.</p>
+                </details>
+                <p id="downtify-error" class="error hidden"></p>
+                <div class="row wrap gap">
+                  <button type="submit" class="btn primary">Connect Downtify</button>
+                  <button id="downtify-disconnect" type="button" class="btn danger hidden">Disconnect Downtify</button>
+                  <span id="downtify-status" class="muted small"></span>
+                </div>
+              </form>
+            </div>
+            <div id="step-link" class="step-body stack">
+              <div class="row wrap gap">
+                <button id="scan-link-btn" type="button" class="btn primary">Scan Downtify &amp; link library</button>
+                <span id="scan-link-msg" class="muted small"></span>
+              </div>
+              <span id="folder-check" class="muted small"></span>
+            </div>
+            <div id="step-recheck" class="step-body row wrap gap">
+              <button id="recheck-btn" type="button" class="btn primary">Run sync check (recheck both libraries)</button>
+              <span id="recheck-msg" class="muted small"></span>
+            </div>
+            <div id="step-upload" class="step-body stack">
+              <div class="row wrap gap">
+                <button id="upload-missing-btn" type="button" class="btn primary">Upload missing songs to iBroadcast</button>
+                <span id="upload-missing-msg" class="muted small"></span>
+              </div>
+              <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. After each upload it waits up to 4 minutes for iBroadcast to list the song (searching by title, artist and length if needed), then uploads it again once if it still does not show. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on, and retry pending uploads by themselves when download sync is on and What-if is off.</span>
+            </div>
+            <div id="step-download" class="step-body stack">
+              <label class="switch"><input id="download-sync-toggle" type="checkbox"><span class="slider"></span><span>Enable download sync from iBroadcast</span></label>
+              <span id="download-sync-msg" class="muted small"></span>
+            </div>
+          </div>
+        </article>
+
+        <div class="grid">
+          <article class="card" id="sync-card">
+            <h2>Sync control</h2>
+            <div class="auto-sync-row">
+              <span id="auto-sync-badge" class="badge">Auto sync</span>
+              <span id="auto-sync-info" class="muted small"></span>
+              <span class="spacer"></span>
+              <button id="auto-sync-start" type="button" class="btn tiny primary">Start auto sync</button>
+              <button id="auto-sync-stop" type="button" class="btn tiny danger">Stop sync</button>
+            </div>
+            <p id="auto-sync-msg" class="muted small"></p>
+            <div class="syncbox">
+              <div class="sync-head"><span id="sync-phase" class="badge">idle</span><span id="sync-summary" class="muted small"></span></div>
+              <div class="progress"><div id="sync-bar" class="progress-fill"></div></div>
+              <p id="sync-last" class="muted small">No sync has run yet.</p>
+            </div>
+            <form id="sync-form" class="stack">
+              <div class="row wrap">
+                <label class="grow">Check for new songs every (seconds)<input id="sync-interval" type="number" min="0" max="604800" step="1" required></label>
+                <label>Quality<select id="sync-quality"><option value="orig">Original file (fallback 128 kbps MP3)</option><option value="128">128 kbps MP3</option></select></label>
+              </div>
+              <div class="row gap wrap">
+                <button type="submit" class="btn">Save settings</button>
+                <button id="sync-now" type="button" class="btn primary">Sync now</button>
+                <button id="sync-next" type="button" class="btn">Sync next song</button>
+                <span id="sync-msg" class="muted small"></span>
+              </div>
+              <p id="next-song-msg" class="muted small"></p>
+            </form>
+            <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song. It needs checklist steps 1 to 4 (not step 5) and What-if off. <strong>Sync now</strong> runs one sync even while auto sync is paused. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
+            <details open><summary>Recent log</summary><pre id="sync-logs" class="logs"></pre></details>
+          </article>
+
+          <article class="card" id="parallel-card">
+            <div class="card-head">
+              <div>
+                <h2>Parallel work</h2>
+                <p class="muted small">Download workers fetch several songs at once. Every song is checked against the map before its download starts, and Downtify confirmations are saved one at a time. Playlist sync runs beside downloads.</p>
+              </div>
+              <span id="parallel-badge" class="badge">idle</span>
+            </div>
+            <div class="plan-summary" id="parallel-summary"></div>
+            <div class="worker-grid" id="parallel-workers"></div>
+            <p id="parallel-note" class="muted small"></p>
+            <p class="muted small">Set the number of download workers with <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8, default 3). Set how often playlists sync by themselves with <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (default 60, 0 turns it off).</p>
+          </article>
+        </div>
+
+        <article class="card wide" id="whatif-card">
+          <div class="card-head">
+            <div>
+              <h2>What-if preview</h2>
+              <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, and what iBroadcast edits it would apply to local files, without changing iBroadcast or local files while What-if mode is on. <strong>Refresh preview</strong> reloads the iBroadcast library first; the automatic refresh uses the cached library.</p>
+            </div>
+            <label class="switch"><input id="dry-run-toggle" type="checkbox"><span class="slider"></span><span>What-if mode (dry run)</span></label>
+          </div>
+          <p id="dry-run-note" class="muted small"></p>
+          <div class="plan-summary" id="plan-summary"></div>
+          <div class="whatif-grid">
+            <div>
+              <div class="subhead"><h3>Would download from iBroadcast</h3><button id="preview-refresh" class="btn tiny" type="button">Refresh preview</button></div>
+              <div id="plan-download-list" class="list"></div>
+            </div>
+            <div>
+              <div class="subhead"><h3>Skipped (already in folder)</h3><span id="dup-count" class="badge ok">0 duplicates</span></div>
+              <div id="plan-skip-list" class="list"></div>
+            </div>
+          </div>
+          <div class="subhead"><h3>Changes to sync</h3><span id="update-count" class="badge ok">0 changes</span></div>
+          <div id="update-list" class="list"></div>
+          <div class="subhead"><h3>Would upload to iBroadcast</h3><span id="upload-count" class="badge ok">0 uploads</span></div>
+          <div id="upload-list" class="list"></div>
+        </article>
       </section>
 
-      <article class="card wide" id="checklist-card">
-        <div class="card-head">
-          <div>
-            <h2>Setup checklist</h2>
-            <p class="muted">Finish these steps in order before Navi-Broadcast downloads or changes anything. The Downtify API details are required: they give every song its Downtify track ID in the map.</p>
-          </div>
-          <span id="checklist-next" class="badge warn">Step 1</span>
-        </div>
-        <ol id="checklist-steps" class="checklist"></ol>
-        <div class="stack">
-          <div id="step-downtify" class="step-body">
-            <h3>Step 1: Downtify API details</h3>
-            <p class="muted small">Downtify gives each song a stable track ID and serves its library at <code>/api/v1/library</code> (port 8000 by default). Enter the address this server can reach, for example <code>http://downtify:8000</code>. Username and password are used once to get a device token; the password is never stored. If Downtify has accounts turned off, leave both empty.</p>
-            <form id="downtify-form" class="stack">
-              <div class="row wrap">
-                <label class="grow">Downtify URL<input id="downtify-url" autocomplete="off" placeholder="http://downtify:8000" required></label>
-                <label>Username<input id="downtify-username" autocomplete="off" placeholder="Downtify login"></label>
-                <label>Password<input id="downtify-password" type="password" autocomplete="off" placeholder="Never stored"></label>
-              </div>
-              <details><summary>Use a Downtify token instead</summary>
-                <label>Token<input id="downtify-token" autocomplete="off" placeholder="dtfy_…"></label>
-                <p class="muted small">A token from Downtify's <code>POST /api/auth/token</code>. Leave blank to use username and password.</p>
-              </details>
-              <p id="downtify-error" class="error hidden"></p>
-              <div class="row wrap gap">
-                <button type="submit" class="btn primary">Connect Downtify</button>
-                <button id="downtify-disconnect" type="button" class="btn danger hidden">Disconnect Downtify</button>
-                <span id="downtify-status" class="muted small"></span>
-              </div>
-            </form>
-          </div>
-          <div id="step-link" class="step-body stack">
-            <div class="row wrap gap">
-              <button id="scan-link-btn" type="button" class="btn primary">Scan Downtify &amp; link library</button>
-              <span id="scan-link-msg" class="muted small"></span>
+      <!-- ============================================================== Library -->
+      <section class="tab-panel hidden" id="panel-library" data-panel="library" role="tabpanel">
+        <article class="card wide" id="library-card">
+          <div class="card-head">
+            <div>
+              <h2>Library &amp; sync status</h2>
+              <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced? A file in Downtify's own slskd/ext folder is linked but not in the shared folder.</p>
             </div>
-            <span id="folder-check" class="muted small"></span>
+            <button id="library-refresh" class="btn tiny" type="button">Refresh status</button>
           </div>
-          <div id="step-recheck" class="step-body row wrap gap">
-            <button id="recheck-btn" type="button" class="btn primary">Run sync check (recheck both libraries)</button>
-            <span id="recheck-msg" class="muted small"></span>
+          <div id="library-notes" class="muted small"></div>
+          <div id="library-summary" class="plan-summary"></div>
+          <div class="row wrap gap">
+            <label>Show<select id="library-filter">
+              <option value="all">All songs</option>
+              <option value="synced">Synced</option>
+              <option value="changed">Local file changed (sync pending)</option>
+              <option value="missing_file">Linked, file missing</option>
+              <option value="downtify_storage">Linked, file in Downtify's slskd/ext folder</option>
+              <option value="only_downtify">Only in Downtify</option>
+              <option value="only_ibroadcast">Only in iBroadcast</option>
+              <option value="ibroadcast_missing">iBroadcast song gone</option>
+            </select></label>
+            <label class="grow">Search<input id="library-search" autocomplete="off" placeholder="Title, artist, album, ID or file"></label>
           </div>
-          <div id="step-upload" class="step-body stack">
-            <div class="row wrap gap">
-              <button id="upload-missing-btn" type="button" class="btn primary">Upload missing songs to iBroadcast</button>
-              <span id="upload-missing-msg" class="muted small"></span>
-            </div>
-            <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. After each upload it waits up to 4 minutes for iBroadcast to list the song (searching by title, artist and length if needed), then uploads it again once if it still does not show. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on, and retry pending uploads by themselves when download sync is on and What-if is off.</span>
-          </div>
-          <div id="step-download" class="step-body stack">
-            <label class="switch"><input id="download-sync-toggle" type="checkbox"><span class="slider"></span><span>Enable download sync from iBroadcast</span></label>
-            <span id="download-sync-msg" class="muted small"></span>
-          </div>
-        </div>
-      </article>
+          <p id="library-count" class="muted small"></p>
+          <div id="library-list" class="list lib-list"></div>
+        </article>
+      </section>
 
-      <div class="grid">
-        <article class="card" id="ib-card">
-          <h2>iBroadcast account</h2>
-          <div id="ib-disconnected">
-            <p class="muted">Create an app in iBroadcast (<a href="https://media.ibroadcast.com" target="_blank" rel="noopener">media.ibroadcast.com</a> → Apps → developer), then paste its Client ID here. You will get a code to approve on iBroadcast's page.</p>
-            <form id="ib-form" class="stack">
-              <label>Client ID<input id="ib-client-id" autocomplete="off" placeholder="iBroadcast app client_id" required></label>
-              <label>Client Secret <span class="muted small">(optional)</span><input id="ib-client-secret" type="password" autocomplete="off" placeholder="Only if your app shows one"></label>
-              <p id="ib-error" class="error hidden"></p>
-              <button type="submit" class="btn primary">Connect with iBroadcast</button>
-            </form>
+      <!-- ============================================================ Playlists -->
+      <section class="tab-panel hidden" id="panel-playlists" data-panel="playlists" role="tabpanel">
+        <article class="card wide" id="playlist-sync-card">
+          <div class="card-head">
+            <div>
+              <h2>Two-way playlist sync</h2>
+              <p class="muted">Downtify playlists and each visible Liked Songs list are copied to iBroadcast playlists in their owner's folder. Playlists added to a user's iBroadcast folder are copied back to Downtify as manual playlists. Only mapped songs are copied: unmapped songs are ignored until they get a map entry, then added on a later pass. When both sides changed, Downtify wins. Automatic playlist sync runs every <span id="playlist-interval-label">60</span> s beside downloads while auto sync is on and What-if is off.</p>
+            </div>
+            <button id="playlists-sync-btn" class="btn primary" type="button">Sync playlists now</button>
           </div>
-          <div id="ib-connecting" class="hidden stack">
-            <p><strong>Approve Navi-Broadcast in iBroadcast.</strong></p>
-            <ol class="steps">
-              <li>Open <a id="ib-verify-link" href="#" target="_blank" rel="noopener">the iBroadcast approval page</a>.</li>
-              <li>Check that the code shown matches: <span id="ib-user-code" class="code"></span></li>
-              <li>Approve the request. This page updates by itself.</li>
-            </ol>
-            <p id="ib-wait" class="muted">Waiting for approval…</p>
-            <div><button id="ib-cancel" class="btn ghost" type="button">Cancel</button></div>
+          <div class="row wrap gap">
+            <span id="playlist-sync-badge" class="badge">not run yet</span>
+            <span id="playlist-sync-info" class="muted small"></span>
           </div>
-          <div id="ib-connected" class="hidden stack">
-            <p><span class="badge ok">Connected</span> <span id="ib-user-line" class="muted"></span></p>
+          <p id="playlists-sync-msg" class="muted small"></p>
+          <p id="playlist-sync-error" class="error hidden"></p>
+          <div class="plan-summary" id="playlist-sync-stats"></div>
+          <div class="subhead"><h3>Linked playlists</h3><span id="playlist-pairs-count" class="badge">0 linked</span></div>
+          <div id="playlist-pairs-list" class="list"></div>
+          <div class="subhead"><h3>Playlist mirror events</h3><button id="mirror-folders-btn" class="btn tiny" type="button">Sync playlist folders</button></div>
+          <p class="muted small">Playlists Downtify creates or updates through the Subsonic API are filed in an iBroadcast playlist folder named after their owner. The events below show both playlist sync directions and folder changes. <span id="mirror-msg"></span></p>
+          <div id="mirror-list" class="list"></div>
+        </article>
+      </section>
+
+      <!-- ============================================================= Activity -->
+      <section class="tab-panel hidden" id="panel-activity" data-panel="activity" role="tabpanel">
+        <article class="card wide" id="trace-card">
+          <div class="card-head">
+            <div>
+              <h2>Activity &amp; reasoning</h2>
+              <p class="muted">Live trace of what Navi-Broadcast is doing: track searches and candidate checks, metadata decisions, downloads and uploads. Open <strong>Raw data</strong> on a row to see the exact values and why a candidate was or was not chosen. Scripts can read the same feed from <code>GET /api/trace</code> with the API key.</p>
+            </div>
+            <label class="switch"><input id="trace-live-toggle" type="checkbox" checked><span class="slider"></span><span>Live</span></label>
+          </div>
+          <div class="row wrap gap trace-controls">
+            <label>Show<select id="trace-kind">
+              <option value="">All events</option>
+              <option value="run">Run steps</option>
+              <option value="match">Track searches</option>
+              <option value="decision">Sync decisions</option>
+              <option value="download">Downloads</option>
+              <option value="upload">Uploads</option>
+              <option value="apply">Applied changes</option>
+              <option value="error">Errors</option>
+            </select></label>
+            <label class="grow">Search<input id="trace-search" autocomplete="off" placeholder="Text, track, ID, field or reason"></label>
+            <button id="trace-clear" class="btn tiny" type="button">Clear trace</button>
+          </div>
+          <p id="trace-info" class="muted small"></p>
+          <div id="trace-list" class="trace-list"></div>
+        </article>
+      </section>
+
+      <!-- ============================================================= Settings -->
+      <section class="tab-panel hidden" id="panel-settings" data-panel="settings" role="tabpanel">
+        <div class="grid">
+          <article class="card" id="ib-card">
+            <h2>iBroadcast account</h2>
+            <div id="ib-disconnected">
+              <p class="muted">Create an app in iBroadcast (<a href="https://media.ibroadcast.com" target="_blank" rel="noopener">media.ibroadcast.com</a> → Apps → developer), then paste its Client ID here. You will get a code to approve on iBroadcast's page.</p>
+              <form id="ib-form" class="stack">
+                <label>Client ID<input id="ib-client-id" autocomplete="off" placeholder="iBroadcast app client_id" required></label>
+                <label>Client Secret <span class="muted small">(optional)</span><input id="ib-client-secret" type="password" autocomplete="off" placeholder="Only if your app shows one"></label>
+                <p id="ib-error" class="error hidden"></p>
+                <button type="submit" class="btn primary">Connect with iBroadcast</button>
+              </form>
+            </div>
+            <div id="ib-connecting" class="hidden stack">
+              <p><strong>Approve Navi-Broadcast in iBroadcast.</strong></p>
+              <ol class="steps">
+                <li>Open <a id="ib-verify-link" href="#" target="_blank" rel="noopener">the iBroadcast approval page</a>.</li>
+                <li>Check that the code shown matches: <span id="ib-user-code" class="code"></span></li>
+                <li>Approve the request. This page updates by itself.</li>
+              </ol>
+              <p id="ib-wait" class="muted">Waiting for approval…</p>
+              <div><button id="ib-cancel" class="btn ghost" type="button">Cancel</button></div>
+            </div>
+            <div id="ib-connected" class="hidden stack">
+              <p><span class="badge ok">Connected</span> <span id="ib-user-line" class="muted"></span></p>
+              <dl class="facts">
+                <dt>Token expires</dt><dd id="ib-expires">-</dd>
+                <dt>Last library load</dt><dd id="ib-library-time">-</dd>
+                <dt>Library error</dt><dd id="ib-library-error">-</dd>
+              </dl>
+              <div><button id="ib-disconnect" class="btn danger" type="button">Disconnect account</button></div>
+            </div>
+          </article>
+
+          <article class="card">
+            <h2>Downtify / Subsonic API</h2>
+            <p class="muted">In Downtify open <strong>Settings → Navidrome</strong>, turn it on and enter:</p>
             <dl class="facts">
-              <dt>Token expires</dt><dd id="ib-expires">-</dd>
-              <dt>Last library load</dt><dd id="ib-library-time">-</dd>
-              <dt>Library error</dt><dd id="ib-library-error">-</dd>
+              <dt>URL</dt><dd><code id="subsonic-url">-</code> <button class="btn tiny copy" data-copy="subsonic-url">Copy</button></dd>
+              <dt>Username</dt><dd><code id="subsonic-user">-</code></dd>
+              <dt>Password</dt><dd>Your admin password, or the API key below</dd>
             </dl>
-            <div><button id="ib-disconnect" class="btn danger" type="button">Disconnect account</button></div>
-          </div>
-        </article>
+            <p class="muted small">Downtify's Navidrome integration only reads this server over the Subsonic API (<code>/rest</code>) and mirrors playlists; it never downloads audio from here. It also checks the admin scan right: leave the optional admin fields empty, the normal login is an admin here. Files that match iBroadcast songs are mapped, and repairs or tag edits to mapped files are sent back to iBroadcast (see Repair &amp; tag sync). Navi-Broadcast files mirrored playlists in iBroadcast playlist folders named after their Downtify owner and syncs playlists both ways from the Playlists tab.</p>
+          </article>
 
-        <article class="card">
-          <h2>Downtify / Subsonic API</h2>
-          <p class="muted">In Downtify open <strong>Settings → Navidrome</strong>, turn it on and enter:</p>
-          <dl class="facts">
-            <dt>URL</dt><dd><code id="subsonic-url">-</code> <button class="btn tiny copy" data-copy="subsonic-url">Copy</button></dd>
-            <dt>Username</dt><dd><code id="subsonic-user">-</code></dd>
-            <dt>Password</dt><dd>Your admin password, or the API key below</dd>
-          </dl>
-          <p class="muted small">Downtify's Navidrome integration only reads this server over the Subsonic API (<code>/rest</code>) and mirrors playlists; it never downloads audio from here. It also checks the admin scan right: leave the optional admin fields empty, the normal login is an admin here. Files that match iBroadcast songs are mapped, and repairs or tag edits to mapped files are sent back to iBroadcast (see Repair &amp; tag sync). Navi-Broadcast reads Downtify's users and playlist owners and files each mirrored playlist in an iBroadcast playlist folder named after its Downtify username. Use What-if below to preview what Downtify sends.</p>
-        </article>
+          <article class="card">
+            <h2>API key</h2>
+            <p class="muted">Auto-generated for scripts and apps. Send it as <code>X-API-Key</code> or <code>Authorization: Bearer …</code> on <code>/api/*</code>, or use it as the Subsonic password with your admin username. Playlist sync can also be started with <code>POST /api/playlists/sync</code>.</p>
+            <div class="keyrow"><code id="api-key" class="keyvalue">-</code><button class="btn tiny primary copy" data-copy="api-key">Copy</button></div>
+            <div class="row gap"><button id="rotate-key" class="btn danger" type="button">Rotate key</button><span class="muted small">Old key stops working at once.</span></div>
+            <p id="key-msg" class="muted small"></p>
+          </article>
 
-        <article class="card">
-          <h2>API key</h2>
-          <p class="muted">Auto-generated for scripts and apps. Send it as <code>X-API-Key</code> or <code>Authorization: Bearer …</code> on <code>/api/*</code>, or use it as the Subsonic password with your admin username.</p>
-          <div class="keyrow"><code id="api-key" class="keyvalue">-</code><button class="btn tiny primary copy" data-copy="api-key">Copy</button></div>
-          <div class="row gap"><button id="rotate-key" class="btn danger" type="button">Rotate key</button><span class="muted small">Old key stops working at once.</span></div>
-          <p id="key-msg" class="muted small"></p>
-        </article>
+          <article class="card" id="repair-card">
+            <h2>Repair &amp; tag sync</h2>
+            <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Edits made in iBroadcast to a mapped song's tags or cover are written into its local file. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
+            <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Sync repairs, tag edits, covers and new Downtify songs both ways</span></label>
+            <p id="two-way-note" class="muted small"></p>
+            <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
+          </article>
 
-        <article class="card">
-          <h2>Download from iBroadcast</h2>
-          <p class="muted">iBroadcast songs are downloaded into <code id="music-dir">/music</code>. Map this to the same host folder that Downtify and Navidrome use. Scan &amp; link checks that this folder holds the files Downtify's API lists; if none of them are there, the check fails and sync stays locked. Only new songs are downloaded, one file per song; songs already in that folder are skipped by tags and duration, so duplicates are not fetched again. Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map before it starts the next song. Sync next song downloads and confirms only the next new song for a test; it works when checklist steps 1 to 4 are done, even before Enable download sync is on (What-if must be off). Sync now and the timer only run after the setup checklist is done and download sync is turned on.</p>
-          <p class="muted small">All connections, tokens, the track map and the cached library are kept in one app data folder: <code id="data-dir">/data</code>. Map that folder to the host so everything survives container restarts.</p>
-          <form id="sync-form" class="stack">
-            <div class="row wrap">
-              <label class="grow">Check for new songs every (seconds)<input id="sync-interval" type="number" min="0" max="604800" step="1" required></label>
-              <label>Quality<select id="sync-quality"><option value="orig">Original file (fallback 128 kbps MP3)</option><option value="128">128 kbps MP3</option></select></label>
-            </div>
-            <div class="row gap wrap"><button type="submit" class="btn">Save settings</button><button id="sync-now" type="button" class="btn primary">Sync now</button><button id="sync-next" type="button" class="btn">Sync next song</button><span id="sync-msg" class="muted small"></span></div>
-            <p id="next-song-msg" class="muted small"></p>
-          </form>
-          <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song, so you can check the logs and the file before the full sync. It needs checklist steps 1 to 4 (not step 5). What-if must be off. Each song is one file: the original upload, or 128 kbps MP3 only if the original fails; the file gets the current iBroadcast tags and cover art.</p>
-          <div class="auto-sync-row">
-            <span id="auto-sync-badge" class="badge">Auto sync</span>
-            <span id="auto-sync-info" class="muted small"></span>
-            <span class="spacer"></span>
-            <button id="auto-sync-start" type="button" class="btn tiny primary">Start auto sync</button>
-            <button id="auto-sync-stop" type="button" class="btn tiny danger">Stop sync</button>
-          </div>
-          <p id="auto-sync-msg" class="muted small"></p>
-          <p class="muted small">Auto sync runs a sync when the container starts (when the checklist is done, download sync is on and iBroadcast is connected) and then every interval. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. <strong>Sync now</strong> runs one sync even while auto sync is paused. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
-          <div class="syncbox">
-            <div class="sync-head"><span id="sync-phase" class="badge">idle</span><span id="sync-summary" class="muted small"></span></div>
-            <div class="progress"><div id="sync-bar" class="progress-fill"></div></div>
-            <p id="sync-last" class="muted small">No sync has run yet.</p>
-          </div>
-          <details open><summary>Recent log</summary><pre id="sync-logs" class="logs"></pre></details>
-        </article>
-
-        <article class="card" id="repair-card">
-          <h2>Repair &amp; tag sync</h2>
-          <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Edits made in iBroadcast to a mapped song's tags or cover are written into its local file. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
-          <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Sync repairs, tag edits, covers and new Downtify songs both ways</span></label>
-          <p id="two-way-note" class="muted small"></p>
-          <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
-        </article>
-      </div>
-
-      <article class="card wide" id="whatif-card">
-        <div class="card-head">
-          <div>
-            <h2>What-if preview</h2>
-            <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, what iBroadcast edits it would apply to local files, and what Downtify sends to mirror, without changing iBroadcast or local files while What-if mode is on. <strong>Refresh preview</strong> reloads the iBroadcast library first; the automatic refresh uses the cached library.</p>
-          </div>
-          <label class="switch"><input id="dry-run-toggle" type="checkbox"><span class="slider"></span><span>What-if mode (dry run)</span></label>
+          <article class="card" id="service-info-card">
+            <h2>Sync engine</h2>
+            <p class="muted small">Downloads in iBroadcast are saved under <code id="music-dir">/music</code>. Map that to the same host folder that Downtify and Navidrome use. Connections, tokens, the track map, playlist pairs and the cached library are kept in one app data folder: <code id="data-dir">/data</code>. Map that folder to the host so everything survives container restarts.</p>
+            <p class="muted small">Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map. With several workers, downloads overlap and Downtify confirmations run one at a time.</p>
+            <dl class="facts">
+              <dt>Download workers</dt><dd><span id="settings-workers">3</span> <span class="muted small">· <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8)</span></dd>
+              <dt>Playlist sync timer</dt><dd><span id="settings-playlist-interval">60 seconds</span> <span class="muted small">· <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (0 turns it off)</span></dd>
+            </dl>
+          </article>
         </div>
-        <p id="dry-run-note" class="muted small"></p>
-        <div class="plan-summary" id="plan-summary"></div>
-        <div class="whatif-grid">
-          <div>
-            <div class="subhead"><h3>Would download from iBroadcast</h3><button id="preview-refresh" class="btn tiny" type="button">Refresh preview</button></div>
-            <div id="plan-download-list" class="list"></div>
-          </div>
-          <div>
-            <div class="subhead"><h3>Skipped (already in folder)</h3><span id="dup-count" class="badge ok">0 duplicates</span></div>
-            <div id="plan-skip-list" class="list"></div>
-          </div>
-        </div>
-        <div class="subhead"><h3>Changes to sync</h3><span id="update-count" class="badge ok">0 changes</span></div>
-        <div id="update-list" class="list"></div>
-        <div class="subhead"><h3>Would upload to iBroadcast</h3><span id="upload-count" class="badge ok">0 uploads</span></div>
-        <div id="upload-list" class="list"></div>
-        <div class="subhead"><h3>Playlist mirror from Downtify</h3><button id="mirror-folders-btn" class="btn tiny" type="button">Sync playlist folders</button></div>
-        <p class="muted small">Playlists Downtify creates or updates through the Subsonic API. Each playlist is filed in an iBroadcast playlist folder named after its Downtify owner (username). <span id="mirror-msg"></span></p>
-        <div id="mirror-list" class="list"></div>
-      </article>
-
-      <article class="card wide" id="trace-card">
-        <div class="card-head">
-          <div>
-            <h2>Activity &amp; reasoning</h2>
-            <p class="muted">Live trace of what Navi-Broadcast is doing: track searches and candidate checks, metadata decisions, downloads and uploads. Open <strong>Raw data</strong> on a row to see the exact values and why a candidate was or was not chosen. Scripts can read the same feed from <code>GET /api/trace</code> with the API key.</p>
-          </div>
-          <label class="switch"><input id="trace-live-toggle" type="checkbox" checked><span class="slider"></span><span>Live</span></label>
-        </div>
-        <div class="row wrap gap trace-controls">
-          <label>Show<select id="trace-kind">
-            <option value="">All events</option>
-            <option value="run">Run steps</option>
-            <option value="match">Track searches</option>
-            <option value="decision">Sync decisions</option>
-            <option value="download">Downloads</option>
-            <option value="upload">Uploads</option>
-            <option value="apply">Applied changes</option>
-            <option value="error">Errors</option>
-          </select></label>
-          <label class="grow">Search<input id="trace-search" autocomplete="off" placeholder="Text, track, ID, field or reason"></label>
-          <button id="trace-clear" class="btn tiny" type="button">Clear trace</button>
-        </div>
-        <p id="trace-info" class="muted small"></p>
-        <div id="trace-list" class="trace-list"></div>
-      </article>
-
-      <article class="card wide" id="library-card">
-        <div class="card-head">
-          <div>
-            <h2>Library &amp; sync status</h2>
-            <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced? A file in Downtify's own slskd/ext folder is linked but not in the shared folder.</p>
-          </div>
-          <button id="library-refresh" class="btn tiny" type="button">Refresh status</button>
-        </div>
-        <div id="library-notes" class="muted small"></div>
-        <div id="library-summary" class="plan-summary"></div>
-        <div class="row wrap gap">
-          <label>Show<select id="library-filter">
-            <option value="all">All songs</option>
-            <option value="synced">Synced</option>
-            <option value="changed">Local file changed (sync pending)</option>
-            <option value="missing_file">Linked, file missing</option>
-            <option value="downtify_storage">Linked, file in Downtify's slskd/ext folder</option>
-            <option value="only_downtify">Only in Downtify</option>
-            <option value="only_ibroadcast">Only in iBroadcast</option>
-            <option value="ibroadcast_missing">iBroadcast song gone</option>
-          </select></label>
-          <label class="grow">Search<input id="library-search" autocomplete="off" placeholder="Title, artist, album, ID or file"></label>
-        </div>
-        <p id="library-count" class="muted small"></p>
-        <div id="library-list" class="list lib-list"></div>
-      </article>
+      </section>
 
       <footer class="foot muted small"><span id="server-version">Navi-Broadcast</span> · <a href="/health" target="_blank" rel="noopener">Health</a></footer>
     </section>

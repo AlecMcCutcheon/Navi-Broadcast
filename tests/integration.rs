@@ -3,7 +3,7 @@ use axum::body::Body;
 use axum::extract::{Form, FromRequest, Multipart, Path as AxPath, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use lofty::file::{AudioFile as _, TaggedFileExt as _};
 use lofty::picture::PictureType;
@@ -11,6 +11,7 @@ use lofty::tag::{Accessor as _, ItemKey};
 use md5::{Digest, Md5};
 use navi_broadcast::app::AppState;
 use navi_broadcast::config::Config;
+use navi_broadcast::store::SyncMapRow;
 use navi_broadcast::sync;
 use navi_broadcast::web;
 use serde_json::{json, Map, Value};
@@ -117,6 +118,11 @@ struct Fake {
     fail_artwork_id: Option<i64>,
     // Artificial delay on iBroadcast library reads, to test Stop during a sync.
     library_delay_ms: u64,
+    // Stream concurrency, to check parallel downloads overlap.
+    active_streams: usize,
+    max_active_streams: usize,
+    // Downtify playlist/likes write calls, to check reverse sync.
+    dwn_playlist_writes: Vec<String>,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -486,7 +492,18 @@ async fn fake_stream(State(fake): State<FakeRef>, AxPath(rest): AxPath<String>, 
     match bytes {
         Some(bytes) => {
             // Slow each stream a little so tests can change settings while a sync runs.
+            {
+                let mut data = fake.lock().unwrap();
+                data.active_streams += 1;
+                if data.active_streams > data.max_active_streams {
+                    data.max_active_streams = data.active_streams;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
+            {
+                let mut data = fake.lock().unwrap();
+                data.active_streams = data.active_streams.saturating_sub(1);
+            }
             (StatusCode::OK, [("content-type", "audio/wav")], bytes).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
@@ -787,13 +804,153 @@ async fn fake_dwn_playlists(State(fake): State<FakeRef>, headers: HeaderMap) -> 
     (StatusCode::OK, Json(Value::Array(f.dwn_playlists.clone()))).into_response()
 }
 
+async fn fake_dwn_playlist_create(
+    State(fake): State<FakeRef>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut f = fake.lock().unwrap();
+    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
+    }
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "name required"}))).into_response();
+    }
+    let taken = name.eq_ignore_ascii_case("Downtify Liked Songs")
+        || f.dwn_playlists.iter().any(|p| {
+            p.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.eq_ignore_ascii_case(&name))
+                .unwrap_or(false)
+        });
+    if taken {
+        return (StatusCode::CONFLICT, Json(json!({"detail": "name already taken"}))).into_response();
+    }
+    f.dwn_playlist_writes.push(format!("create:{name}"));
+    f.dwn_playlists.push(json!({
+        "name": name,
+        "display_name": name,
+        "liked": false,
+        "manual": true,
+        "count": 0,
+        "track_ids": [],
+        "owner": "admin",
+        "visibility": "private",
+        "mine": true,
+        "followed": false,
+        "can_edit_tracks": true,
+        "shared_with_me": false,
+        "new": false
+    }));
+    Json(json!({"name": name, "manual": true, "count": 0, "track_ids": []})).into_response()
+}
+
+async fn fake_dwn_playlist_tracks(
+    State(fake): State<FakeRef>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut f = fake.lock().unwrap();
+    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
+    }
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let Some(idx) = f
+        .dwn_playlists
+        .iter()
+        .position(|p| p.get("name").and_then(|v| v.as_str()).map(|n| n == name).unwrap_or(false))
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "playlist not found"}))).into_response();
+    };
+    let liked = f.dwn_playlists[idx].get("liked").and_then(|v| v.as_bool()).unwrap_or(false);
+    let manual = f.dwn_playlists[idx].get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
+    if liked || !manual {
+        return (StatusCode::FORBIDDEN, Json(json!({"detail": "playlist is not editable"}))).into_response();
+    }
+    let mut tracks: Vec<String> = f.dwn_playlists[idx]
+        .get("track_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let remove: Vec<String> = body
+        .get("remove")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let add: Vec<String> = body
+        .get("add")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    f.dwn_playlist_writes.push(format!("tracks:{name}:+{}:-{}", add.len(), remove.len()));
+    tracks.retain(|t| !remove.contains(t));
+    for id in &add {
+        if !tracks.contains(id) {
+            tracks.push(id.clone());
+        }
+    }
+    let count = tracks.len();
+    if let Some(obj) = f.dwn_playlists[idx].as_object_mut() {
+        obj.insert("track_ids".into(), json!(tracks.clone()));
+        obj.insert("count".into(), json!(count));
+    }
+    Json(json!({"name": name, "manual": true, "count": count, "track_ids": tracks})).into_response()
+}
+
+async fn fake_dwn_likes(
+    State(fake): State<FakeRef>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut f = fake.lock().unwrap();
+    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
+    }
+    let Some(track_id) = body.get("track_id").and_then(|v| v.as_str()).map(String::from) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "track_id required"}))).into_response();
+    };
+    let liked = body.get("liked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let Some(idx) = f
+        .dwn_playlists
+        .iter()
+        .position(|p| p.get("liked").and_then(|v| v.as_bool()).unwrap_or(false))
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "no liked playlist"}))).into_response();
+    };
+    let mut tracks: Vec<String> = f.dwn_playlists[idx]
+        .get("track_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    f.dwn_playlist_writes.push(format!("likes:{track_id}:{liked}"));
+    if liked {
+        if !tracks.contains(&track_id) {
+            tracks.insert(0, track_id.clone());
+        }
+    } else {
+        tracks.retain(|t| t != &track_id);
+    }
+    let count = tracks.len();
+    if let Some(obj) = f.dwn_playlists[idx].as_object_mut() {
+        obj.insert("track_ids".into(), json!(tracks));
+        obj.insert("count".into(), json!(count));
+    }
+    Json(json!({"track_id": track_id, "liked": liked})).into_response()
+}
+
 fn fake_router(fake: FakeRef) -> Router {
     Router::new()
         .route("/downtify/api/auth/token", post(fake_dwn_token))
         .route("/downtify/api/v1/library", get(fake_dwn_library))
         .route("/downtify/api/users", get(fake_dwn_users))
         .route("/downtify/api/v1/usernames", get(fake_dwn_usernames))
-        .route("/downtify/api/v1/playlists", get(fake_dwn_playlists))
+        .route("/downtify/api/v1/playlists", get(fake_dwn_playlists).post(fake_dwn_playlist_create))
+        .route("/downtify/api/v1/playlists/tracks", post(fake_dwn_playlist_tracks))
+        .route("/downtify/api/v1/likes", put(fake_dwn_likes))
         .route("/downtify/media/{*rest}", get(fake_dwn_media))
         .route("/oauth/device/code", get(fake_device_code))
         .route("/oauth/token", post(fake_token))
@@ -915,6 +1072,8 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     cfg.upload_confirm_timeout_ms = 150;
     cfg.upload_confirm_interval_ms = 15;
     cfg.pending_upload_retry_seconds = 3600;
+    cfg.download_workers = 1;
+    cfg.playlist_sync_interval_seconds = 0;
     tweak(&mut cfg);
 
     let state = AppState::build(cfg).unwrap();
@@ -3234,6 +3393,29 @@ fn dwn_track(id: &str, file: &str, title: &str, artist: &str, album: &str, durat
     })
 }
 
+fn seed_mapping(ctx: &Ctx, ib_id: &str, dwn_id: &str) {
+    // A mapped song normally has its local file; the map gate checks both.
+    let path = ctx.music_dir.join("Seed").join(format!("{ib_id}.wav"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, b"RIFFseed");
+    let row = SyncMapRow {
+        track_id: ib_id.to_string(),
+        relpath: format!("Seed/{ib_id}.wav"),
+        downtify_id: dwn_id.to_string(),
+        audio_md5: String::new(),
+        file_size: 0,
+        file_mtime: 0.0,
+        file_ctime: 0.0,
+        props: Default::default(),
+        local_meta: Default::default(),
+        remote: Default::default(),
+        updated_at: String::new(),
+    };
+    ctx.state.store.set_sync_map(&row).unwrap();
+}
+
 async fn connect_downtify(ctx: &Ctx, cookie: &str) {
     let ch = cookie_header(cookie);
     let (status, value, _) = json_call(
@@ -4595,5 +4777,450 @@ async fn trace_wording_what_if_and_legacy_cover_decisions() {
     assert!(
         summaries.iter().any(|s| s == "Kept local cover for \"The Band - Server Song Remastered\"; iBroadcast artwork 7 is not pulled for this older map row"),
         "legacy cover reason stays visible next to a metadata-only push: {summaries:?}"
+    );
+}
+
+#[tokio::test]
+async fn playlist_sync_forward_mirrors_mapped_tracks_and_new_mappings() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![
+            dwn_track("dwn101", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("dwnU", "slskd/Unknown/Unmapped.wav", "Unmapped Song", "Nobody", "None", 1.0),
+        ];
+        f.dwn_playlists = vec![
+            json!({
+                "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+                "manual": true, "can_edit_tracks": true, "liked": false,
+                "track_ids": ["dwn101", "dwnU", "dwn101"]
+            }),
+            json!({
+                "name": "Downtify Liked Songs", "display_name": "Liked Songs", "owner": "",
+                "manual": false, "can_edit_tracks": false, "liked": true,
+                "track_ids": ["dwn101"]
+            }),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_mapping(&ctx, "101", "dwn101");
+
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["dry_run"], json!(false), "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(2), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(2), "{value}");
+    assert_eq!(value["report"]["unmapped_skipped"], json!(1), "{value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+
+    let (road_id, liked_id, claire_folder) = {
+        let f = ctx.fake.lock().unwrap();
+        let claire = f
+            .playlists
+            .values()
+            .find(|p| p.folder && p.name == "claire")
+            .expect("claire folder created");
+        assert_eq!(claire.tracks.len(), 1, "Road Trip filed in claire's folder");
+        let road_id = claire.tracks[0];
+        assert_eq!(f.playlists[&road_id].name, "Road Trip");
+        assert_eq!(f.playlists[&road_id].tracks, vec![101], "only mapped tracks, in order");
+        let admin = f
+            .playlists
+            .values()
+            .find(|p| p.folder && p.name == "admin")
+            .expect("liked playlist folder");
+        assert_eq!(admin.tracks.len(), 1, "Liked Songs filed in the account's folder");
+        let liked_id = admin.tracks[0];
+        assert_eq!(f.playlists[&liked_id].name, "Downtify Liked Songs");
+        assert_eq!(f.playlists[&liked_id].tracks, vec![101]);
+        (road_id, liked_id, claire.id)
+    };
+    let st = get_status(&ctx, &cookie).await;
+    let pairs = st["playlists"]["pairs"].as_array().expect("playlist pairs in status");
+    assert_eq!(pairs.len(), 2, "pairs: {pairs:?}");
+    assert!(pairs.iter().any(|p| p["downtify_name"] == "Road Trip" && p["owner"] == "claire"), "pairs: {pairs:?}");
+    assert!(pairs.iter().any(|p| p["liked"] == true), "pairs: {pairs:?}");
+
+    // A song that was ignored while unmapped is added after it gets a map row.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.push(dwn_track("dwn102", "Second Artist/Second Album/Second Artist - Orig Song.wav", "Orig Song", "Second Artist", "Second Album", 1.0));
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Road Trip").unwrap();
+        row["track_ids"] = json!(["dwn101", "dwnU", "dwn102"]);
+    }
+    seed_mapping(&ctx, "102", "dwn102");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["ib_updated"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&road_id].tracks, vec![101, 102], "newly mapped song added in Downtify order");
+        assert!(f.playlists[&claire_folder].tracks.contains(&road_id));
+        assert_eq!(f.playlists[&liked_id].tracks, vec![101], "unchanged liked playlist stays as is");
+    }
+
+    // Removing a mapped song in Downtify removes it from the iBroadcast playlist.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Road Trip").unwrap();
+        row["track_ids"] = json!(["dwn102", "dwnU"]);
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["ib_updated"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_removed"], json!(1), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&road_id].tracks, vec![102]);
+    }
+
+    // Second pass with no changes does not write again.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    assert_eq!(value["report"]["dwn_updated"], json!(0), "{value}");
+
+    // What-if previews a new playlist without changing iBroadcast.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists.push(json!({
+            "name": "Night Drive", "display_name": "Night Drive", "owner": "claire",
+            "manual": true, "can_edit_tracks": true, "liked": false, "track_ids": ["dwn102"]
+        }));
+    }
+    let playlists_before = ctx.fake.lock().unwrap().playlists.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["dry_run"], json!(true), "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    assert_eq!(ctx.fake.lock().unwrap().playlists.len(), playlists_before, "What-if must not create iBroadcast playlists");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let events = preview["mirror_events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["action"] == "would_create_playlist" && e["playlist_name"] == "Night Drive" && e["dry_run"] == true),
+        "events: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn playlist_sync_reverse_mirrors_ib_folder_playlists_to_downtify() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![
+            dwn_track("dwn101", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("dwn102", "slskd/Gate/102.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track("dwn103", "slskd/Gate/103.wav", "Low Only Song", "Low Artist", "Low Album", 1.0),
+        ];
+        f.dwn_playlists = Vec::new();
+        f.dwn_users = vec!["claire".into()];
+        f.playlists.insert(490, FPlaylist {
+            id: 490,
+            name: "claire".into(),
+            tracks: vec![500],
+            description: String::new(),
+            public: false,
+            folder: true,
+        });
+        f.playlists.insert(500, FPlaylist {
+            id: 500,
+            name: "Gym Mix".into(),
+            tracks: vec![101, 103],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+    }
+    ctx.state
+        .store
+        .set_json(navi_broadcast::folders::K_FOLDERS, &json!({"490": "claire"}))
+        .unwrap();
+    connect_downtify(&ctx, &cookie).await;
+    seed_mapping(&ctx, "101", "dwn101");
+
+    // First pass creates a manual Downtify playlist with mapped songs only.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["dwn_created"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
+    assert_eq!(value["report"]["unmapped_skipped"], json!(1), "{value}");
+    let dwn_tracks = |name: &str| -> Vec<String> {
+        let f = ctx.fake.lock().unwrap();
+        f.dwn_playlists
+            .iter()
+            .find(|p| p["name"] == name)
+            .and_then(|p| p["track_ids"].as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwn101"], "unmapped 103 is ignored until mapped");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let created = f.dwn_playlists.iter().find(|p| p["name"] == "Gym Mix").unwrap();
+        assert_eq!(created["manual"], json!(true));
+        assert_eq!(created["owner"], json!("admin"));
+        assert!(f.playlists[&490].tracks.contains(&500), "iBroadcast playlist stays in claire's folder");
+    }
+
+    // A song added by hand in Downtify (unmapped) is kept untouched.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Gym Mix").unwrap();
+        row["track_ids"] = json!(["dwn101", "dwnExtra"]);
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwn101", "dwnExtra"], "unmapped Downtify song kept");
+    assert_eq!(ctx.fake.lock().unwrap().playlists[&500].tracks, vec![101, 103]);
+
+    // Mapping 103 makes it sync to the Downtify playlist.
+    seed_mapping(&ctx, "103", "dwn103");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["dwn_updated"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwn101", "dwnExtra", "dwn103"]);
+
+    // Removing a managed song from the iBroadcast playlist removes it from Downtify.
+    ctx.fake.lock().unwrap().playlists.get_mut(&500).unwrap().tracks = vec![103];
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["dwn_updated"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_removed"], json!(1), "{value}");
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwnExtra", "dwn103"], "unmapped Downtify song survives a removal");
+
+    // An unmapped song added on the iBroadcast side is left in the iBroadcast
+    // playlist, then copied to Downtify once it gets a mapping.
+    ctx.fake.lock().unwrap().playlists.get_mut(&500).unwrap().tracks = vec![103, 102];
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["unmapped_skipped"], json!(1), "{value}");
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwnExtra", "dwn103"]);
+    assert_eq!(ctx.fake.lock().unwrap().playlists[&500].tracks, vec![103, 102], "unmapped iBroadcast song kept");
+
+    seed_mapping(&ctx, "102", "dwn102");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
+    assert_eq!(dwn_tracks("Gym Mix"), vec!["dwnExtra", "dwn103", "dwn102"]);
+    assert_eq!(ctx.fake.lock().unwrap().playlists[&490].tracks, vec![500], "folder filing stays");
+
+    // A stable pass does not write again (no ping-pong).
+    let writes_before = ctx.fake.lock().unwrap().dwn_playlist_writes.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["dwn_updated"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    assert_eq!(ctx.fake.lock().unwrap().dwn_playlist_writes.len(), writes_before, "no extra Downtify writes");
+
+    // Deleting the Downtify playlist makes the next pass recreate it from the
+    // iBroadcast folder playlist instead of leaving a stale pair behind.
+    ctx.fake.lock().unwrap().dwn_playlists.retain(|p| p["name"] != "Gym Mix");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["dwn_created"], json!(1), "{value}");
+    assert_eq!(
+        dwn_tracks("Gym Mix"),
+        vec!["dwn103", "dwn102"],
+        "recreated Downtify playlist holds the mapped iBroadcast songs"
+    );
+    let st = get_status(&ctx, &cookie).await;
+    let pairs = st["playlists"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 1, "old pair replaced, not duplicated: {pairs:?}");
+    assert_eq!(pairs[0]["ib_playlist_id"], json!("500"), "{pairs:?}");
+}
+
+#[tokio::test]
+async fn playlist_sync_keeps_same_named_playlists_of_two_owners_apart() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![
+            dwn_track("dwn101", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("dwn102", "slskd/Gate/102.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+        ];
+        f.dwn_playlists = vec![
+            json!({
+                "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+                "manual": true, "can_edit_tracks": true, "liked": false, "track_ids": ["dwn101"]
+            }),
+            json!({
+                "name": "Road Trip", "display_name": "Road Trip", "owner": "bob",
+                "manual": true, "can_edit_tracks": true, "liked": false, "track_ids": ["dwn102"]
+            }),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_mapping(&ctx, "101", "dwn101");
+    seed_mapping(&ctx, "102", "dwn102");
+
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(2), "one playlist per owner: {value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+    let folder_child = |folder_name: &str| -> (i64, i64) {
+        let f = ctx.fake.lock().unwrap();
+        let folder = f.playlists.values().find(|p| p.folder && p.name == folder_name)
+            .unwrap_or_else(|| panic!("folder {folder_name} missing"));
+        assert_eq!(folder.tracks.len(), 1, "one playlist in {folder_name}'s folder");
+        let pid = folder.tracks[0];
+        assert_eq!(f.playlists[&pid].name, "Road Trip");
+        (folder.id, pid)
+    };
+    let (claire_folder, claire_pid) = folder_child("claire");
+    let (bob_folder, bob_pid) = folder_child("bob");
+    assert_ne!(claire_pid, bob_pid, "each owner gets its own iBroadcast playlist");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&claire_pid].tracks, vec![101]);
+        assert_eq!(f.playlists[&bob_pid].tracks, vec![102]);
+    }
+
+    // A stable pass must not create, move or write anything.
+    let writes_before = ctx.fake.lock().unwrap().dwn_playlist_writes.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    assert_eq!(ctx.fake.lock().unwrap().dwn_playlist_writes.len(), writes_before, "no ping-pong between owners");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&claire_pid].tracks, vec![101]);
+        assert_eq!(f.playlists[&bob_pid].tracks, vec![102]);
+        assert!(f.playlists[&claire_folder].tracks.contains(&claire_pid));
+        assert!(f.playlists[&bob_folder].tracks.contains(&bob_pid));
+    }
+
+    // Changing bob's playlist updates only bob's iBroadcast playlist.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let rows: Vec<&mut Value> = f.dwn_playlists.iter_mut().filter(|p| p["name"] == "Road Trip" && p["owner"] == "bob").collect();
+        rows.into_iter().next().unwrap()["track_ids"] = json!(["dwn102", "dwn101"]);
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&bob_pid].tracks, vec![102, 101]);
+        assert_eq!(f.playlists[&claire_pid].tracks, vec![101], "claire's playlist is untouched");
+        assert!(f.playlists[&claire_folder].tracks.contains(&claire_pid));
+        assert!(f.playlists[&bob_folder].tracks.contains(&bob_pid));
+    }
+
+    // Changing claire's playlist updates only claire's iBroadcast playlist.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let rows: Vec<&mut Value> = f.dwn_playlists.iter_mut().filter(|p| p["name"] == "Road Trip" && p["owner"] == "claire").collect();
+        rows.into_iter().next().unwrap()["track_ids"] = json!(["dwn101", "dwn102"]);
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(1), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&claire_pid].tracks, vec![101, 102]);
+        assert_eq!(f.playlists[&bob_pid].tracks, vec![102, 101], "bob's playlist is untouched");
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    let st = get_status(&ctx, &cookie).await;
+    let pairs = st["playlists"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2, "both owners keep their own pair: {pairs:?}");
+    assert!(pairs.iter().any(|p| p["owner"] == "claire" && p["ib_playlist_id"] == claire_pid.to_string()), "{pairs:?}");
+    assert!(pairs.iter().any(|p| p["owner"] == "bob" && p["ib_playlist_id"] == bob_pid.to_string()), "{pairs:?}");
+}
+
+#[tokio::test]
+async fn parallel_downloads_run_multiple_streams_at_once() {
+    let ctx = setup_ctx_with(|cfg| cfg.download_workers = 3).await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["download_workers"], json!(3), "{st}");
+    assert_eq!(st["sync"]["active_downloads"], json!(0), "{st}");
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    let f = ctx.fake.lock().unwrap();
+    assert!(
+        f.max_active_streams >= 2,
+        "download workers must fetch songs at the same time: max active streams {}",
+        f.max_active_streams
+    );
+}
+
+#[tokio::test]
+async fn download_worker_skips_a_song_that_is_mapped_before_it_starts() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // Tracks outside the shared folder pass the folder check and stay in
+        // the Downtify snapshot (upload step is turned off in this test).
+        f.dwn_tracks = vec![
+            dwn_track("tgate102", "slskd/Gate/102.flac", "Gate 102", "Nobody", "None", 1.0),
+            dwn_track("tgate103", "slskd/Gate/103.flac", "Gate 103", "Nobody", "None", 1.0),
+        ];
+    }
+    complete_checklist(&ctx, &cookie).await;
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"two_way_sync": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut first_file = String::new();
+    for _ in 0..300 {
+        if let Some(call) = ctx.fake.lock().unwrap().stream_calls.first().cloned() {
+            first_file = call;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!first_file.is_empty(), "first download never started");
+    // fake_stream records "<quality>/<file_id>": track 103 uses file 9003,
+    // track 102 uses file 9002.
+    let other = if first_file.ends_with("/9003") { "102" } else { "103" };
+    let dwn_id = if other == "102" { "tgate102" } else { "tgate103" };
+    seed_mapping(&ctx, other, dwn_id);
+
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(1), "mapped song must be skipped: {st}");
+    assert!(
+        st["sync"]["skipped"].as_u64().unwrap_or(0) >= 2,
+        "one planned skip plus one map-gate skip: {st}"
+    );
+    let calls = ctx.fake.lock().unwrap().stream_calls.clone();
+    let skipped_file = if other == "102" { "9002" } else { "9003" };
+    assert!(
+        calls.iter().all(|c| !c.ends_with(&format!("/{skipped_file}"))),
+        "the mapped song must not be streamed: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c.ends_with(first_file.rsplit('/').next().unwrap())),
+        "the first song must be streamed: {calls:?}"
     );
 }

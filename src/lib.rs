@@ -4,6 +4,7 @@ pub mod downtify;
 pub mod folders;
 pub mod ibclient;
 pub mod library;
+pub mod playlists;
 pub mod store;
 pub mod setup;
 pub mod subsonic;

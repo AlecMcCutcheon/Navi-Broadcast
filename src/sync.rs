@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -46,6 +46,9 @@ pub struct SyncStatus {
     pub update_failed: usize,
     pub uploaded_to_ibroadcast: usize,
     pub upload_failed: usize,
+    /// Parallel download workers configured for the run and how many are downloading now.
+    pub download_workers: usize,
+    pub active_downloads: usize,
     pub last_run: Option<String>,
     pub last_result: Option<String>,
     pub last_error: Option<String>,
@@ -320,6 +323,8 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
+        s.download_workers = state.cfg.download_workers.clamp(1, 8);
+        s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = dry;
     });
@@ -381,6 +386,7 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
             );
         }
     }
+    state.sync.update(|s| s.active_downloads = 0);
     state.sync.clear_stop();
     state.sync.running_flag.store(false, Ordering::SeqCst);
     if state.sync.pending.swap(false, Ordering::SeqCst) {
@@ -599,6 +605,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         log_upload_preview(state, &upload_plan);
         // Preview which iBroadcast playlist folders the mirrored playlists would use.
         let _ = crate::folders::sync_folders(state, true, None).await;
+        let _ = crate::playlists::sync_playlists(state, "sync").await;
         state.sync.update(|s| s.dry_run = true);
         return Ok(("dry-run".to_string(), None));
     }
@@ -681,44 +688,214 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         }
     }
 
+    // 3b. Two-way playlist sync: Downtify playlists and likes go to iBroadcast
+    // user folders, and iBroadcast folder playlists go to Downtify. Only mapped
+    // songs move; unmapped ones stay until a mapping exists.
+    if !stopped_for_dry && !stopped_by_user {
+        state.sync.update(|s| s.phase = "syncing playlists".to_string());
+        let playlist_report = crate::playlists::sync_playlists(state, "sync").await;
+        if !playlist_report.errors.is_empty() {
+            state.sync.log(format!(
+                "Playlist sync: {} error(s); first: {}",
+                playlist_report.errors.len(),
+                playlist_report.errors[0]
+            ));
+        }
+        if dry_run_enabled(state) {
+            stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+        }
+        if state.sync.stop_requested() {
+            stopped_by_user = true;
+            state.sync.log("Sync stopped by user after syncing playlists");
+        }
+    }
+
     // 4. Bulk downloads last, using the latest iBroadcast library snapshot.
+    // Several workers download songs at once. Each song is checked against the
+    // map before it starts, and Downtify confirmations run one at a time so the
+    // saved Downtify snapshot stays correct.
     let lib = state.library.snapshot();
     if !stopped_for_dry && !stopped_by_user {
         state.sync.update(|s| s.phase = "downloading".to_string());
-        for item in plan.items.iter().filter(|i| i.action == "download") {
-            if state.sync.stop_requested() {
-                stopped_by_user = true;
-                state.sync.log("Sync stopped by user: no more songs will be downloaded");
-                break;
+        let queue: Vec<PlanItem> = plan.items.iter().filter(|i| i.action == "download").cloned().collect();
+        let worker_count = state.cfg.download_workers.clamp(1, 8);
+        state.sync.update(|s| s.download_workers = worker_count);
+        if !queue.is_empty() {
+            let worker_count = worker_count.min(queue.len());
+            let next_idx = Arc::new(AtomicUsize::new(0));
+            let stop_workers = Arc::new(AtomicBool::new(false));
+            let fatal = Arc::new(AtomicBool::new(false));
+            let confirm_lock = Arc::new(tokio::sync::Mutex::new(()));
+            // Cheap copy of the known Downtify track IDs so the map gate does
+            // not wait while another worker polls Downtify during confirmation.
+            let known_dwn: Arc<std::sync::RwLock<std::collections::HashSet<String>>> = Arc::new(
+                std::sync::RwLock::new(
+                    dwn_snapshot
+                        .tracks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect(),
+                ),
+            );
+            let dwn_shared = Arc::new(tokio::sync::Mutex::new(dwn_snapshot));
+            let failed_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let queue = Arc::new(queue);
+            let mut handles = Vec::new();
+            for _ in 0..worker_count {
+                let state = state.clone();
+                let lib = lib.clone();
+                let queue = queue.clone();
+                let next_idx = next_idx.clone();
+                let stop_workers = stop_workers.clone();
+                let fatal = fatal.clone();
+                let confirm_lock = confirm_lock.clone();
+                let dwn_shared = dwn_shared.clone();
+                let known_dwn = known_dwn.clone();
+                let failed_msgs = failed_msgs.clone();
+                let quality = quality.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        if state.sync.stop_requested()
+                            || stop_workers.load(Ordering::SeqCst)
+                            || fatal.load(Ordering::SeqCst)
+                            || dry_run_enabled(&state)
+                        {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                        let Some(item) = queue.get(idx) else { break };
+                        // Map gate: skip a song whose map row already links it to
+                        // a Downtify track and whose local file is present, or
+                        // whose target file is already there. A row without its
+                        // local file (for example created by Scan & link for a
+                        // missing file) still needs this download.
+                        let mut skip_reason: Option<String> = None;
+                        if let Some(row) = state.store.get_sync_map(&item.track_id) {
+                            let row_file = state.cfg.music_dir.join(&row.relpath).is_file();
+                            let target_file = state.cfg.music_dir.join(&item.target).is_file();
+                            if !row.downtify_id.is_empty() && (row_file || target_file) {
+                                let linked = known_dwn
+                                    .read()
+                                    .map(|ids| ids.contains(&row.downtify_id))
+                                    .unwrap_or(false);
+                                if linked {
+                                    skip_reason = Some(format!("already linked to Downtify track {}", row.downtify_id));
+                                }
+                            }
+                        }
+                        if skip_reason.is_none() && state.cfg.music_dir.join(&item.target).is_file() {
+                            skip_reason = Some("file is already in the music folder".to_string());
+                        }
+                        if let Some(reason) = skip_reason {
+                            state.sync.update(|s| {
+                                s.processed += 1;
+                                s.skipped += 1;
+                            });
+                            state.sync.log(format!("Skipped {} - {}: {reason}", item.artist, item.title));
+                            continue;
+                        }
+                        if dry_run_enabled(&state) {
+                            stop_workers.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        let Some(track) = lib.track(&item.track_id) else {
+                            state.sync.update(|s| s.processed += 1);
+                            continue;
+                        };
+                        state.sync.update(|s| s.active_downloads += 1);
+                        let prepared = prepare_download(&state, &lib, track, &item, &quality).await;
+                        state.sync.update(|s| s.active_downloads = s.active_downloads.saturating_sub(1));
+                        let prepared = match prepared {
+                            Ok(PrepareOutcome::Prepared(p)) => p,
+                            Ok(PrepareOutcome::DownloadFailed(msg)) => {
+                                failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                                continue;
+                            }
+                            Err(err) => {
+                                fatal.store(true, Ordering::SeqCst);
+                                return Err(err);
+                            }
+                        };
+                        if fatal.load(Ordering::SeqCst)
+                            || stop_workers.load(Ordering::SeqCst)
+                            || state.sync.stop_requested()
+                            || dry_run_enabled(&state)
+                        {
+                            state.sync.log(format!(
+                                "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
+                                prepared.relpath
+                            ));
+                            continue;
+                        }
+                        let _confirm = confirm_lock.lock().await;
+                        if fatal.load(Ordering::SeqCst)
+                            || stop_workers.load(Ordering::SeqCst)
+                            || state.sync.stop_requested()
+                            || dry_run_enabled(&state)
+                        {
+                            state.sync.log(format!(
+                                "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
+                                prepared.relpath
+                            ));
+                            continue;
+                        }
+                        let mut snap = dwn_shared.lock().await;
+                        match confirm_prepared(&state, &prepared, &mut snap).await {
+                            Ok(ConfirmOutcome::Confirmed(id)) => {
+                                if let Ok(mut ids) = known_dwn.write() {
+                                    ids.insert(id);
+                                }
+                            }
+                            Ok(ConfirmOutcome::DryRun) => {
+                                stop_workers.store(true, Ordering::SeqCst);
+                            }
+                            Ok(ConfirmOutcome::Stopped) => {
+                                stop_workers.store(true, Ordering::SeqCst);
+                            }
+                            Err(err) => {
+                                fatal.store(true, Ordering::SeqCst);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }));
             }
-            if dry_run_enabled(state) {
-                // What-if mode was turned on while this sync was running: stop now.
-                stopped_for_dry = true;
-                state.sync.update(|s| s.dry_run = true);
-                state.sync.log("What-if mode turned on while sync was running: stopped downloading");
-                break;
-            }
-            let Some(track) = lib.track(&item.track_id) else {
-                state.sync.update(|s| s.processed += 1);
-                continue;
-            };
-            match sync_one_download(state, &lib, track, item, &quality, &mut dwn_snapshot).await? {
-                OneSongResult::Confirmed(_) => {}
-                OneSongResult::DryRun => {
-                    stopped_for_dry = true;
-                    state.sync.update(|s| s.dry_run = true);
-                    state.sync.log("What-if mode turned on while sync was running: stopped downloading");
-                    break;
-                }
-                OneSongResult::Stopped => {
-                    stopped_by_user = true;
-                    state.sync.log("Sync stopped by user while waiting for Downtify to list the download");
-                    break;
-                }
-                OneSongResult::DownloadFailed(err) => {
-                    push_sync_error(&mut last_error, err);
+            let mut fatal_err: Option<anyhow::Error> = None;
+            for handle in handles {
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if fatal_err.is_none() {
+                            fatal_err = Some(err);
+                        }
+                    }
+                    Err(err) => {
+                        if fatal_err.is_none() {
+                            fatal_err = Some(anyhow!("download worker stopped: {err}"));
+                        }
+                    }
                 }
             }
+            state.sync.update(|s| s.active_downloads = 0);
+            for msg in failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                push_sync_error(&mut last_error, msg);
+            }
+            dwn_snapshot = dwn_shared.lock().await.clone();
+            if let Some(err) = fatal_err {
+                return Err(err);
+            }
+        }
+        if dry_run_enabled(state) {
+            stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+            state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+        }
+        if state.sync.stop_requested() {
+            stopped_by_user = true;
+            state.sync.log("Sync stopped by user: no more songs will be downloaded");
         }
     }
     // Attach Downtify IDs to any rows whose file Downtify listed during the
@@ -777,17 +954,34 @@ enum OneSongResult {
     DownloadFailed(String),
 }
 
+struct PreparedDownload {
+    track_id: String,
+    relpath: String,
+    title: String,
+    artist: String,
+    duration: f64,
+}
+
+enum PrepareOutcome {
+    Prepared(PreparedDownload),
+    DownloadFailed(String),
+}
+
+enum ConfirmOutcome {
+    Confirmed(String),
+    DryRun,
+    Stopped,
+}
+
 /// Download one planned song, write the current iBroadcast tags and cover,
-/// save its download and map rows, then wait for Downtify to list the file and
-/// save its Downtify ID in the map. Used by both a full sync and Sync next song.
-async fn sync_one_download(
+/// save its download and map rows, and return what Downtify confirmation needs.
+async fn prepare_download(
     state: &Arc<AppState>,
     lib: &Library,
     track: &Value,
     item: &PlanItem,
     quality: &str,
-    dwn_snapshot: &mut DwnSnapshot,
-) -> Result<OneSongResult> {
+) -> Result<PrepareOutcome> {
     let done = match download_track(state, track, &item.target, quality).await {
         Ok(done) => done,
         Err(err) => {
@@ -797,7 +991,7 @@ async fn sync_one_download(
                 s.failed += 1;
             });
             state.sync.log(format!("Failed: {} - {}: {msg}", item.artist, item.title));
-            return Ok(OneSongResult::DownloadFailed(msg));
+            return Ok(PrepareOutcome::DownloadFailed(msg));
         }
     };
     state
@@ -850,32 +1044,73 @@ async fn sync_one_download(
             "ibroadcast_tags_written": remote_tags_for_trace(lib, track),
         }),
     );
-    // Wait for Downtify to list the new file and save its track ID in the map
-    // before the next song starts.
+    Ok(PrepareOutcome::Prepared(PreparedDownload {
+        track_id: item.track_id.clone(),
+        relpath: done.relpath,
+        title,
+        artist,
+        duration,
+    }))
+}
+
+/// Wait for Downtify to list one downloaded file and save its track ID in the
+/// map. Callers run confirmations one at a time.
+async fn confirm_prepared(
+    state: &Arc<AppState>,
+    prepared: &PreparedDownload,
+    dwn_snapshot: &mut DwnSnapshot,
+) -> Result<ConfirmOutcome> {
     let dwn_id = match confirm_download_in_downtify(
         state,
         dwn_snapshot,
-        &done.relpath,
-        &title,
-        &artist,
-        duration,
+        &prepared.relpath,
+        &prepared.title,
+        &prepared.artist,
+        prepared.duration,
     )
     .await?
     {
         ConfirmWait::Found(id) => id,
-        ConfirmWait::DryRun => return Ok(OneSongResult::DryRun),
-        ConfirmWait::Stopped => return Ok(OneSongResult::Stopped),
+        ConfirmWait::DryRun => return Ok(ConfirmOutcome::DryRun),
+        ConfirmWait::Stopped => return Ok(ConfirmOutcome::Stopped),
+    };
+    let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
+        bail!(
+            "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
+            prepared.relpath
+        );
     };
     row.downtify_id = dwn_id.clone();
     row.updated_at = now_iso();
     if let Err(err) = state.store.set_sync_map(&row) {
         bail!(
             "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
-            done.relpath
+            prepared.relpath
         );
     }
-    state.sync.log(format!("Downtify confirmed: {} -> {}", done.relpath, dwn_id));
-    Ok(OneSongResult::Confirmed(dwn_id))
+    state.sync.log(format!("Downtify confirmed: {} -> {}", prepared.relpath, dwn_id));
+    Ok(ConfirmOutcome::Confirmed(dwn_id))
+}
+
+/// Download one planned song, write the current iBroadcast tags and cover,
+/// save its download and map rows, then wait for Downtify to list the file and
+/// save its Downtify ID in the map. Used by Sync next song.
+async fn sync_one_download(
+    state: &Arc<AppState>,
+    lib: &Library,
+    track: &Value,
+    item: &PlanItem,
+    quality: &str,
+    dwn_snapshot: &mut DwnSnapshot,
+) -> Result<OneSongResult> {
+    match prepare_download(state, lib, track, item, quality).await? {
+        PrepareOutcome::DownloadFailed(msg) => Ok(OneSongResult::DownloadFailed(msg)),
+        PrepareOutcome::Prepared(prepared) => match confirm_prepared(state, &prepared, dwn_snapshot).await? {
+            ConfirmOutcome::Confirmed(id) => Ok(OneSongResult::Confirmed(id)),
+            ConfirmOutcome::DryRun => Ok(OneSongResult::DryRun),
+            ConfirmOutcome::Stopped => Ok(OneSongResult::Stopped),
+        },
+    }
 }
 
 // -- Sync next song (one-song test button) ---------------------------------
@@ -932,6 +1167,8 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
+        s.download_workers = 1;
+        s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = false;
     });
@@ -977,6 +1214,7 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
             "downtify_id": report.downtify_id,
         }),
     );
+    state.sync.update(|s| s.active_downloads = 0);
     state.sync.clear_stop();
     drop(_busy);
     if state.sync.pending.swap(false, Ordering::SeqCst) {

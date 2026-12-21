@@ -84,6 +84,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/settings", post(api_settings))
         .route("/api/preview", get(api_preview))
         .route("/api/mirror/folders", post(api_mirror_folders))
+        .route("/api/playlists/sync", post(api_playlists_sync))
         .route("/rest/{method}", get(subsonic_route).post(subsonic_route))
         .fallback(fallback)
         .with_state(state)
@@ -93,6 +94,7 @@ pub async fn serve(cfg: crate::config::Config) -> Result<()> {
     let state = AppState::build(cfg)?;
     print_banner(&state);
     sync::start_scheduler(state.clone());
+    crate::playlists::start_scheduler(state.clone());
     if state.ib.connected() {
         let refresh_state = state.clone();
         tokio::spawn(async move {
@@ -435,6 +437,8 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "update_failed": sync_status.update_failed,
             "uploaded_to_ibroadcast": sync_status.uploaded_to_ibroadcast,
             "upload_failed": sync_status.upload_failed,
+            "download_workers": sync_status.download_workers,
+            "active_downloads": sync_status.active_downloads,
             "two_way_sync": two_way_enabled(&state),
             "download_sync_enabled": crate::setup::download_sync_enabled(&state),
             "last_run": sync_status.last_run,
@@ -456,6 +460,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "events": mirror_events,
             "preview_playlists": preview_playlists
         },
+        "playlists": crate::playlists::status_json(&state),
         "logs": state.sync.logs(80),
         "server": {
             "version": state.cfg.version,
@@ -861,6 +866,27 @@ async fn api_mirror_folders(State(state): State<Arc<AppState>>, headers: HeaderM
         "dry_run": dry,
         "report": report,
         "setup": crate::setup::setup_info(&state)
+    })))
+}
+
+/// Run one two-way playlist sync now: Downtify playlists and likes go to
+/// iBroadcast user folders, and iBroadcast folder playlists go to Downtify.
+/// While What-if is on this only previews (no writes on either side).
+async fn api_playlists_sync(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    if !crate::downtify::is_connected(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect Downtify first (step 1)"));
+    }
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect iBroadcast first (step 2)"));
+    }
+    let report = crate::playlists::sync_playlists(&state, "manual").await;
+    let ok = report.errors.is_empty();
+    Ok(Json(json!({
+        "ok": ok,
+        "dry_run": report.dry_run,
+        "report": report,
+        "playlists": crate::playlists::status_json(&state)
     })))
 }
 

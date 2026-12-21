@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::downtify::DwnPlaylistInfo;
 use crate::library::Library;
 use crate::util::{norm_text, now_iso, val_id, val_str};
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -487,6 +487,69 @@ pub async fn sync_folders(state: &AppState, dry: bool, only: Option<(i64, String
     report
 }
 
+/// iBroadcast folders Navi-Broadcast manages (folder id -> Downtify username),
+/// limited to folders that still exist in the library snapshot.
+pub fn managed_folders(state: &AppState, lib: &Library) -> HashMap<i64, String> {
+    let stored: HashMap<String, String> = state.store.get_json::<HashMap<String, String>>(K_FOLDERS).unwrap_or_default();
+    let mut out = HashMap::new();
+    for (key, user) in stored {
+        let Ok(id) = key.parse::<i64>() else { continue };
+        let exists = lib.playlists.values().any(|pl| {
+            Library::playlist_is_folder(pl) && val_id(pl, "id").parse::<i64>().ok() == Some(id)
+        });
+        if exists {
+            out.insert(id, user);
+        }
+    }
+    out
+}
+
+/// Find or create the iBroadcast playlist folder for a Downtify user. An
+/// existing folder with the same name is reused and recorded as managed.
+/// Real writes only: preview What-if before calling this.
+pub async fn ensure_user_folder(state: &AppState, user: &str) -> Result<i64> {
+    let _guard = FOLDER_LOCK.lock().await;
+    let user = user.trim();
+    if user.is_empty() {
+        bail!("missing Downtify username for the playlist folder");
+    }
+    let lib = state.current_library().await;
+    let mut managed: HashMap<String, String> = state.store.get_json::<HashMap<String, String>>(K_FOLDERS).unwrap_or_default();
+    if let Some(folder) = lib.find_playlist_folder(user) {
+        let id = val_id(folder, "id")
+            .parse::<i64>()
+            .map_err(|_| anyhow!("iBroadcast folder \"{user}\" has an invalid id"))?;
+        if managed.get(&id.to_string()).map(|u| u != user).unwrap_or(true) {
+            managed.insert(id.to_string(), user.to_string());
+            state.store.set_json(K_FOLDERS, &managed)?;
+        }
+        return Ok(id);
+    }
+    let fid = state.ib.playlist_create_folder(user).await?;
+    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    managed.insert(fid.to_string(), user.to_string());
+    state.store.set_json(K_FOLDERS, &managed)?;
+    state.log(format!("Playlist folders: created iBroadcast folder \"{user}\""));
+    Ok(fid)
+}
+
+/// Add a playlist to an iBroadcast folder if it is not already filed there.
+/// Returns true when a write was made.
+pub async fn file_in_folder(state: &AppState, folder_id: i64, playlist_id: i64) -> Result<bool> {
+    let _guard = FOLDER_LOCK.lock().await;
+    let lib = state.current_library().await;
+    let already = lib.playlists.values().any(|pl| {
+        Library::playlist_is_folder(pl)
+            && val_id(pl, "id").parse::<i64>().ok() == Some(folder_id)
+            && Library::playlist_track_ids(pl).contains(&playlist_id)
+    });
+    if already {
+        return Ok(false);
+    }
+    state.ib.playlist_append(folder_id, &[playlist_id]).await?;
+    Ok(true)
+}
+
 struct FolderState {
     id: i64,
     name: String,
@@ -593,6 +656,7 @@ mod tests {
             name: name.to_string(),
             display_name: display_name.to_string(),
             owner: owner.to_string(),
+            ..Default::default()
         }
     }
 

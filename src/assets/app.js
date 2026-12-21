@@ -30,6 +30,8 @@
     traceLoading: false,
     traceLive: true,
     traceSeq: 0,
+    activeTab: "dashboard",
+    playlistBusy: false,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -128,6 +130,7 @@
 
   async function enterApp() {
     show("app-view");
+    showTab(state.activeTab || "dashboard");
     state.statusLoadedOnce = false;
     state.settingsDirty = false;
     await refreshStatus();
@@ -346,7 +349,147 @@
       refreshPreview().catch(() => {});
       refreshLibrary().catch(() => {});
     }
+    renderParallel(data);
+    renderPlaylists(data);
     state.lastSyncRun = sync.last_run || "";
+  }
+
+  // -- Tabs -----------------------------------------------------------------
+
+  const TAB_IDS = ["dashboard", "library", "playlists", "activity", "settings"];
+
+  function showTab(name) {
+    const tab = TAB_IDS.includes(name) ? name : "dashboard";
+    state.activeTab = tab;
+    for (const id of TAB_IDS) {
+      const panel = $("panel-" + id);
+      if (panel) panel.classList.toggle("hidden", id !== tab);
+    }
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const on = btn.dataset.tab === tab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+  }
+
+  // -- Parallel work and playlist sync ---------------------------------------
+
+  function renderParallel(data) {
+    const sync = data.sync || {};
+    const pl = data.playlists || {};
+    const workers = Math.max(1, Number(sync.download_workers) || 1);
+    const active = Math.max(0, Math.min(workers, Number(sync.active_downloads) || 0));
+    const running = !!sync.running;
+    const total = Number(sync.total) || 0;
+    const processed = Number(sync.processed) || 0;
+    const pending = Math.max(0, total - processed);
+    const badge = $("parallel-badge");
+    if (running) {
+      badge.textContent = active > 0 ? `${active} downloading` : (pl.running ? "playlist sync" : "working");
+      badge.className = "badge warn";
+    } else if (pl.running) {
+      badge.textContent = "playlist sync";
+      badge.className = "badge warn";
+    } else {
+      badge.textContent = "idle";
+      badge.className = "badge";
+    }
+    const chips = [
+      ["Download workers", workers],
+      ["Active downloads", running ? active : 0],
+      ["Queue waiting", running ? pending : 0],
+      ["Processed", `${processed}/${total}`],
+      ["Downloaded", sync.downloaded ?? 0],
+      ["Failed", sync.failed ?? 0],
+      ["Playlist sync", pl.running ? "running" : (pl.auto ? "automatic" : "manual")],
+    ];
+    $("parallel-summary").innerHTML = chips.map(([label, value]) =>
+      `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+    const cells = [];
+    for (let i = 0; i < workers; i += 1) {
+      const busy = running && i < active;
+      const label = busy ? "downloading" : (running ? "ready" : "idle");
+      cells.push(`<div class="worker ${busy ? "active" : ""}">
+        <span class="worker-dot"></span>
+        <div><strong>Worker ${i + 1}</strong><span>${label}</span></div>
+      </div>`);
+    }
+    $("parallel-workers").innerHTML = cells.join("");
+    let note = "No download workers are busy. Sync now or the timer starts them.";
+    if (running) {
+      const pct = total > 0 ? Math.round((processed / total) * 100) : 0;
+      note = `Phase: ${sync.phase || "working"}${total > 0 ? ` · ${pct}% of the queue done` : ""}. Every song is checked against the map before its download; Downtify confirmations are saved one at a time.`;
+      if (pl.running) note += " Playlist sync is running beside the downloads.";
+    } else if (pl.running) {
+      note = "Playlist sync is running. Download workers are idle.";
+    }
+    $("parallel-note").textContent = note;
+  }
+
+  function renderPlaylists(data) {
+    const pl = data.playlists || {};
+    const rep = pl.report || {};
+    const badge = $("playlist-sync-badge");
+    const result = pl.last_result || "";
+    if (pl.running) {
+      badge.textContent = "syncing";
+      badge.className = "badge warn";
+    } else if (result === "failed" || result === "completed with errors") {
+      badge.textContent = result;
+      badge.className = "badge bad";
+    } else if (result === "dry-run") {
+      badge.textContent = "what-if";
+      badge.className = "badge warn";
+    } else if (result === "completed") {
+      badge.textContent = "in sync";
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = "not run yet";
+      badge.className = "badge";
+    }
+    const interval = Number(pl.interval_seconds) || 0;
+    $("playlist-interval-label").textContent = String(interval);
+    const info = [];
+    if (interval === 0) info.push("Automatic playlist sync is off (interval 0)");
+    else if (pl.auto) info.push(`Automatic every ${fmtDuration(interval)}`);
+    else info.push("Automatic sync starts when auto sync is on, both accounts are connected and What-if is off");
+    if (pl.last_run) info.push(`Last run ${fmtTime(pl.last_run)}${pl.last_trigger ? ` (${pl.last_trigger})` : ""}`);
+    if (pl.running) info.push("Running now…");
+    $("playlist-sync-info").textContent = info.join(" · ");
+    showError("playlist-sync-error", pl.last_error || "");
+    const chips = [
+      ["Downtify playlists", rep.downtify_playlists ?? 0],
+      ["iBroadcast checked", rep.ib_playlists_checked ?? 0],
+      ["iBroadcast created", rep.ib_created ?? 0],
+      ["iBroadcast updated", rep.ib_updated ?? 0],
+      ["Downtify created", rep.dwn_created ?? 0],
+      ["Downtify updated", rep.dwn_updated ?? 0],
+      ["Tracks added", rep.tracks_added ?? 0],
+      ["Tracks removed", rep.tracks_removed ?? 0],
+      ["Unmapped skipped", rep.unmapped_skipped ?? 0],
+      ["Unchanged", rep.unchanged ?? 0],
+    ];
+    $("playlist-sync-stats").innerHTML = chips.map(([label, value]) =>
+      `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
+    const pairs = pl.pairs || [];
+    $("playlist-pairs-count").textContent = `${pairs.length} linked`;
+    $("playlist-pairs-list").innerHTML = pairs.length ? pairs.map((p) => {
+      const side = p.liked ? "Liked Songs" : "Downtify playlist";
+      const err = p.last_error ? `<div class="item-sub error">${esc(p.last_error)}</div>` : "";
+      return `<div class="item">
+        <div class="item-main">
+          <div class="item-title">${esc(p.ib_name || p.downtify_name)} <span class="muted small">← ${esc(side)} “${esc(p.downtify_name)}”</span></div>
+          <div class="item-sub">Owner: ${esc(p.owner || "-")} · iBroadcast playlist #${esc(p.ib_playlist_id || "-")} · ${esc(p.downtify_tracks ?? 0)} Downtify / ${esc(p.ib_tracks ?? 0)} iBroadcast track(s)${p.last_sync ? " · " + esc(fmtTime(p.last_sync)) : ""}</div>
+          <div class="item-sub">${esc(p.last_action || "waiting for first sync")}${p.ib_folder_id ? " · folder #" + esc(p.ib_folder_id) : ""}</div>
+          ${err}
+        </div>
+        <span class="item-tag ${p.last_error ? "warn" : "skip"}">${p.last_error ? "needs attention" : (p.liked ? "liked" : "linked")}</span>
+      </div>`;
+    }).join("") : `<div class="empty">No playlists are linked yet. Run Sync playlists now or wait for automatic sync.</div>`;
+    const workers = $("settings-workers");
+    if (workers) workers.textContent = String(Math.max(1, Number((data.sync || {}).download_workers) || 1));
+    const timer = $("settings-playlist-interval");
+    if (timer) timer.textContent = interval > 0 ? `${interval} seconds` : "off";
   }
 
   // -- Setup checklist -------------------------------------------------------
@@ -838,7 +981,7 @@
     const ml = $("mirror-list");
     const events = data.mirror_events || [];
     if (!events.length) {
-      ml.innerHTML = `<div class="empty">No playlist sync from Downtify yet. When Downtify's Navidrome integration creates or updates a playlist, it appears here with the tracks it matched to iBroadcast.</div>`;
+      ml.innerHTML = `<div class="empty">No playlist sync events yet. Playlist sync and Downtify's Navidrome playlist mirror appear here in both directions.</div>`;
     } else {
       ml.innerHTML = events.map((event) => {
         const detail = (event.detail && typeof event.detail === "object" && !Array.isArray(event.detail)) ? event.detail : {};
@@ -848,13 +991,26 @@
         const tagClass = event.dry_run ? "skip" : "new";
         const tagText = event.dry_run ? "what-if" : "live";
         const isFolder = detail.kind === "folder" || event.action === "folder_created" || event.action === "would_create_folder";
-        const actionText = event.action === "folder_created" ? "created folder" : event.action === "would_create_folder" ? "would create folder" : event.action.replace(/_/g, " ");
+        const actionMap = {
+          folder_created: "created folder",
+          would_create_folder: "would create folder",
+          playlist_created: "created iBroadcast playlist",
+          would_create_playlist: "would create iBroadcast playlist",
+          playlist_updated: "updated iBroadcast playlist",
+          would_update_playlist: "would update iBroadcast playlist",
+          downtify_playlist_created: "created Downtify playlist",
+          would_create_downtify: "would create Downtify playlist",
+          downtify_playlist_updated: "updated Downtify playlist (or likes)",
+          would_update_downtify: "would update Downtify playlist (or likes)",
+        };
+        const actionText = actionMap[event.action] || event.action.replace(/_/g, " ");
+        const side = detail.source === "ibroadcast" ? "iBroadcast → Downtify" : detail.source === "downtify" ? "Downtify → iBroadcast" : "";
         const folderNote = detail.folder ? ` · folder “${esc(detail.folder)}”` : "";
         return `
         <div class="item">
           <div class="item-main">
             <div class="item-title">${esc(actionText)} “${esc(event.playlist_name || "(unnamed)")}”${isFolder ? "" : folderNote}</div>
-            <div class="item-sub">${isFolder ? "iBroadcast playlist folder" : esc(event.track_count) + " track(s) · " + esc(event.matched) + " matched · " + esc(event.unmatched) + " unmatched" + (tracks ? " · " + esc(tracks + more) : "")}</div>
+            <div class="item-sub">${isFolder ? "iBroadcast playlist folder" : (side ? esc(side) + " · " : "") + esc(event.track_count) + " track(s) · " + esc(event.matched) + " matched · " + esc(event.unmatched) + " unmatched" + (tracks ? " · " + esc(tracks + more) : "")}</div>
             <div class="item-sub">${esc(fmtTime(event.ts))} · ${isFolder ? "folder" : "playlist"} id ${esc(event.playlist_id || "-")}</div>
           </div>
           <span class="item-tag ${tagClass}">${tagText}</span>
@@ -1079,6 +1235,36 @@
       state.downBusy = false;
       alert(err.message);
       await refreshStatus().catch(() => {});
+    }
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => showTab(btn.dataset.tab));
+  });
+
+  $("playlists-sync-btn").addEventListener("click", async () => {
+    if (state.playlistBusy) return;
+    state.playlistBusy = true;
+    const btn = $("playlists-sync-btn");
+    btn.disabled = true;
+    $("playlists-sync-msg").textContent = "Syncing playlists between Downtify and iBroadcast…";
+    try {
+      const data = await api("/api/playlists/sync", { method: "POST" });
+      const r = data.report || {};
+      const dry = !!data.dry_run;
+      let msg = dry
+        ? `What-if preview: iBroadcast ${r.ib_created ?? 0} to create / ${r.ib_updated ?? 0} to update, Downtify ${r.dwn_created ?? 0} to create / ${r.dwn_updated ?? 0} to update, ${r.tracks_added ?? 0} track(s) to add, ${r.tracks_removed ?? 0} to remove, ${r.unmapped_skipped ?? 0} unmapped skipped.`
+        : `Done: iBroadcast ${r.ib_created ?? 0} created / ${r.ib_updated ?? 0} updated, Downtify ${r.dwn_created ?? 0} created / ${r.dwn_updated ?? 0} updated, ${r.tracks_added ?? 0} track(s) added / ${r.tracks_removed ?? 0} removed, ${r.unmapped_skipped ?? 0} unmapped skipped.`;
+      if (r.errors && r.errors.length) msg += ` ${r.errors.length} error(s): ${r.errors[0]}`;
+      $("playlists-sync-msg").textContent = msg;
+      await refreshStatus();
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
+    } catch (err) {
+      $("playlists-sync-msg").textContent = err.message;
+    } finally {
+      state.playlistBusy = false;
+      btn.disabled = false;
     }
   });
 
