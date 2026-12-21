@@ -4781,6 +4781,155 @@ async fn trace_wording_what_if_and_legacy_cover_decisions() {
 }
 
 #[tokio::test]
+async fn playlist_sync_liked_profile_owner_moves_linked_playlist_folder() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![dwn_track(
+            "dwn101",
+            "The Band/First Album/The Band - Server Song.wav",
+            "Server Song",
+            "The Band",
+            "First Album",
+            2.0,
+        )];
+        f.dwn_playlists = vec![json!({
+            "name": "Downtify Liked Songs", "display_name": "Liked Songs", "owner": "",
+            "manual": false, "can_edit_tracks": false, "liked": true,
+            "track_ids": ["dwn101"]
+        })];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_mapping(&ctx, "101", "dwn101");
+
+    // Without a profile setting, the connected Downtify login (admin) owns the liked folder.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let (liked_pid, admin_folder) = {
+        let f = ctx.fake.lock().unwrap();
+        let admin = f.playlists.values().find(|p| p.folder && p.name == "admin").expect("admin folder created");
+        assert_eq!(admin.tracks.len(), 1, "liked playlist filed under admin");
+        (admin.tracks[0], admin.id)
+    };
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["playlists"]["liked_owner"], json!("admin"), "{st}");
+    assert_eq!(st["playlists"]["profile_owner"], json!(""), "{st}");
+
+    // An existing profile folder is reused (not duplicated) and the linked liked playlist moves into it.
+    ctx.fake.lock().unwrap().playlists.insert(490, FPlaylist {
+        id: 490,
+        name: "Alec_McCutcheon".into(),
+        tracks: Vec::new(),
+        description: String::new(),
+        public: false,
+        folder: true,
+    });
+    let (status, saved, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": "  Alec_McCutcheon  "})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "save profile: {saved}");
+    assert_eq!(saved["downtify_profile"], json!("Alec_McCutcheon"), "{saved}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["playlists"]["profile_owner"], json!("Alec_McCutcheon"), "{st}");
+    assert_eq!(st["playlists"]["liked_owner"], json!("Alec_McCutcheon"), "{st}");
+
+    // What-if previews the folder move and writes nothing.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, dry_value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "what-if playlist sync failed: {dry_value}");
+    assert_eq!(dry_value["dry_run"], json!(true), "{dry_value}");
+    assert_eq!(dry_value["report"]["playlists_moved"], json!(1), "{dry_value}");
+    assert_eq!(dry_value["report"]["ib_created"], json!(0), "{dry_value}");
+    assert_eq!(dry_value["report"]["ib_updated"], json!(0), "{dry_value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.playlists[&admin_folder].tracks.contains(&liked_pid), "what-if must not move the playlist");
+        assert!(f.playlists[&490].tracks.is_empty(), "what-if must not file the playlist");
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let events = preview["mirror_events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["action"] == "would_move_folder" && e["playlist_name"] == "Downtify Liked Songs" && e["detail"]["folder"] == "Alec_McCutcheon"),
+        "events: {events:?}"
+    );
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let playlists_before = ctx.fake.lock().unwrap().playlists.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["playlists_moved"], json!(1), "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "no duplicate playlist: {value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "no track rewrite: {value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.playlists[&admin_folder].tracks.is_empty(), "moved out of the old admin folder");
+        assert_eq!(f.playlists[&490].tracks, vec![liked_pid], "filed in the profile folder");
+        assert_eq!(f.playlists[&liked_pid].name, "Downtify Liked Songs");
+        assert_eq!(
+            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
+            1,
+            "the same iBroadcast playlist is moved, not copied"
+        );
+        assert_eq!(f.playlists.len(), playlists_before, "no new folder or playlist");
+    }
+    let st = get_status(&ctx, &cookie).await;
+    let pairs = st["playlists"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 1, "old pair key replaced by the profile key: {pairs:?}");
+    assert_eq!(pairs[0]["owner"], json!("Alec_McCutcheon"), "{pairs:?}");
+    assert_eq!(pairs[0]["ib_playlist_id"], json!(liked_pid.to_string()), "{pairs:?}");
+    assert_eq!(pairs[0]["ib_folder_id"], json!(490), "{pairs:?}");
+    assert_eq!(pairs[0]["last_action"], json!("moved to iBroadcast folder"), "{pairs:?}");
+
+    // A stable pass does not move or write again.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.playlists[&admin_folder].tracks.is_empty());
+        assert_eq!(f.playlists[&490].tracks, vec![liked_pid]);
+    }
+
+    // Clearing the profile setting returns the liked list to the connected login's folder.
+    let (status, saved, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": ""})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["downtify_profile"], json!(""), "{saved}");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.playlists[&490].tracks.is_empty(), "moved out of the profile folder");
+        assert_eq!(f.playlists[&admin_folder].tracks, vec![liked_pid], "back in the connected login's folder");
+        assert_eq!(
+            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
+            1,
+            "still one iBroadcast playlist"
+        );
+    }
+    let st = get_status(&ctx, &cookie).await;
+    let pairs = st["playlists"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0]["owner"], json!("admin"), "{pairs:?}");
+
+    // Invalid profile values are refused without changing the saved setting.
+    for bad in [json!(123), json!("x".repeat(121)), json!("bad\nname")] {
+        let (status, err, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": bad})), &ch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad profile {bad:?}: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains("downtify_profile"), "{err}");
+    }
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["playlists"]["profile_owner"], json!(""), "invalid values did not change the setting");
+    assert_eq!(st["playlists"]["liked_owner"], json!("admin"));
+}
+
+#[tokio::test]
 async fn playlist_sync_forward_mirrors_mapped_tracks_and_new_mappings() {
     let ctx = setup_ctx().await;
     let cookie = setup_admin(&ctx).await;

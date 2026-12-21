@@ -232,6 +232,11 @@
             <button id="playlists-sync-btn" class="btn primary" type="button">Sync playlists now</button>
           </div>
           <div class="row wrap gap">
+            <label class="grow">Downtify profile folder owner<input id="downtify-profile" autocomplete="off" placeholder="Connected Downtify username"></label>
+            <button id="downtify-profile-save" class="btn tiny" type="button">Save profile</button>
+          </div>
+          <p class="muted small">Liked Songs go to this user's iBroadcast folder. Leave empty to use the connected Downtify login. When this changes, the next playlist sync moves a linked liked playlist to the new folder. <span id="downtify-profile-msg"></span></p>
+          <div class="row wrap gap">
             <span id="playlist-sync-badge" class="badge">not run yet</span>
             <span id="playlist-sync-info" class="muted small"></span>
           </div>

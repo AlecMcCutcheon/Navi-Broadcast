@@ -25,6 +25,8 @@ use std::time::Duration;
 
 pub const K_STATE: &str = "playlist_sync_state";
 pub const K_STATUS: &str = "playlist_sync_status";
+/// Downtify username that owns ownerless playlists (the Liked Songs row).
+pub const K_PROFILE: &str = "downtify_profile";
 const LIKED_NAME: &str = "Downtify Liked Songs";
 
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -68,6 +70,7 @@ pub struct PlaylistSyncReport {
     pub ib_playlists_checked: usize,
     pub ib_created: usize,
     pub ib_updated: usize,
+    pub playlists_moved: usize,
     pub dwn_created: usize,
     pub dwn_updated: usize,
     pub unchanged: usize,
@@ -106,6 +109,74 @@ fn load_state(state: &AppState) -> PlaylistSyncState {
 
 pub fn interval_seconds(state: &AppState) -> u64 {
     state.cfg.playlist_sync_interval_seconds
+}
+
+/// Saved Downtify profile username. Empty means use the connected login.
+pub fn profile_owner(state: &AppState) -> String {
+    state
+        .store
+        .get_setting(K_PROFILE)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+/// Folder owner for the liked-songs row: the profile setting, else the
+/// connected Downtify username, else `Downtify`.
+pub fn liked_owner(state: &AppState) -> String {
+    let profile = profile_owner(state);
+    if !profile.is_empty() {
+        return profile;
+    }
+    let user = crate::downtify::username(state);
+    let user = user.trim();
+    if user.is_empty() {
+        "Downtify".to_string()
+    } else {
+        user.to_string()
+    }
+}
+
+/// Pick the liked-songs pair to reuse when the owner changed (for example
+/// after setting the Downtify profile). Prefer a pair whose iBroadcast
+/// playlist still exists, then the first key, so a new playlist is not made.
+fn liked_migration_pair(
+    ps: &PlaylistSyncState,
+    key: &str,
+    name: &str,
+    lib: &Library,
+) -> Option<(String, PlaylistPair)> {
+    let mut old: Vec<(String, PlaylistPair)> = ps
+        .pairs
+        .iter()
+        .filter(|(k, p)| {
+            *k != key
+                && p.downtify_liked
+                && p.downtify_name.trim().eq_ignore_ascii_case(name.trim())
+                && !p.ib_playlist_id.trim().is_empty()
+        })
+        .map(|(k, p)| (k.clone(), p.clone()))
+        .collect();
+    old.sort_by(|a, b| {
+        let a_ok = a
+            .1
+            .ib_playlist_id
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| lib.playlists.get(&id.to_string()))
+            .map(|v| !Library::playlist_is_folder(v) && !crate::util::val_truthy(v, "trashed"))
+            .unwrap_or(false);
+        let b_ok = b
+            .1
+            .ib_playlist_id
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| lib.playlists.get(&id.to_string()))
+            .map(|v| !Library::playlist_is_folder(v) && !crate::util::val_truthy(v, "trashed"))
+            .unwrap_or(false);
+        b_ok.cmp(&a_ok).then_with(|| a.0.cmp(&b.0))
+    });
+    old.into_iter().next()
 }
 
 fn default_ib_name(pl: &DwnPlaylistInfo) -> String {
@@ -237,20 +308,23 @@ async fn forward_real(
     report: &mut PlaylistSyncReport,
 ) -> Result<PlaylistPair> {
     let folder_id = crate::folders::ensure_user_folder(state, &plan.owner).await?;
-    // If the owner changed, take the playlist out of the old managed folder.
-    if let Some(prev) = &plan.prev_pair {
-        if prev.ib_folder_id != 0 && prev.ib_folder_id != folder_id {
-            let lib_now = state.current_library().await;
-            let managed = crate::folders::managed_folders(state, &lib_now);
-            if managed.contains_key(&prev.ib_folder_id) {
-                if let (Some(pid), Some(folder)) = (plan.ib_pid, lib_now.playlists.get(&prev.ib_folder_id.to_string())) {
-                    let children = Library::playlist_track_ids(folder);
-                    if children.contains(&pid) {
-                        let remaining: Vec<i64> = children.into_iter().filter(|c| *c != pid).collect();
-                        let _ = state.ib.playlist_update(prev.ib_folder_id, Some(&remaining), None, None).await;
-                    }
-                }
+    // If the owner changed, take the playlist out of any other managed folder
+    // while holding the folder lock so folder sync cannot race with it.
+    let mut moved_from_old_folder = false;
+    let mut moved_from_names: Vec<String> = Vec::new();
+    if let Some(pid) = plan.ib_pid {
+        moved_from_names = crate::folders::remove_from_other_managed_folders(state, pid, folder_id)
+            .await
+            .with_context(|| format!("could not move playlist \"{}\" to folder \"{}\"", plan.ib_name, plan.owner))?;
+        if !moved_from_names.is_empty() {
+            moved_from_old_folder = true;
+            for old in &moved_from_names {
+                state.log(format!(
+                    "Playlists: moved \"{}\" out of folder \"{}\"",
+                    plan.ib_name, old
+                ));
             }
+            report.playlists_moved += 1;
         }
     }
     let mut created = false;
@@ -350,7 +424,30 @@ async fn forward_real(
         );
     } else {
         report.unchanged += 1;
-        pair.last_action = if filed { "filed in iBroadcast folder" } else { "in sync" }.to_string();
+        pair.last_action = if moved_from_old_folder {
+            "moved to iBroadcast folder"
+        } else if filed {
+            "filed in iBroadcast folder"
+        } else {
+            "in sync"
+        }
+        .to_string();
+        if moved_from_old_folder {
+            state.store.add_mirror_event(
+                "moved_folder",
+                &plan.ib_name,
+                &pid.to_string(),
+                plan.target.len() as i64,
+                plan.desired_ib.len() as i64,
+                plan.skipped as i64,
+                false,
+                &json!({
+                    "kind": "playlist", "source": "downtify", "owner": plan.owner,
+                    "folder": plan.owner, "folder_id": folder_id,
+                    "moved_from": moved_from_names
+                }),
+            );
+        }
     }
     Ok(pair)
 }
@@ -426,8 +523,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
         } else if !dwn_owner.is_empty() {
             dwn_owner.to_string()
         } else if pl.liked {
-            let user = crate::downtify::username(state);
-            if user.trim().is_empty() { "Downtify".to_string() } else { user.trim().to_string() }
+            liked_owner(state)
         } else {
             continue;
         };
@@ -435,7 +531,16 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
             continue;
         }
         let key = pair_key(&owner, &pl.name);
-        let existing_pair = reverse_pair.or_else(|| ps.pairs.get(&key).cloned());
+        let mut old_liked_key: Option<String> = None;
+        let mut existing_pair = reverse_pair.or_else(|| ps.pairs.get(&key).cloned());
+        // When the profile setting changes the liked owner, keep the linked
+        // iBroadcast playlist and move it to the new owner's folder.
+        if existing_pair.is_none() && pl.liked {
+            if let Some((k, p)) = liked_migration_pair(&ps, &key, &pl.name, &lib) {
+                old_liked_key = Some(k);
+                existing_pair = Some(p);
+            }
+        }
         let ib_name = match &existing_pair {
             Some(p) if !p.ib_name.trim().is_empty() => p.ib_name.clone(),
             _ => default_ib_name(pl),
@@ -548,6 +653,14 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
             report.unmapped_skipped += skipped_dwn;
             let added: Vec<i64> = target_i.iter().copied().filter(|x| !ib_cur_tracks.contains(x)).collect();
             let removed: Vec<i64> = ib_cur_tracks.iter().copied().filter(|x| !target_i.contains(x)).collect();
+            let old_folder_name = existing_pair.as_ref().map(|p| p.downtify_owner.clone()).unwrap_or_default();
+            let folder_changed = existing_pair
+                .as_ref()
+                .map(|p| {
+                    !p.downtify_owner.trim().eq_ignore_ascii_case(owner.trim())
+                        || (p.ib_folder_id != 0 && folder_in_lib != Some(p.ib_folder_id))
+                })
+                .unwrap_or(false);
             if dry {
                 if ib_pid.is_none() {
                     report.ib_created += 1;
@@ -594,6 +707,26 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                             "added": ib_detail(&lib, &added), "removed": ib_detail(&lib, &removed)
                         }),
                     );
+                } else if folder_changed {
+                    report.playlists_moved += 1;
+                    state.log(format!(
+                        "Playlists (what-if): would move iBroadcast playlist \"{ib_name}\" from folder \"{old_folder_name}\" to \"{owner}\""
+                    ));
+                    state.store.add_mirror_event(
+                        "would_move_folder",
+                        &ib_name,
+                        &ib_pid.unwrap_or(0).to_string(),
+                        target_i.len() as i64,
+                        desired_ib.len() as i64,
+                        skipped_dwn as i64,
+                        true,
+                        &json!({
+                            "kind": "playlist", "source": "downtify", "owner": owner,
+                            "folder": owner, "folder_id": folder_in_lib,
+                            "folder_exists": folder_in_lib.is_some(),
+                            "moved_from": old_folder_name
+                        }),
+                    );
                 } else {
                     report.unchanged += 1;
                 }
@@ -622,6 +755,9 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                     if did_write {
                         any_ib_write = true;
                     }
+                    if let Some(old_key) = old_liked_key.as_deref() {
+                        ps.pairs.remove(old_key);
+                    }
                     ps.pairs.insert(key, pair);
                 }
                 Err(err) => {
@@ -630,6 +766,9 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                     report.errors.push(msg.clone());
                     if let Some(mut p) = existing_pair {
                         p.last_error = Some(err.to_string());
+                        if let Some(old_key) = old_liked_key.as_deref() {
+                            ps.pairs.remove(old_key);
+                        }
                         ps.pairs.insert(key, p);
                     }
                 }
@@ -1198,17 +1337,19 @@ pub async fn sync_playlists(state: &Arc<AppState>, trigger: &str) -> PlaylistSyn
     };
     let changed = report.ib_created
         + report.ib_updated
+        + report.playlists_moved
         + report.dwn_created
         + report.dwn_updated
         + report.tracks_added
         + report.tracks_removed
         > 0;
     let summary = format!(
-        "Playlist sync{}: {} Downtify playlist(s), iBroadcast {} created / {} updated, Downtify {} created / {} updated, {} track(s) added / {} removed, {} unmapped skipped{}",
+        "Playlist sync{}: {} Downtify playlist(s), iBroadcast {} created / {} updated / {} moved, Downtify {} created / {} updated, {} track(s) added / {} removed, {} unmapped skipped{}",
         if report.dry_run { " (what-if)" } else { "" },
         report.downtify_playlists,
         report.ib_created,
         report.ib_updated,
+        report.playlists_moved,
         report.dwn_created,
         report.dwn_updated,
         report.tracks_added,
@@ -1231,6 +1372,7 @@ pub async fn sync_playlists(state: &Arc<AppState>, trigger: &str) -> PlaylistSyn
                     "trigger": trigger, "dry_run": report.dry_run,
                     "downtify_playlists": report.downtify_playlists,
                     "ib_created": report.ib_created, "ib_updated": report.ib_updated,
+                    "playlists_moved": report.playlists_moved,
                     "dwn_created": report.dwn_created, "dwn_updated": report.dwn_updated,
                     "tracks_added": report.tracks_added, "tracks_removed": report.tracks_removed,
                     "unmapped_skipped": report.unmapped_skipped, "errors": report.errors
@@ -1290,6 +1432,8 @@ pub fn status_json(state: &AppState) -> Value {
         "running": RUNNING.load(Ordering::SeqCst),
         "interval_seconds": interval,
         "auto": auto,
+        "profile_owner": profile_owner(state),
+        "liked_owner": liked_owner(state),
         "last_run": last_run,
         "last_result": last_result,
         "last_error": stored.last_error,

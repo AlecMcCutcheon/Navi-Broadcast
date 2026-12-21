@@ -32,6 +32,7 @@
     traceSeq: 0,
     activeTab: "dashboard",
     playlistBusy: false,
+    profileDirty: false,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -454,14 +455,20 @@
     else if (pl.auto) info.push(`Automatic every ${fmtDuration(interval)}`);
     else info.push("Automatic sync starts when auto sync is on, both accounts are connected and What-if is off");
     if (pl.last_run) info.push(`Last run ${fmtTime(pl.last_run)}${pl.last_trigger ? ` (${pl.last_trigger})` : ""}`);
+    if (pl.liked_owner) info.push(`Liked Songs folder owner: ${pl.liked_owner}${pl.profile_owner ? " (profile setting)" : " (connected login)"}`);
     if (pl.running) info.push("Running now…");
     $("playlist-sync-info").textContent = info.join(" · ");
+    const profileInput = $("downtify-profile");
+    if (profileInput && !state.profileDirty && document.activeElement !== profileInput) {
+      profileInput.value = pl.profile_owner || "";
+    }
     showError("playlist-sync-error", pl.last_error || "");
     const chips = [
       ["Downtify playlists", rep.downtify_playlists ?? 0],
       ["iBroadcast checked", rep.ib_playlists_checked ?? 0],
       ["iBroadcast created", rep.ib_created ?? 0],
       ["iBroadcast updated", rep.ib_updated ?? 0],
+      ["Folder moves", rep.playlists_moved ?? 0],
       ["Downtify created", rep.dwn_created ?? 0],
       ["Downtify updated", rep.dwn_updated ?? 0],
       ["Tracks added", rep.tracks_added ?? 0],
@@ -1242,6 +1249,34 @@
     btn.addEventListener("click", () => showTab(btn.dataset.tab));
   });
 
+  $("downtify-profile").addEventListener("input", () => { state.profileDirty = true; });
+  $("downtify-profile").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      $("downtify-profile-save").click();
+    }
+  });
+
+  $("downtify-profile-save").addEventListener("click", async () => {
+    const btn = $("downtify-profile-save");
+    const msg = $("downtify-profile-msg");
+    btn.disabled = true;
+    msg.textContent = "Saving…";
+    try {
+      const value = $("downtify-profile").value.trim();
+      await api("/api/settings", { method: "POST", body: { downtify_profile: value } });
+      state.profileDirty = false;
+      msg.textContent = value
+        ? `Saved. Liked Songs folder owner is ${value}. Run Sync playlists now to move a linked liked playlist.`
+        : "Saved. Liked Songs uses the connected Downtify login. Run Sync playlists now to move a linked liked playlist.";
+      await refreshStatus();
+    } catch (err) {
+      msg.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("playlists-sync-btn").addEventListener("click", async () => {
     if (state.playlistBusy) return;
     state.playlistBusy = true;
@@ -1253,8 +1288,8 @@
       const r = data.report || {};
       const dry = !!data.dry_run;
       let msg = dry
-        ? `What-if preview: iBroadcast ${r.ib_created ?? 0} to create / ${r.ib_updated ?? 0} to update, Downtify ${r.dwn_created ?? 0} to create / ${r.dwn_updated ?? 0} to update, ${r.tracks_added ?? 0} track(s) to add, ${r.tracks_removed ?? 0} to remove, ${r.unmapped_skipped ?? 0} unmapped skipped.`
-        : `Done: iBroadcast ${r.ib_created ?? 0} created / ${r.ib_updated ?? 0} updated, Downtify ${r.dwn_created ?? 0} created / ${r.dwn_updated ?? 0} updated, ${r.tracks_added ?? 0} track(s) added / ${r.tracks_removed ?? 0} removed, ${r.unmapped_skipped ?? 0} unmapped skipped.`;
+        ? `What-if preview: iBroadcast ${r.ib_created ?? 0} to create / ${r.ib_updated ?? 0} to update / ${r.playlists_moved ?? 0} to move, Downtify ${r.dwn_created ?? 0} to create / ${r.dwn_updated ?? 0} to update, ${r.tracks_added ?? 0} track(s) to add, ${r.tracks_removed ?? 0} to remove, ${r.unmapped_skipped ?? 0} unmapped skipped.`
+        : `Done: iBroadcast ${r.ib_created ?? 0} created / ${r.ib_updated ?? 0} updated / ${r.playlists_moved ?? 0} moved, Downtify ${r.dwn_created ?? 0} created / ${r.dwn_updated ?? 0} updated, ${r.tracks_added ?? 0} track(s) added / ${r.tracks_removed ?? 0} removed, ${r.unmapped_skipped ?? 0} unmapped skipped.`;
       if (r.errors && r.errors.length) msg += ` ${r.errors.length} error(s): ${r.errors[0]}`;
       $("playlists-sync-msg").textContent = msg;
       await refreshStatus();

@@ -533,6 +533,46 @@ pub async fn ensure_user_folder(state: &AppState, user: &str) -> Result<i64> {
     Ok(fid)
 }
 
+/// Remove a playlist from every managed folder except its target folder.
+/// Holds the folder lock so it cannot race with folder sync. Returns the
+/// names of the folders it was removed from.
+pub async fn remove_from_other_managed_folders(
+    state: &AppState,
+    playlist_id: i64,
+    target_folder_id: i64,
+) -> Result<Vec<String>> {
+    let _guard = FOLDER_LOCK.lock().await;
+    let lib = state.current_library().await;
+    let managed = managed_folders(state, &lib);
+    let mut ordered: Vec<(i64, String)> = managed.into_iter().collect();
+    ordered.sort_by_key(|(id, _)| *id);
+    let mut moved_from: Vec<String> = Vec::new();
+    for (folder_id, owner) in ordered {
+        if folder_id == target_folder_id {
+            continue;
+        }
+        let Some(folder) = lib.playlists.get(&folder_id.to_string()) else { continue };
+        if !Library::playlist_is_folder(folder) || crate::util::val_truthy(folder, "trashed") {
+            continue;
+        }
+        let children = Library::playlist_track_ids(folder);
+        if !children.contains(&playlist_id) {
+            continue;
+        }
+        let remaining: Vec<i64> = children.into_iter().filter(|c| *c != playlist_id).collect();
+        state
+            .ib
+            .playlist_update(folder_id, Some(&remaining), None, None)
+            .await
+            .map_err(|err| anyhow!("could not remove playlist {playlist_id} from folder \"{owner}\": {err}"))?;
+        moved_from.push(owner);
+    }
+    if !moved_from.is_empty() {
+        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    }
+    Ok(moved_from)
+}
+
 /// Add a playlist to an iBroadcast folder if it is not already filed there.
 /// Returns true when a write was made.
 pub async fn file_in_folder(state: &AppState, folder_id: i64, playlist_id: i64) -> Result<bool> {

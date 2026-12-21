@@ -800,13 +800,48 @@ async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Js
         crate::setup::set_download_sync(&state, enabled)
             .map_err(|msg| ApiError::new(StatusCode::CONFLICT, msg))?;
     }
+    if let Some(profile) = body.get("downtify_profile") {
+        let Some(raw) = profile.as_str() else {
+            return Err(ApiError::bad_request("downtify_profile must be a string"));
+        };
+        let value = raw.trim();
+        if value.chars().count() > 120 {
+            return Err(ApiError::bad_request("downtify_profile must be 120 characters or less"));
+        }
+        if value.chars().any(|c| c.is_control()) {
+            return Err(ApiError::bad_request("downtify_profile must not contain control characters"));
+        }
+        let before = crate::playlists::profile_owner(&state);
+        if value.is_empty() {
+            state
+                .store
+                .delete_setting(crate::playlists::K_PROFILE)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+        } else {
+            state
+                .store
+                .set_setting(crate::playlists::K_PROFILE, value)
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+        }
+        if !before.eq_ignore_ascii_case(value) {
+            if value.is_empty() {
+                state.log(format!(
+                    "Downtify profile folder owner cleared: Liked Songs uses the connected login \"{}\"",
+                    crate::playlists::liked_owner(&state)
+                ));
+            } else {
+                state.log(format!("Downtify profile folder owner set to \"{value}\": Liked Songs and ownerless playlists use this folder"));
+            }
+        }
+    }
     Ok(Json(json!({
         "ok": true,
         "download_sync_enabled": crate::setup::download_sync_enabled(&state),
         "sync_interval_seconds": state.store.get_setting("sync_interval_seconds").and_then(|v| v.parse::<u64>().ok()).unwrap_or(state.cfg.sync_interval_seconds),
         "download_quality": effective_quality(&state),
         "dry_run": dry_run_enabled(&state),
-        "two_way_sync": two_way_enabled(&state)
+        "two_way_sync": two_way_enabled(&state),
+        "downtify_profile": crate::playlists::profile_owner(&state)
     })))
 }
 
