@@ -465,7 +465,15 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             "moved": applied.moved,
         }),
     );
+    if state.sync.stop_requested() {
+        state.sync.log("Sync stopped by user before planning downloads");
+        return Ok(("stopped".to_string(), None));
+    }
     let plan = compute_plan_traced(state, &lib).await;
+    if state.sync.stop_requested() {
+        state.sync.log("Sync stopped by user while planning downloads");
+        return Ok(("stopped".to_string(), None));
+    }
     state.sync.update(|s| {
         s.total = plan.to_download;
         s.skipped = plan.already_present;
@@ -493,8 +501,16 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     // Attach Downtify IDs to rows that folder matching just registered.
     apply_downtify_map(state, &dwn_snapshot);
     // Finish any audio replacement that stopped halfway in an earlier sync (no second upload).
-    let resumed_audio = if dry || state.sync.stop_requested() { 0 } else { resume_pending_replacements(state).await };
+    if state.sync.stop_requested() {
+        state.sync.log("Sync stopped by user before planning changes");
+        return Ok(("stopped".to_string(), None));
+    }
+    let resumed_audio = if dry { 0 } else { resume_pending_replacements(state).await };
     let update_plan = compute_update_plan_traced(state, &lib, !dry, true).await;
+    if state.sync.stop_requested() {
+        state.sync.log("Sync stopped by user while planning changes");
+        return Ok(("stopped".to_string(), None));
+    }
     log_update_summary(state, &update_plan);
     if dry {
         let upload_plan = compute_upload_plan(state, &dwn_snapshot);
@@ -919,6 +935,11 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
     }
     link_pass(state, &lib, &dwn_snapshot, true, true).await;
     let plan = compute_plan_traced(state, &lib).await;
+    if state.sync.stop_requested() {
+        state.sync.log("Sync next song stopped by user while planning");
+        report.message = "Stopped by user while planning; nothing was downloaded.".to_string();
+        return Ok("stopped".to_string());
+    }
     state.sync.update(|s| {
         s.total = plan.to_download.min(1);
         s.skipped = plan.already_present;
@@ -1309,6 +1330,9 @@ fn plan_from(
         ..Default::default()
     };
     for track in lib.playable_tracks() {
+        if trace && state.sync.stop_requested() {
+            break;
+        }
         let track_id = val_id(track, "id");
         let title = val_str(track, "title");
         let artist = lib.track_artist(track);
@@ -2139,7 +2163,6 @@ async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: 
 /// earlier downloads and registers matches for files already in the folder.
 /// It writes nothing to iBroadcast and nothing to the music folder.
 pub async fn prepare_mappings(state: &Arc<AppState>, lib: &Arc<Library>, plan: &Plan) {
-    state.sync.clear_stop();
     backfill_sync_map(state, lib).await;
     let snapshot = crate::downtify::live_or_stored(state).await;
     if let Some(snap) = snapshot.as_ref() {
@@ -3114,6 +3137,9 @@ pub async fn compute_update_plan_traced(
     let mut rows: Vec<SyncMapRow> = map.into_values().collect();
     rows.sort_by(|a, b| a.relpath.cmp(&b.relpath));
     for mut row in rows {
+        if trace_decisions && state.sync.stop_requested() {
+            break;
+        }
         let Some(track) = lib.track(&row.track_id) else { continue };
         if !Library::is_playable(track) {
             continue;
@@ -3379,13 +3405,46 @@ pub async fn compute_update_plan_traced(
                     "file_md5_changed": file_changed,
                 },
             });
-            if legacy_artwork_baseline && remote.artwork_id > 0 && local_opt.is_some() {
-                state.trace.record(
-                    "decision",
-                    format!("Kept local cover for \"{label}\"; saved iBroadcast artwork {} as baseline", remote.artwork_id),
-                    Some("This map row was saved before iBroadcast artwork IDs were stored, so the covers cannot be compared safely. The local cover is kept; only later artwork changes are pulled."),
-                    base_data.clone(),
-                );
+            let cover_is_pushed = push_item
+                .as_ref()
+                .map(|i| i.artwork || i.action == "artwork" || i.action == "replace_audio")
+                .unwrap_or(false);
+            if legacy_artwork_baseline && remote.artwork_id > 0 && local_opt.is_some() && !cover_is_pushed {
+                let other_changes = has_push || has_pull;
+                let (summary, reason) = if !other_changes && persist {
+                    (
+                        format!(
+                            "Kept local cover for \"{label}\"; recorded iBroadcast artwork {} as baseline",
+                            remote.artwork_id
+                        ),
+                        "This map row was saved before iBroadcast artwork IDs were stored, so the covers cannot be compared safely. The local cover is kept; only later artwork changes are pulled.".to_string(),
+                    )
+                } else if !other_changes {
+                    (
+                        format!(
+                            "What-if: kept local cover for \"{label}\"; would record iBroadcast artwork {} as baseline",
+                            remote.artwork_id
+                        ),
+                        "This map row has no saved iBroadcast artwork ID yet. A real sync records the current artwork ID as the baseline and keeps the local cover; What-if changes nothing.".to_string(),
+                    )
+                } else if persist {
+                    (
+                        format!(
+                            "Kept local cover for \"{label}\"; iBroadcast artwork {} is not pulled for this older map row",
+                            remote.artwork_id
+                        ),
+                        "This map row was saved before iBroadcast artwork IDs were stored, so the iBroadcast cover is not pulled. The local cover is kept, and the artwork baseline is recorded after the other changes in this sync are applied.".to_string(),
+                    )
+                } else {
+                    (
+                        format!(
+                            "What-if: kept local cover for \"{label}\"; iBroadcast artwork {} would not be pulled for this older map row",
+                            remote.artwork_id
+                        ),
+                        "This map row has no saved iBroadcast artwork ID yet, so the iBroadcast cover is not pulled. In a real sync the local cover is kept and the artwork baseline is recorded after the other changes settle; What-if changes nothing.".to_string(),
+                    )
+                };
+                state.trace.record("decision", summary, Some(&reason), base_data.clone());
             }
             if let Some(item) = push_item.as_ref() {
                 let mut reasons: Vec<String> = Vec::new();
@@ -3402,7 +3461,11 @@ pub async fn compute_update_plan_traced(
                         ));
                     }
                     if item.artwork || item.action == "artwork" {
-                        reasons.push("Local cover changed; iBroadcast has a different or no cover.".to_string());
+                        if legacy_artwork_baseline {
+                            reasons.push("Local cover changed since the last sync; the local cover is sent to iBroadcast. This map row had no saved iBroadcast artwork ID to compare.".to_string());
+                        } else {
+                            reasons.push("Local cover changed; iBroadcast has a different or no cover.".to_string());
+                        }
                     }
                 }
                 if !conflict_fields.is_empty() {
@@ -3450,12 +3513,12 @@ pub async fn compute_update_plan_traced(
                         parts.join(", ")
                     }
                 };
-                state.trace.record(
-                    "decision",
-                    format!("Send {what} from local file to iBroadcast: \"{label}\""),
-                    Some(&reasons.join(" ")),
-                    data,
-                );
+                let summary = if persist {
+                    format!("Send {what} from local file to iBroadcast: \"{label}\"")
+                } else {
+                    format!("What-if: would send {what} from local file to iBroadcast: \"{label}\"")
+                };
+                state.trace.record("decision", summary, Some(&reasons.join(" ")), data);
             }
             if has_pull {
                 let mut reasons: Vec<String> = Vec::new();
@@ -3502,12 +3565,12 @@ pub async fn compute_update_plan_traced(
                 if pull_artwork {
                     parts.push("cover".to_string());
                 }
-                state.trace.record(
-                    "decision",
-                    format!("Apply iBroadcast {} to local file: \"{label}\"", parts.join(", ")),
-                    Some(&reasons.join(" ")),
-                    data,
-                );
+                let summary = if persist {
+                    format!("Apply iBroadcast {} to local file: \"{label}\"", parts.join(", "))
+                } else {
+                    format!("What-if: would apply iBroadcast {} to local file: \"{label}\"", parts.join(", "))
+                };
+                state.trace.record("decision", summary, Some(&reasons.join(" ")), data);
             }
             if !has_push && !has_pull && !conflict_fields.is_empty() {
                 let mut data = base_data.clone();
@@ -3516,9 +3579,14 @@ pub async fn compute_update_plan_traced(
                     obj.insert("fields_in_conflict".into(), json!(conflict_fields));
                     obj.insert("cover_in_conflict".into(), json!(cover_conflict));
                 }
+                let summary = if persist {
+                    format!("No change sent for \"{label}\": local and iBroadcast changed the same field(s)")
+                } else {
+                    format!("What-if: no change sent for \"{label}\": local and iBroadcast changed the same field(s)")
+                };
                 state.trace.record(
                     "decision",
-                    format!("No change sent for \"{label}\": local and iBroadcast changed the same field(s)"),
+                    summary,
                     Some("Both sides changed the same field(s). Empty local tags are never sent to iBroadcast, and the iBroadcast edit is not pulled while the local value differs."),
                     data,
                 );

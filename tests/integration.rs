@@ -4304,3 +4304,138 @@ async fn stop_flag_does_not_block_scan_link_or_recheck_and_failures_are_traced()
         "recheck failure traced: {errors}"
     );
 }
+
+#[tokio::test]
+async fn trace_wording_what_if_and_legacy_cover_decisions() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    let api_key = st["api_key"].as_str().unwrap().to_string();
+    let key_hdr = [("x-api-key", api_key.as_str())];
+
+    // Make rows 101 and 102 look like older map rows without an artwork ID.
+    // Track 102 also gets a new local cover; track 101 keeps its local cover.
+    for tid in ["101", "102"] {
+        let mut row = ctx.state.store.get_sync_map(tid).expect("map row");
+        row.remote.artwork_id = -1;
+        row.file_ctime = 0.0;
+        ctx.state.store.set_sync_map(&row).unwrap();
+    }
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    edit_tags(&path102, |tag| {
+        while !tag.pictures().is_empty() {
+            let _ = tag.remove_picture(0);
+        }
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"NEWCOVERBYTES".to_vec(),
+        ));
+    });
+
+    // What-if sync: decisions say what would happen and never claim a save.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = trigger_and_wait(&ctx, &cookie, "dry-run").await;
+    assert_eq!(st["sync"]["artwork_updated"], json!(0), "{st}");
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?kind=decision&limit=1000", None, &key_hdr).await;
+    let dry_run_id = trace["run"]["id"].as_u64().unwrap();
+    let dry_events: Vec<&Value> = trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["run_id"].as_u64() == Some(dry_run_id))
+        .collect();
+    let summaries: Vec<String> = dry_events.iter().filter_map(|e| e["summary"].as_str().map(String::from)).collect();
+    assert!(
+        summaries.iter().any(|s| s == "What-if: kept local cover for \"The Band - Server Song\"; would record iBroadcast artwork 7 as baseline"),
+        "unchanged legacy row says what What-if would do: {summaries:?}"
+    );
+    let send102 = dry_events
+        .iter()
+        .find(|e| e["summary"].as_str() == Some("What-if: would send cover from local file to iBroadcast: \"Second Artist - Orig Song\""))
+        .unwrap_or_else(|| panic!("What-if cover send row missing: {summaries:?}"));
+    assert!(
+        send102["reason"].as_str().unwrap_or("").contains("no saved iBroadcast artwork ID"),
+        "legacy cover send reason: {send102}"
+    );
+    assert!(
+        !summaries.iter().any(|s| s.contains("Kept local cover") && s.contains("Orig Song")),
+        "a legacy row whose cover is sent must not also say the cover was kept: {summaries:?}"
+    );
+    assert!(
+        !summaries.iter().any(|s| s.contains("saved iBroadcast artwork")),
+        "What-if must not claim a baseline was saved: {summaries:?}"
+    );
+
+    // Real sync: the changed cover is sent, the unchanged legacy row records its baseline.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["artwork_updated"], json!(1), "{st}");
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?kind=decision&limit=1000", None, &key_hdr).await;
+    let real_run_id = trace["run"]["id"].as_u64().unwrap();
+    let events: Vec<&Value> = trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["run_id"].as_u64() == Some(real_run_id))
+        .collect();
+    let summaries: Vec<String> = events.iter().filter_map(|e| e["summary"].as_str().map(String::from)).collect();
+    assert!(
+        summaries.iter().any(|s| s == "Send cover from local file to iBroadcast: \"Second Artist - Orig Song\""),
+        "real cover send row: {summaries:?}"
+    );
+    assert!(
+        summaries.iter().any(|s| s == "Kept local cover for \"The Band - Server Song\"; recorded iBroadcast artwork 7 as baseline"),
+        "real baseline row: {summaries:?}"
+    );
+    assert!(
+        !summaries.iter().any(|s| s.contains("Kept local cover") && s.contains("Orig Song")),
+        "no kept-cover row for the sent cover: {summaries:?}"
+    );
+    assert!(
+        !summaries.iter().any(|s| s.starts_with("What-if")),
+        "a real sync trace has no What-if rows: {summaries:?}"
+    );
+    let row101 = ctx.state.store.get_sync_map("101").unwrap();
+    assert_eq!(row101.remote.artwork_id, 7, "legacy baseline saved on the real sync");
+
+    // A legacy row with a metadata-only push still explains why its cover is not pulled.
+    {
+        let mut row = ctx.state.store.get_sync_map("101").unwrap();
+        row.remote.artwork_id = -1;
+        row.file_ctime = 0.0;
+        ctx.state.store.set_sync_map(&row).unwrap();
+    }
+    let dup_path = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
+    edit_tags(&dup_path, |tag| {
+        tag.set_title("Server Song Remastered".to_string());
+    });
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "{st}");
+    assert_eq!(st["sync"]["artwork_updated"], json!(0), "{st}");
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?kind=decision&limit=1000", None, &key_hdr).await;
+    let run_id = trace["run"]["id"].as_u64().unwrap();
+    let summaries: Vec<String> = trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["run_id"].as_u64() == Some(run_id))
+        .filter_map(|e| e["summary"].as_str().map(String::from))
+        .collect();
+    assert!(
+        summaries.iter().any(|s| s == "Send title from local file to iBroadcast: \"The Band - Server Song Remastered\""),
+        "metadata-only push row: {summaries:?}"
+    );
+    assert!(
+        summaries.iter().any(|s| s == "Kept local cover for \"The Band - Server Song Remastered\"; iBroadcast artwork 7 is not pulled for this older map row"),
+        "legacy cover reason stays visible next to a metadata-only push: {summaries:?}"
+    );
+}
