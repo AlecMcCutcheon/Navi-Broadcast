@@ -389,6 +389,80 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
     true
 }
 
+fn push_sync_error(last_error: &mut Option<String>, err: String) {
+    *last_error = Some(match last_error.take() {
+        Some(prev) => format!("{prev}; {err}"),
+        None => err,
+    });
+}
+
+struct UploadStep {
+    uploaded: usize,
+    failed: usize,
+    stopped_for_dry: bool,
+    stopped_by_user: bool,
+    last_error: Option<String>,
+}
+
+/// Ask Downtify to rescan its music folder before the upload step, so files
+/// that are already in the shared folder are uploaded before bulk downloads
+/// start. A failed rescan keeps the saved snapshot and does not stop the sync.
+async fn rescan_downtify_before_uploads(state: &Arc<AppState>, snap: &mut DwnSnapshot) {
+    match crate::downtify::poll_library_changes(state, snap.cursor).await {
+        Ok(change) => {
+            let before = snap.tracks.len();
+            crate::downtify::apply_library_changes(snap, change);
+            let _ = crate::downtify::save_snapshot(state, snap);
+            state.trace.record(
+                "run",
+                format!("Downtify rescan before uploads: {} track(s) listed", snap.tracks.len()),
+                None,
+                json!({ "before": before, "after": snap.tracks.len(), "cursor": snap.cursor }),
+            );
+        }
+        Err(err) => {
+            state.sync.log(format!("Downtify rescan before uploads failed: {err}"));
+        }
+    }
+}
+
+/// One upload step of a real sync: upload Downtify-only songs and finish
+/// pending uploads. The caller writes the returned counts into the sync status.
+async fn upload_step(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadStep {
+    let mut step = UploadStep {
+        uploaded: 0,
+        failed: 0,
+        stopped_for_dry: false,
+        stopped_by_user: false,
+        last_error: None,
+    };
+    if !two_way_enabled(state) {
+        return step;
+    }
+    let upload_plan = compute_upload_plan(state, snap);
+    let has_pending_uploads = state.store.get_setting(K_PENDING_UPLOADS).is_some();
+    if upload_plan.only_downtify == 0 && !has_pending_uploads {
+        return step;
+    }
+    if upload_plan.only_downtify > 0 {
+        log_upload_summary(state, &upload_plan);
+    }
+    state.sync.update(|s| s.phase = "uploading new Downtify songs to iBroadcast".to_string());
+    let upload_dry = dry_run_enabled(state);
+    let report = run_upload_phase(state, snap, upload_dry).await;
+    if report.result == "dry-run" {
+        step.stopped_for_dry = true;
+        state.sync.update(|s| s.dry_run = true);
+    }
+    if report.stopped || state.sync.stop_requested() {
+        step.stopped_by_user = true;
+    }
+    step.uploaded = report.uploaded;
+    step.failed = report.failed;
+    step.last_error = report.errors.last().cloned();
+    step
+}
+
 async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Option<String>)> {
     if !state.ib.connected() {
         bail!("iBroadcast account is not connected");
@@ -528,99 +602,20 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         state.sync.update(|s| s.dry_run = true);
         return Ok(("dry-run".to_string(), None));
     }
-    state.sync.update(|s| s.phase = "downloading".to_string());
+    // Queued changes run before bulk downloads: pulls and pushes (tags,
+    // covers, audio), uploads of Downtify-only songs and playlist folders
+    // finish first, so they never wait behind a long download queue. Downloads
+    // then use a fresh library snapshot that includes those changes.
     let quality = effective_quality(state);
     let mut last_error: Option<String> = None;
     let mut stopped_for_dry = false;
     let mut stopped_by_user = false;
-    for item in plan.items.iter().filter(|i| i.action == "download") {
-        if state.sync.stop_requested() {
-            stopped_by_user = true;
-            state.sync.log("Sync stopped by user: no more songs will be downloaded");
-            break;
-        }
-        if dry_run_enabled(state) {
-            // What-if mode was turned on while this sync was running: stop now.
-            stopped_for_dry = true;
-            state.sync.update(|s| s.dry_run = true);
-            state.sync.log("What-if mode turned on while sync was running: stopped downloading");
-            break;
-        }
-        let Some(track) = lib.track(&item.track_id) else {
-            state.sync.update(|s| s.processed += 1);
-            continue;
-        };
-        match sync_one_download(state, &lib, track, item, &quality, &mut dwn_snapshot).await? {
-            OneSongResult::Confirmed(_) => {}
-            OneSongResult::DryRun => {
-                stopped_for_dry = true;
-                state.sync.update(|s| s.dry_run = true);
-                state.sync.log("What-if mode turned on while sync was running: stopped downloading");
-                break;
-            }
-            OneSongResult::Stopped => {
-                stopped_by_user = true;
-                state.sync.log("Sync stopped by user while waiting for Downtify to list the download");
-                break;
-            }
-            OneSongResult::DownloadFailed(err) => {
-                last_error = Some(err);
-            }
-        }
-    }
-    // Attach Downtify IDs to any rows whose file Downtify listed during the
-    // confirmation scans (for example a download stopped early by What-if, or a
-    // file left unconfirmed last time).
-    let after = apply_downtify_map(state, &dwn_snapshot);
-    if after.moved > 0 {
-        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", after.moved));
-    }
-    // Upload Downtify songs that have no iBroadcast match yet, so both
-    // libraries hold the same songs. The snapshot now also lists files Downtify
-    // found during the download confirmations. Pending uploads finish first.
-    let has_pending_uploads = state.store.get_setting(K_PENDING_UPLOADS).is_some();
-    if two_way_enabled(state) && !stopped_for_dry && !stopped_by_user {
-        let upload_plan = compute_upload_plan(state, &dwn_snapshot);
-        if upload_plan.only_downtify > 0 {
-            log_upload_summary(state, &upload_plan);
-        }
-        if upload_plan.only_downtify > 0 || has_pending_uploads {
-            state.sync.update(|s| s.phase = "uploading new Downtify songs to iBroadcast".to_string());
-            let upload_dry = dry_run_enabled(state);
-            let report = run_upload_phase(state, &dwn_snapshot, upload_dry).await;
-            if report.result == "dry-run" {
-                stopped_for_dry = true;
-                state.sync.update(|s| s.dry_run = true);
-            }
-            if report.stopped || state.sync.stop_requested() {
-                stopped_by_user = true;
-            }
-            state.sync.update(|s| {
-                s.uploaded_to_ibroadcast = report.uploaded;
-                s.upload_failed = report.failed;
-            });
-            if let Some(err) = report.errors.last() {
-                last_error = Some(match last_error.take() {
-                    Some(prev) => format!("{prev}; {err}"),
-                    None => err.clone(),
-                });
-            }
-        }
-    }
-    // File Downtify's mirrored playlists in iBroadcast playlist folders, one
-    // folder per Downtify user. If What-if is on, this only previews.
-    if !stopped_by_user {
-        let folder_dry = dry_run_enabled(state);
-        let _ = crate::folders::sync_folders(state, folder_dry, None).await;
-        if folder_dry {
-            stopped_for_dry = true;
-            state.sync.update(|s| s.dry_run = true);
-        }
-    }
     let mut counts = UpdateCounts::default();
     counts.audio = resumed_audio;
+
+    // 1. Apply queued metadata, cover and audio changes in both directions.
     let mut update_last_error: Option<String> = None;
-    if update_plan.enabled && !update_plan.items.is_empty() && !stopped_for_dry && !stopped_by_user {
+    if update_plan.enabled && !update_plan.items.is_empty() {
         state.sync.update(|s| s.phase = "sending changes to iBroadcast".to_string());
         let outcome = apply_update_plan(state, &update_plan).await;
         if outcome.stopped_for_dry {
@@ -637,6 +632,8 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         counts.failed += outcome.counts.failed;
         update_last_error = outcome.last_error;
     }
+    // Show these counts while the rest of the sync runs (also when only an
+    // earlier audio replacement was finished and no new change was planned).
     state.sync.update(|s| {
         s.metadata_updated = counts.metadata;
         s.audio_replaced = counts.audio;
@@ -645,10 +642,91 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         s.update_failed = counts.failed;
     });
     if let Some(err) = update_last_error {
-        last_error = Some(match last_error.take() {
-            Some(prev) => format!("{prev}; {err}"),
-            None => err,
+        push_sync_error(&mut last_error, err);
+    }
+
+    // 2. Upload Downtify-only songs and finish pending uploads. Rescan Downtify
+    // first and link the files it lists, so known local songs upload now.
+    if two_way_enabled(state) && !stopped_for_dry && !stopped_by_user {
+        rescan_downtify_before_uploads(state, &mut dwn_snapshot).await;
+        apply_downtify_map(state, &dwn_snapshot);
+        let step = upload_step(state, &dwn_snapshot).await;
+        state.sync.update(|s| {
+            s.uploaded_to_ibroadcast = step.uploaded;
+            s.upload_failed = step.failed;
         });
+        if step.stopped_for_dry {
+            stopped_for_dry = true;
+        }
+        if step.stopped_by_user {
+            stopped_by_user = true;
+        }
+        if let Some(err) = step.last_error {
+            push_sync_error(&mut last_error, err);
+        }
+    }
+
+    // 3. File Downtify's mirrored playlists in iBroadcast playlist folders, one
+    // folder per Downtify user. If What-if is on, this only previews.
+    if !stopped_for_dry && !stopped_by_user {
+        let folder_dry = dry_run_enabled(state);
+        let _ = crate::folders::sync_folders(state, folder_dry, None).await;
+        if folder_dry {
+            stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+        }
+        if state.sync.stop_requested() {
+            stopped_by_user = true;
+            state.sync.log("Sync stopped by user after syncing playlist folders");
+        }
+    }
+
+    // 4. Bulk downloads last, using the latest iBroadcast library snapshot.
+    let lib = state.library.snapshot();
+    if !stopped_for_dry && !stopped_by_user {
+        state.sync.update(|s| s.phase = "downloading".to_string());
+        for item in plan.items.iter().filter(|i| i.action == "download") {
+            if state.sync.stop_requested() {
+                stopped_by_user = true;
+                state.sync.log("Sync stopped by user: no more songs will be downloaded");
+                break;
+            }
+            if dry_run_enabled(state) {
+                // What-if mode was turned on while this sync was running: stop now.
+                stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+                break;
+            }
+            let Some(track) = lib.track(&item.track_id) else {
+                state.sync.update(|s| s.processed += 1);
+                continue;
+            };
+            match sync_one_download(state, &lib, track, item, &quality, &mut dwn_snapshot).await? {
+                OneSongResult::Confirmed(_) => {}
+                OneSongResult::DryRun => {
+                    stopped_for_dry = true;
+                    state.sync.update(|s| s.dry_run = true);
+                    state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+                    break;
+                }
+                OneSongResult::Stopped => {
+                    stopped_by_user = true;
+                    state.sync.log("Sync stopped by user while waiting for Downtify to list the download");
+                    break;
+                }
+                OneSongResult::DownloadFailed(err) => {
+                    push_sync_error(&mut last_error, err);
+                }
+            }
+        }
+    }
+    // Attach Downtify IDs to any rows whose file Downtify listed during the
+    // confirmation scans (for example a download stopped early by What-if, or a
+    // file left unconfirmed last time).
+    let after = apply_downtify_map(state, &dwn_snapshot);
+    if after.moved > 0 {
+        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", after.moved));
     }
     let status = state.sync.status();
     let label = if stopped_by_user {

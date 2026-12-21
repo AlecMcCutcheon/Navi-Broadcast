@@ -2040,6 +2040,156 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
 }
 
 #[tokio::test]
+async fn queued_changes_and_uploads_run_before_bulk_downloads() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    // First sync fills the folder and uploads Local Song. The upload goes
+    // before the downloads because Downtify is rescanned first.
+    let first_st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(first_st["sync"]["downloaded"], json!(2), "sync: {first_st}");
+    assert_eq!(first_st["sync"]["uploaded_to_ibroadcast"], json!(1), "sync: {first_st}");
+    {
+        let api_key = get_status(&ctx, &cookie).await["api_key"].as_str().unwrap().to_string();
+        let key_hdr = [("x-api-key", api_key.as_str())];
+        let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?limit=1000", None, &key_hdr).await;
+        let events = trace["events"].as_array().unwrap();
+        let uploaded = events
+            .iter()
+            .position(|e| {
+                let s = e["summary"].as_str().unwrap_or("");
+                e["kind"] == "upload" && s.starts_with("Upload mapped") && s.contains("Local Song")
+            })
+            .unwrap_or_else(|| panic!("missing Local Song upload; events: {events:?}"));
+        let downloaded = events
+            .iter()
+            .position(|e| e["kind"] == "download")
+            .unwrap_or_else(|| panic!("missing download; events: {events:?}"));
+        assert!(uploaded < downloaded, "rescan must let the local song upload before downloads; events: {events:?}");
+    }
+
+    // Queue a local tag edit, a new Downtify-only song and a new iBroadcast
+    // song for the same sync.
+    let dup_path = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
+    edit_tags(&dup_path, |tag| {
+        tag.set_title("Server Song Remastered".to_string());
+    });
+    let fresh_rel = "New Local/New Local Album/New Local - Fresh Local Song.wav";
+    let fresh_path = ctx.music_dir.join(fresh_rel);
+    std::fs::create_dir_all(fresh_path.parent().unwrap()).unwrap();
+    std::fs::write(&fresh_path, make_wav(1, 392.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.push(dwn_track("tlocal2", fresh_rel, "Fresh Local Song", "New Local", "New Local Album", 1.0));
+        f.albums.get_mut(&1).unwrap().tracks.push(104);
+        f.tracks.push(FTrack {
+            id: 104, title: "New Song".into(), artist_id: 1, album_id: 1, track: 2, length: 1, genre: "Rock".into(),
+            year: 2020, plays: 0, rating: 0, artwork_id: 7, mime: "audio/wav".into(), file: "/128/ggg/hhh/9004".into(),
+            uploaded_on: "2024-08-01".into(), uploaded_time: "13:00:00".into(), trashed: false, size: 900,
+        });
+        f.orig.insert(104, make_wav(1, 770.0));
+    }
+    let api_key = get_status(&ctx, &cookie).await["api_key"].as_str().unwrap().to_string();
+    let key_hdr = [("x-api-key", api_key.as_str())];
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?limit=1000", None, &key_hdr).await;
+    let cursor = trace["last_id"].as_u64().unwrap();
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["downloaded"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    assert_eq!(st["sync"]["upload_failed"], json!(0), "sync: {st}");
+    assert!(ctx.music_dir.join("The Band/First Album/The Band - New Song.wav").is_file());
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.tracks.iter().find(|t| t.id == 101).unwrap().title, "Server Song Remastered");
+        assert!(f.tracks.iter().any(|t| !t.trashed && t.title == "Fresh Local Song"), "uploaded local song listed");
+    }
+
+    // The trace shows the queued change and the upload before the download.
+    let (_, newer, _) = json_call(&ctx.app, "GET", &format!("/api/trace?since_id={cursor}&limit=1000"), None, &key_hdr).await;
+    let events = newer["events"].as_array().unwrap();
+    assert!(
+        events.iter().all(|e| e["kind"] != "error"),
+        "sync must not log errors: {events:?}"
+    );
+    let pos = |kind: &str, check: &dyn Fn(&Value) -> bool| -> usize {
+        events
+            .iter()
+            .position(|e| e["kind"] == kind && check(e))
+            .unwrap_or_else(|| panic!("missing {kind} event; events: {events:?}"))
+    };
+    let applied = pos("apply", &|e| e["data"]["direction"] == "to_ibroadcast");
+    let uploaded = pos("upload", &|e| {
+        let s = e["summary"].as_str().unwrap_or("");
+        s.starts_with("Upload mapped") && s.contains("Fresh Local Song")
+    });
+    let downloaded = pos("download", &|e| e["summary"].as_str().unwrap_or("").contains("New Song"));
+    assert!(applied < downloaded, "queued local edit must be sent before the download; events: {events:?}");
+    assert!(uploaded < downloaded, "new Downtify song must upload before the download; events: {events:?}");
+}
+
+#[tokio::test]
+async fn ibroadcast_pull_runs_before_downloads() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    // Edit track 102 in iBroadcast and add a new iBroadcast song to download.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = "Remote Title".into();
+        t.genre = "Remote Jazz".into();
+        f.albums.get_mut(&1).unwrap().tracks.push(104);
+        f.tracks.push(FTrack {
+            id: 104, title: "New Song".into(), artist_id: 1, album_id: 1, track: 2, length: 1, genre: "Rock".into(),
+            year: 2020, plays: 0, rating: 0, artwork_id: 7, mime: "audio/wav".into(), file: "/128/ggg/hhh/9004".into(),
+            uploaded_on: "2024-08-01".into(), uploaded_time: "13:00:00".into(), trashed: false, size: 900,
+        });
+        f.orig.insert(104, make_wav(1, 770.0));
+    }
+    let api_key = get_status(&ctx, &cookie).await["api_key"].as_str().unwrap().to_string();
+    let key_hdr = [("x-api-key", api_key.as_str())];
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?limit=1000", None, &key_hdr).await;
+    let cursor = trace["last_id"].as_u64().unwrap();
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["downloaded"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    let tag = tagged.primary_tag().expect("tags");
+    assert_eq!(tag.title().as_deref(), Some("Remote Title"));
+    assert_eq!(tag.genre().as_deref(), Some("Remote Jazz"));
+    assert!(ctx.music_dir.join("The Band/First Album/The Band - New Song.wav").is_file());
+
+    let (_, newer, _) = json_call(&ctx.app, "GET", &format!("/api/trace?since_id={cursor}&limit=1000"), None, &key_hdr).await;
+    let events = newer["events"].as_array().unwrap();
+    assert!(events.iter().all(|e| e["kind"] != "error"), "sync must not log errors: {events:?}");
+    let pulled = events
+        .iter()
+        .position(|e| e["kind"] == "apply" && e["data"]["direction"] == "from_ibroadcast")
+        .unwrap_or_else(|| panic!("missing pull apply event; events: {events:?}"));
+    let downloaded = events
+        .iter()
+        .position(|e| e["kind"] == "download" && e["summary"].as_str().unwrap_or("").contains("New Song"))
+        .unwrap_or_else(|| panic!("missing download event; events: {events:?}"));
+    assert!(pulled < downloaded, "iBroadcast pull must reach the local file before the download; events: {events:?}");
+}
+
+#[tokio::test]
 async fn two_way_sync_pulls_ibroadcast_edits_and_handles_conflicts() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
@@ -3003,6 +3153,9 @@ async fn pending_upload_retried_automatically_by_scheduler() {
     let cookie = setup_admin(&ctx).await;
     let ch = cookie_header(&cookie);
     seed_upload_base(&ctx, &cookie).await;
+    // Remove the setup song that is not in the fake Downtify library, so the
+    // pre-upload rescan only finds the scheduled song.
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
     let rel = "Shared Only/Album S/Shared Only - Scheduled Song.wav";
     let abs = ctx.music_dir.join(rel);
     std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
@@ -3553,7 +3706,11 @@ async fn sync_confirms_each_download_in_downtify_before_next() {
         .iter()
         .position(|e| e == &format!("stream:{second_id}"))
         .unwrap();
-    let first_refresh = events.iter().position(|e| e == "refresh").unwrap_or_else(|| panic!("events: {events:?}"));
+    let first_refresh = events[first_last..]
+        .iter()
+        .position(|e| e == "refresh")
+        .map(|i| i + first_last)
+        .unwrap_or_else(|| panic!("events: {events:?}"));
     assert!(
         first_refresh > first_last && first_refresh < second_first,
         "Downtify must be checked after song 1 and before song 2: {events:?}"
@@ -3638,8 +3795,9 @@ async fn sync_retries_until_downtify_lists_download() {
     connect_ib(&ctx, &cookie).await;
     complete_checklist(&ctx, &cookie).await;
     ctx.fake.lock().unwrap().dwn_events.clear();
-    // The first Downtify rescan misses the new file; the next check finds it.
-    ctx.fake.lock().unwrap().dwn_scan_delay = 1;
+    // The first Downtify rescan after the download misses the new file; the
+    // next check finds it. The rescan before the upload step uses one delay.
+    ctx.fake.lock().unwrap().dwn_scan_delay = 2;
 
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
