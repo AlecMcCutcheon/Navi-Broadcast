@@ -3,6 +3,7 @@ use crate::ibclient::IBClient;
 use crate::library::{Library, LibraryService};
 use crate::store::Store;
 use crate::sync::SyncManager;
+use crate::trace::TraceLog;
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ pub struct AppState {
     pub ib: IBClient,
     pub library: LibraryService,
     pub sync: SyncManager,
+    pub trace: TraceLog,
     pub started: Instant,
 }
 
@@ -39,6 +41,7 @@ impl AppState {
         let ib = IBClient::new(cfg.clone(), store.clone(), http.clone());
         let library = LibraryService::new(&cfg.data_dir);
         let sync = SyncManager::new();
+        let trace = TraceLog::new();
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -47,6 +50,7 @@ impl AppState {
             ib,
             library,
             sync,
+            trace,
             started: Instant::now(),
         }))
     }

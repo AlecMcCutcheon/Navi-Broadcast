@@ -8,5 +8,6 @@ pub mod store;
 pub mod setup;
 pub mod subsonic;
 pub mod sync;
+pub mod trace;
 pub mod util;
 pub mod web;

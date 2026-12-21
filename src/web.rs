@@ -77,6 +77,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/library/status", get(api_library_status))
         .route("/api/sync/now", post(api_sync_now))
         .route("/api/sync/next", post(api_sync_next))
+        .route("/api/sync/start", post(api_sync_start))
+        .route("/api/sync/stop", post(api_sync_stop))
+        .route("/api/trace", get(api_trace))
+        .route("/api/trace/clear", post(api_trace_clear))
         .route("/api/settings", post(api_settings))
         .route("/api/preview", get(api_preview))
         .route("/api/mirror/folders", post(api_mirror_folders))
@@ -373,6 +377,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         .unwrap_or(state.cfg.sync_interval_seconds);
     let quality = effective_quality(&state);
     let dry = dry_run_enabled(&state);
+    let (auto_paused, auto_active, auto_next_run_seconds) = sync::auto_sync_state(&state);
     let mut sync_status = state.sync.status();
     sync_status.dry_run = dry;
     let mirror_events = state.store.recent_mirror_events(25);
@@ -413,6 +418,10 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "sync": {
             "running": sync_status.running,
             "queued": sync_status.queued,
+            "stopping": sync_status.stopping,
+            "auto_paused": auto_paused,
+            "auto_active": auto_active,
+            "auto_next_run_seconds": auto_next_run_seconds,
             "phase": sync_status.phase,
             "processed": sync_status.processed,
             "total": sync_status.total,
@@ -624,6 +633,112 @@ async fn api_sync_next(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         }
         Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
     }
+}
+
+/// Turn automatic sync on. When everything is ready it also starts a sync now.
+async fn api_sync_start(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    sync::set_auto_sync_paused(&state, false)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    let connected = state.ib.connected();
+    let ready = crate::setup::download_sync_ready(&state);
+    let running = state.sync.status().running;
+    let (started, message) = if !connected {
+        (false, "Auto sync is on, but iBroadcast is not connected yet.".to_string())
+    } else if let Err(msg) = &ready {
+        (false, format!("Auto sync is on, but a sync cannot run yet: {msg}"))
+    } else if running {
+        (false, "Auto sync is on. A sync is already running.".to_string())
+    } else {
+        trigger_sync(&state);
+        (true, "Auto sync started; running a sync now.".to_string())
+    };
+    state.log(format!("Automatic sync started (auto sync ON). {message}"));
+    state.trace.record(
+        "run",
+        "Automatic sync started (auto sync ON)",
+        Some(&message),
+        json!({ "started": started, "running": running }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "auto_paused": false,
+        "started": started,
+        "running": running || started,
+        "message": message,
+    })))
+}
+
+/// Pause automatic sync (timer and startup run) and ask a running sync to stop
+/// after its current step. Manual jobs (Sync now, Sync next song) still work.
+async fn api_sync_stop(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    sync::set_auto_sync_paused(&state, true)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    let queued_cancelled = state.sync.cancel_pending();
+    let stopping = state.sync.request_stop();
+    let running = state.sync.status().running;
+    let message = if running && stopping {
+        "Automatic sync paused; the running sync will stop after the current step."
+    } else if running {
+        "Automatic sync paused; the running sync is already stopping."
+    } else if queued_cancelled {
+        "Automatic sync paused; the queued sync was cancelled."
+    } else {
+        "Automatic sync paused. No sync is running; Sync now still runs one sync."
+    };
+    state.log(format!("Automatic sync paused by user. {message}"));
+    state.trace.record(
+        "run",
+        "Automatic sync paused (auto sync OFF)",
+        Some(message),
+        json!({ "running": running, "stopping": stopping }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "auto_paused": true,
+        "running": running,
+        "stopping": stopping,
+        "message": message,
+    })))
+}
+
+/// Live reasoning feed: matching searches, candidate checks, metadata decisions,
+/// downloads, uploads and errors. With `since_id` only newer events are returned.
+async fn api_trace(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let since_id = query.get("since_id").and_then(|v| v.trim().parse::<u64>().ok());
+    let limit = query.get("limit").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(100);
+    let kind = query.get("kind").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let q = query.get("q").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let run_id = query.get("run_id").and_then(|v| v.trim().parse::<u64>().ok());
+    let (events, has_more, last_id, stored) = state.trace.query(since_id, limit, kind, q, run_id);
+    Ok(Json(json!({
+        "events": events,
+        "last_id": last_id,
+        "has_more": has_more,
+        "stored": stored,
+        "capacity": crate::trace::TRACE_CAPACITY,
+        "run": state.trace.current_run_info(),
+        "filters": {
+            "since_id": since_id,
+            "limit": limit.clamp(1, 1000),
+            "kind": kind,
+            "q": q,
+            "run_id": run_id,
+        },
+    })))
+}
+
+async fn api_trace_clear(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let cleared = state.trace.clear();
+    let last_id = state.trace.record("run", "Trace cleared", None, json!({ "cleared": cleared }));
+    Ok(Json(json!({ "ok": true, "cleared": cleared, "last_id": last_id })))
 }
 
 async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {

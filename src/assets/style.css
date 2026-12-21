@@ -110,6 +110,24 @@ details summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; marg
 .step-body h3 { margin-bottom: 6px; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn:disabled:hover { border-color: var(--line); }
+.auto-sync-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 2px; background: #0e1529; border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
+.auto-sync-row .spacer { flex: 1 1 12px; }
+.trace-controls { margin: 6px 0 4px; }
+.trace-list { display: flex; flex-direction: column; gap: 6px; max-height: 520px; overflow: auto; padding-right: 3px; margin-top: 8px; }
+.trace-item .item-title { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; font-weight: 500; }
+.trace-time { color: var(--muted); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.78rem; flex: none; }
+.trace-kind { flex: none; }
+.trace-kind.run { color: #c7d2fe; border-color: rgba(109,140,255,0.4); }
+.trace-kind.match { color: #bfdbfe; border-color: rgba(109,140,255,0.4); }
+.trace-kind.decision { color: #fde68a; border-color: rgba(251,191,36,0.4); }
+.trace-kind.download { color: #a7f3d0; border-color: rgba(52,211,153,0.4); }
+.trace-kind.upload { color: #ddd6fe; border-color: rgba(139,92,246,0.45); }
+.trace-kind.apply { color: #a7f3d0; border-color: rgba(52,211,153,0.4); }
+.trace-kind.error { color: #fecaca; border-color: rgba(248,113,113,0.4); }
+.trace-reason { color: #cbd5e1; }
+.trace-details { margin-top: 4px; }
+.trace-details summary { margin-top: 0; font-size: 0.78rem; }
+.trace-raw { background: #080d1b; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; margin: 6px 0 0; max-height: 320px; overflow: auto; font-size: 0.74rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
 .lib-list { max-height: 520px; }
 .lib-ids { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.75rem; }
 .item-tag.warn { color: #fde68a; border-color: rgba(251,191,36,0.4); }

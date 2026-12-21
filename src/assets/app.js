@@ -23,6 +23,13 @@
     downBusy: false,
     nextBusy: false,
     uploadBusy: false,
+    autoBusy: false,
+    traceEvents: [],
+    traceLastId: 0,
+    traceOpen: new Set(),
+    traceLoading: false,
+    traceLive: true,
+    traceSeq: 0,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -126,6 +133,7 @@
     await refreshStatus();
     await refreshPreview();
     await refreshLibrary();
+    await refreshTrace(true).catch(() => {});
     if (state.statusTimer) clearInterval(state.statusTimer);
     state.statusTimer = setInterval(() => { refreshStatus().catch(() => {}); }, 3000);
     if (state.previewTimer) clearInterval(state.previewTimer);
@@ -136,6 +144,10 @@
     state.libraryTimer = setInterval(() => {
       if (document.visibilityState === "visible" && !state.libraryLoading) refreshLibrary().catch(() => {});
     }, 15000);
+    if (state.traceTimer) clearInterval(state.traceTimer);
+    state.traceTimer = setInterval(() => {
+      if (document.visibilityState === "visible" && state.traceLive && !state.traceLoading) refreshTrace(false).catch(() => {});
+    }, 2000);
   }
 
   function stopTimers() {
@@ -143,7 +155,8 @@
     if (state.previewTimer) clearInterval(state.previewTimer);
     if (state.libraryTimer) clearInterval(state.libraryTimer);
     if (state.flowTimer) clearInterval(state.flowTimer);
-    state.statusTimer = state.previewTimer = state.libraryTimer = state.flowTimer = null;
+    if (state.traceTimer) clearInterval(state.traceTimer);
+    state.statusTimer = state.previewTimer = state.libraryTimer = state.flowTimer = state.traceTimer = null;
   }
 
   // -- Setup / login / logout ------------------------------------------------
@@ -244,8 +257,35 @@
     $("music-dir").textContent = sync.music_dir || "/music";
     $("data-dir").textContent = (data.server && data.server.data_dir) || "/data";
     const phase = $("sync-phase");
-    phase.textContent = sync.running ? (sync.phase || "running") : "idle";
-    phase.className = "badge" + (sync.running ? " warn" : (sync.last_result && sync.last_result.indexOf("failed") === 0 ? " bad" : (sync.last_error ? " bad" : "")));
+    phase.textContent = sync.running ? (sync.stopping ? "stopping" : (sync.phase || "running")) : "idle";
+    const resultText = sync.last_result || "";
+    phase.className = "badge" + (sync.running ? (sync.stopping ? " bad" : " warn") : (resultText.indexOf("failed") === 0 ? " bad" : (sync.last_error ? " bad" : (resultText === "stopped" ? " warn" : ""))));
+
+    // Auto sync controls
+    const autoPaused = !!sync.auto_paused;
+    const autoActive = !!sync.auto_active;
+    const autoBadge = $("auto-sync-badge");
+    autoBadge.textContent = autoPaused ? "Auto sync: PAUSED" : (autoActive ? "Auto sync: ON" : "Auto sync: waiting for setup");
+    autoBadge.className = "badge " + (autoPaused ? "warn" : (autoActive ? "ok" : ""));
+    let autoInfo = "";
+    if (sync.running) {
+      autoInfo = sync.stopping ? `Stopping: ${sync.phase || "working"}…` : `Sync running: ${sync.phase || "working"}…`;
+    } else if (autoPaused) {
+      autoInfo = "Automatic runs are off. Sync now still runs one sync.";
+    } else if (autoActive) {
+      const next = sync.auto_next_run_seconds;
+      autoInfo = (typeof next === "number" ? `Next run in ${fmtDuration(next)}. ` : "") + `Runs at container startup and every ${fmtDuration(sync.interval_seconds)}.`;
+    } else if (!sync.download_sync_enabled) {
+      autoInfo = "Auto sync runs after the setup checklist is done and Enable download sync is on.";
+    } else {
+      autoInfo = "Auto sync starts when iBroadcast is connected and the checklist is done.";
+    }
+    $("auto-sync-info").textContent = autoInfo;
+    $("auto-sync-start").disabled = state.autoBusy || !autoPaused;
+    $("auto-sync-start").title = autoPaused ? "Turn automatic sync on and start a sync now." : "Auto sync is already on. Use Sync now to run one sync.";
+    const canStop = autoActive || !!sync.running || !!sync.stopping;
+    $("auto-sync-stop").disabled = state.autoBusy || !canStop;
+    $("auto-sync-stop").title = canStop ? "Pause automatic sync and stop a running sync after the current step." : "Automatic sync is already paused and no sync is running.";
     const total = sync.total || 0;
     const processed = sync.processed || 0;
     const pct = sync.running && total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
@@ -558,6 +598,38 @@
     }
   });
 
+  $("auto-sync-start").addEventListener("click", async () => {
+    if (state.autoBusy) return;
+    state.autoBusy = true;
+    $("auto-sync-msg").textContent = "Starting auto sync…";
+    try {
+      const data = await api("/api/sync/start", { method: "POST" });
+      $("auto-sync-msg").textContent = data.message || "Auto sync started.";
+    } catch (err) {
+      $("auto-sync-msg").textContent = err.message;
+    } finally {
+      state.autoBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshTrace(false).catch(() => {});
+    }
+  });
+
+  $("auto-sync-stop").addEventListener("click", async () => {
+    if (state.autoBusy) return;
+    state.autoBusy = true;
+    $("auto-sync-msg").textContent = "Stopping…";
+    try {
+      const data = await api("/api/sync/stop", { method: "POST" });
+      $("auto-sync-msg").textContent = data.message || "Auto sync paused.";
+    } catch (err) {
+      $("auto-sync-msg").textContent = err.message;
+    } finally {
+      state.autoBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshTrace(false).catch(() => {});
+    }
+  });
+
   $("sync-next").addEventListener("click", async () => {
     if (state.nextBusy) return;
     state.nextBusy = true;
@@ -790,6 +862,129 @@
       }).join("");
     }
   }
+
+  // -- Activity & reasoning trace ---------------------------------------------
+
+  function fmtClock(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    return date.toLocaleTimeString([], { hour12: false });
+  }
+
+  async function refreshTrace(reset) {
+    if (!state.status) return;
+    const kind = $("trace-kind").value;
+    const q = $("trace-search").value.trim();
+    if (reset) {
+      state.traceEvents = [];
+      state.traceLastId = 0;
+      state.traceOpen.clear();
+    }
+    const buildUrl = (sinceId) => {
+      let url = "/api/trace?limit=250";
+      if (kind) url += "&kind=" + encodeURIComponent(kind);
+      if (q) url += "&q=" + encodeURIComponent(q);
+      if (sinceId > 0) url += "&since_id=" + sinceId;
+      return url;
+    };
+    const seq = ++state.traceSeq;
+    state.traceLoading = true;
+    try {
+      let data = await api(buildUrl(reset ? 0 : state.traceLastId));
+      if (seq !== state.traceSeq) return;
+      const append = (events) => {
+        const known = new Set(state.traceEvents.map((ev) => ev.id));
+        for (const ev of events || []) {
+          if (!known.has(ev.id)) state.traceEvents.push(ev);
+        }
+      };
+      if (reset) state.traceEvents = (data.events || []).slice();
+      else append(data.events);
+      if (typeof data.last_id === "number") state.traceLastId = data.last_id;
+      let guard = 0;
+      while (!reset && data.has_more && guard < 5) {
+        guard += 1;
+        data = await api(buildUrl(state.traceLastId));
+        if (seq !== state.traceSeq) return;
+        append(data.events);
+        if (typeof data.last_id === "number") state.traceLastId = data.last_id;
+      }
+      if (state.traceEvents.length > 600) state.traceEvents = state.traceEvents.slice(-600);
+      renderTrace(data);
+    } catch (err) {
+      if (err.status === 401) return;
+    } finally {
+      if (seq === state.traceSeq) state.traceLoading = false;
+    }
+  }
+
+  function renderTrace(meta) {
+    const list = $("trace-list");
+    const events = state.traceEvents;
+    const info = [];
+    info.push(`${events.length} event${events.length === 1 ? "" : "s"} shown`);
+    if (meta && meta.run && meta.run.id) {
+      info.push(`last run #${meta.run.id}${meta.run.job ? " (" + meta.run.job + ")" : ""}`);
+    }
+    if (meta) info.push(`${meta.stored ?? 0} of ${meta.capacity ?? 0} kept in memory`);
+    info.push("API: GET /api/trace · refreshes every 2 s while Live is on");
+    $("trace-info").textContent = info.join(" · ");
+    if (!events.length) {
+      list.innerHTML = `<div class="empty">No trace events yet. Run Scan &amp; link, Sync now, or wait for a sync; matching searches and decisions appear here.</div>`;
+      return;
+    }
+    const stick = list.scrollTop + list.clientHeight >= list.scrollHeight - 40;
+    list.innerHTML = events.map((ev) => {
+      const open = state.traceOpen.has(ev.id);
+      const raw = open ? esc(JSON.stringify(ev.data == null ? {} : ev.data, null, 2)) : "";
+      const kind = String(ev.kind || "event");
+      return `
+        <div class="item trace-item">
+          <div class="item-main">
+            <div class="item-title"><span class="trace-time">${esc(fmtClock(ev.ts))}</span><span class="item-tag trace-kind ${esc(kind)}">${esc(kind)}</span><span>${esc(ev.summary)}</span></div>
+            ${ev.reason ? `<div class="item-sub trace-reason">Why: ${esc(ev.reason)}</div>` : ""}
+            <details class="trace-details" data-trace-id="${esc(ev.id)}"${open ? " open" : ""}>
+              <summary>Raw data · run ${esc(ev.run_id)} · event ${esc(ev.id)}</summary>
+              <pre class="trace-raw">${raw}</pre>
+            </details>
+          </div>
+        </div>`;
+    }).join("");
+    list.querySelectorAll("details.trace-details").forEach((details) => {
+      details.addEventListener("toggle", () => {
+        const id = Number(details.dataset.traceId);
+        const ev = state.traceEvents.find((e) => e.id === id);
+        if (details.open) {
+          state.traceOpen.add(id);
+          const pre = details.querySelector("pre");
+          if (pre && !pre.textContent) pre.textContent = JSON.stringify(ev && ev.data != null ? ev.data : {}, null, 2);
+        } else {
+          state.traceOpen.delete(id);
+        }
+      });
+    });
+    if (stick) list.scrollTop = list.scrollHeight;
+  }
+
+  $("trace-kind").addEventListener("change", () => { refreshTrace(true).catch(() => {}); });
+  let traceSearchTimer = null;
+  $("trace-search").addEventListener("input", () => {
+    clearTimeout(traceSearchTimer);
+    traceSearchTimer = setTimeout(() => { refreshTrace(true).catch(() => {}); }, 250);
+  });
+  $("trace-live-toggle").addEventListener("change", (event) => {
+    state.traceLive = event.target.checked;
+    if (state.traceLive) refreshTrace(false).catch(() => {});
+  });
+  $("trace-clear").addEventListener("click", async () => {
+    try {
+      await api("/api/trace/clear", { method: "POST" });
+      await refreshTrace(true);
+    } catch (err) {
+      $("trace-info").textContent = err.message;
+    }
+  });
 
   // -- Downtify connect, scan/link, recheck, download switch -------------------
 

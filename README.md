@@ -180,7 +180,35 @@ Limits and notes:
 - A Downtify user who has never made a playlist only gets a folder when playlist sharing is on (`GET /api/v1/usernames` lists them) or when `/api/users` is readable. Otherwise their folder appears when they own a playlist.
 - Downtify can leave folders with stale child IDs after a delete; Navi-Broadcast removes the deleted playlist's ID from folders it manages.
 
-Automatic sync does not start when iBroadcast connects or when download sync is enabled. The first scheduled sync runs one sync interval after setup is complete and download sync is on. Use **Sync now** to start a sync at once; it needs the checklist done and download sync enabled. Use **Sync next song** (or `POST /api/sync/next`) to download and confirm just the next new song: it needs checklist steps 1 to 4, not Enable download sync, and it is refused while What-if is on or another sync is running. It runs a normal sync plan first, then downloads, tags, maps and Downtify-confirms only the first song to download; if nothing is left to download it says so. The log shows the plan, the song, the download, the tags and the Downtify confirmation.
+Use **Sync now** (or `POST /api/sync/now`) to start a sync at once; it needs the checklist done and download sync enabled. Use **Sync next song** (or `POST /api/sync/next`) to download and confirm just the next new song: it needs checklist steps 1 to 4, not Enable download sync, and it is refused while What-if is on or another sync is running. It runs a normal sync plan first, then downloads, tags, maps and Downtify-confirms only the first song to download; if nothing is left to download it says so. The log shows the plan, the song, the download, the tags and the Downtify confirmation.
+
+## Start, stop and automatic sync
+
+When the container starts and everything is already set up (checklist done, **Enable download sync** on, iBroadcast connected, interval above 0) Navi-Broadcast runs a sync right away, then one every `NAVI_SYNC_INTERVAL_SECONDS`. A fresh setup still waits one interval after step 5 because enabling download sync does not start a sync by itself.
+
+- **Stop sync** in the download card (or `POST /api/sync/stop`) pauses automatic sync: no startup run and no timer runs until you start it again. If a sync is running, it stops after the current step (between songs and upload attempts), keeps what was already downloaded or uploaded, and ends with result `stopped`. The paused state is saved in `navi.db`, so a container restart stays paused.
+- **Start auto sync** (or `POST /api/sync/start`) turns automatic sync back on and, when the checklist is done and iBroadcast is connected, starts a sync now. The timer then runs as usual.
+- **Sync now** still runs one sync while auto sync is paused. Closing the browser or container does not lose the setting.
+- The download card shows **Auto sync: ON**, **PAUSED** or **waiting for setup**, the next run time and **Stopping…** while a stop is in progress. `/api/status` shows `sync.auto_paused`, `sync.auto_active`, `sync.auto_next_run_seconds` and `sync.stopping`.
+
+## Activity & reasoning trace (UI and API)
+
+The **Activity & reasoning** card in the web UI shows a live feed (every 2 s while **Live** is on) of what a sync or scan is doing. Every row has a time, a kind, a summary and a plain reason line; open **Raw data** to see the exact values behind it, such as the search query, each candidate's IDs, matching fields, mismatch reasons and the final choice. You can filter by kind, search text, pause **Live**, and **Clear trace**.
+
+Event kinds: `run` (run start/end, phases, scan/upload plans), `match` (track searches, each candidate checked and why it matched or was rejected, link decisions), `decision` (metadata changes, which side wins, repairs, what was skipped), `download` (download tried, fallback, validation), `upload` (upload start, checksum skip, reply, iBroadcast confirmation search, mapped result), `apply` (tag/cover/audio writes and confirmations), `error` (failures). The 12-second What-if preview poll does not add trace events; a real sync run with What-if on still traces its plan and decisions. To keep the feed readable on large libraries, folder matches, folder search misses, unmatched Downtify songs and link path conflicts list only the first 40 to 60 rows per run, with one note when the cap is hit.
+
+The trace is an in-memory ring buffer of the newest 3000 events; it is cleared when the container restarts. Secrets (tokens, passwords, API keys) are not written to it. Read it from scripts with the API key:
+
+```bash
+curl -sS -H "X-API-Key: $NAVI_KEY" "http://127.0.0.1:4533/api/trace?limit=50"
+# follow only new events every 2 s (the response tells you last_id and has_more):
+curl -sS -H "X-API-Key: $NAVI_KEY" "http://127.0.0.1:4533/api/trace?since_id=1234&kind=match&q=Artist"
+curl -sS -X POST -H "X-API-Key: $NAVI_KEY" http://127.0.0.1:4533/api/sync/stop
+curl -sS -X POST -H "X-API-Key: $NAVI_KEY" http://127.0.0.1:4533/api/sync/start
+curl -sS -X POST -H "X-API-Key: $NAVI_KEY" http://127.0.0.1:4533/api/trace/clear
+```
+
+`GET /api/trace` parameters: `since_id` (only events with a higher ID, oldest first), `limit` (default 100, max 1000), `kind`, `q` (case-insensitive text in summary, reason or JSON data), `run_id`. Without `since_id` it returns the newest matching events in time order. The response has `events`, `last_id` (pass it as the next `since_id`), `has_more` (more matching events are waiting; keep polling while true), `stored`, `capacity`, `run` (latest run ID, job and trigger) and `filters`. `POST /api/sync/stop` returns `auto_paused`, `running`, `stopping` and `message`; `POST /api/sync/start` returns `auto_paused`, `started`, `running` and `message`. All endpoints need the API key (401 without it).
 
 ## Repair and tag sync
 

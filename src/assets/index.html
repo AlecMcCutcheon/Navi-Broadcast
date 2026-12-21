@@ -172,6 +172,15 @@
             <p id="next-song-msg" class="muted small"></p>
           </form>
           <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song, so you can check the logs and the file before the full sync. It needs checklist steps 1 to 4 (not step 5). What-if must be off. Each song is one file: the original upload, or 128 kbps MP3 only if the original fails; the file gets the current iBroadcast tags and cover art.</p>
+          <div class="auto-sync-row">
+            <span id="auto-sync-badge" class="badge">Auto sync</span>
+            <span id="auto-sync-info" class="muted small"></span>
+            <span class="spacer"></span>
+            <button id="auto-sync-start" type="button" class="btn tiny primary">Start auto sync</button>
+            <button id="auto-sync-stop" type="button" class="btn tiny danger">Stop sync</button>
+          </div>
+          <p id="auto-sync-msg" class="muted small"></p>
+          <p class="muted small">Auto sync runs a sync when the container starts (when the checklist is done, download sync is on and iBroadcast is connected) and then every interval. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. <strong>Sync now</strong> runs one sync even while auto sync is paused. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
           <div class="syncbox">
             <div class="sync-head"><span id="sync-phase" class="badge">idle</span><span id="sync-summary" class="muted small"></span></div>
             <div class="progress"><div id="sync-bar" class="progress-fill"></div></div>
@@ -216,6 +225,32 @@
         <div class="subhead"><h3>Playlist mirror from Downtify</h3><button id="mirror-folders-btn" class="btn tiny" type="button">Sync playlist folders</button></div>
         <p class="muted small">Playlists Downtify creates or updates through the Subsonic API. Each playlist is filed in an iBroadcast playlist folder named after its Downtify owner (username). <span id="mirror-msg"></span></p>
         <div id="mirror-list" class="list"></div>
+      </article>
+
+      <article class="card wide" id="trace-card">
+        <div class="card-head">
+          <div>
+            <h2>Activity &amp; reasoning</h2>
+            <p class="muted">Live trace of what Navi-Broadcast is doing: track searches and candidate checks, metadata decisions, downloads and uploads. Open <strong>Raw data</strong> on a row to see the exact values and why a candidate was or was not chosen. Scripts can read the same feed from <code>GET /api/trace</code> with the API key.</p>
+          </div>
+          <label class="switch"><input id="trace-live-toggle" type="checkbox" checked><span class="slider"></span><span>Live</span></label>
+        </div>
+        <div class="row wrap gap trace-controls">
+          <label>Show<select id="trace-kind">
+            <option value="">All events</option>
+            <option value="run">Run steps</option>
+            <option value="match">Track searches</option>
+            <option value="decision">Sync decisions</option>
+            <option value="download">Downloads</option>
+            <option value="upload">Uploads</option>
+            <option value="apply">Applied changes</option>
+            <option value="error">Errors</option>
+          </select></label>
+          <label class="grow">Search<input id="trace-search" autocomplete="off" placeholder="Text, track, ID, field or reason"></label>
+          <button id="trace-clear" class="btn tiny" type="button">Clear trace</button>
+        </div>
+        <p id="trace-info" class="muted small"></p>
+        <div id="trace-list" class="trace-list"></div>
       </article>
 
       <article class="card wide" id="library-card">

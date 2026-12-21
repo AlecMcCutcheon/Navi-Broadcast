@@ -115,6 +115,8 @@ struct Fake {
     fail_library_after_upload: bool,
     fail_artwork: bool,
     fail_artwork_id: Option<i64>,
+    // Artificial delay on iBroadcast library reads, to test Stop during a sync.
+    library_delay_ms: u64,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -268,6 +270,10 @@ async fn fake_status(State(fake): State<FakeRef>, headers: HeaderMap) -> Respons
 }
 
 async fn fake_library_handler(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
+    let delay_ms = fake.lock().unwrap().library_delay_ms;
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let mut data = fake.lock().unwrap();
     if !data.valid_tokens.contains(&header_token(&headers)) {
         return Json(json!({"result": false, "authenticated": false})).into_response();
@@ -1049,6 +1055,22 @@ async fn trigger_and_wait(ctx: &Ctx, cookie: &str, expect_result: &str) -> Value
     let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &cookie_header(cookie)).await;
     assert_eq!(status, StatusCode::OK, "sync now failed: {value}");
     for _ in 0..120 {
+        let st = get_status(ctx, cookie).await;
+        if st["sync"]["running"].as_bool() == Some(false)
+            && st["sync"]["last_run"].is_string()
+            && st["sync"]["last_run"] != prev_run
+        {
+            assert_eq!(st["sync"]["last_result"].as_str(), Some(expect_result), "unexpected sync result: {st}");
+            return st;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("sync did not finish in time");
+}
+
+/// Wait until a new sync run (with a different `last_run`) ends with `expect_result`.
+async fn wait_new_run(ctx: &Ctx, cookie: &str, prev_run: Value, expect_result: &str) -> Value {
+    for _ in 0..160 {
         let st = get_status(ctx, cookie).await;
         if st["sync"]["running"].as_bool() == Some(false)
             && st["sync"]["last_run"].is_string()
@@ -3946,4 +3968,339 @@ async fn playlist_folders_preview_in_what_if_and_sync_button_creates_them() {
     assert_eq!(value["report"]["playlists_moved"], json!(0), "{value}");
     assert_eq!(ctx.fake.lock().unwrap().playlists[&marco_id].tracks, vec![520], "filed in marco's folder");
     assert_eq!(ctx.fake.lock().unwrap().playlists[&claire_id].tracks, vec![pid]);
+}
+
+#[tokio::test]
+async fn sync_start_stop_controls_and_trace_api() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["auto_paused"], json!(false), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+    assert!(st["sync"]["auto_next_run_seconds"].is_number(), "{st}");
+    assert_eq!(st["sync"]["stopping"], json!(false), "{st}");
+    let api_key = st["api_key"].as_str().unwrap().to_string();
+    let key_hdr = [("x-api-key", api_key.as_str())];
+
+    // Control and trace endpoints refuse requests without the API key.
+    for (method, uri) in [
+        ("GET", "/api/trace"),
+        ("POST", "/api/trace/clear"),
+        ("POST", "/api/sync/stop"),
+        ("POST", "/api/sync/start"),
+    ] {
+        let (status, _, _) = json_call(&ctx.app, method, uri, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri} must need the API key");
+    }
+
+    // Stop pauses automatic sync. Sync now still runs one sync while paused.
+    let (status, stop, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "stop: {stop}");
+    assert_eq!(stop["auto_paused"], json!(true), "{stop}");
+    assert_eq!(stop["running"], json!(false), "{stop}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["auto_paused"], json!(true), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(false), "{st}");
+    assert_eq!(st["sync"]["auto_next_run_seconds"], Value::Null, "{st}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "{st}");
+    assert_eq!(st["sync"]["auto_paused"], json!(true), "manual sync must keep auto sync paused: {st}");
+
+    // The trace shows the whole flow with raw candidate data and reasons.
+    let (status, trace, _) = json_call(&ctx.app, "GET", "/api/trace?limit=1000", None, &key_hdr).await;
+    assert_eq!(status, StatusCode::OK, "trace: {trace}");
+    assert_eq!(trace["capacity"], json!(3000));
+    assert_eq!(trace["run"]["job"], json!("sync"), "latest run info: {trace}");
+    let events = trace["events"].as_array().unwrap();
+    assert!(trace["stored"].as_u64().unwrap() >= events.len() as u64);
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
+    for want in ["run", "match", "download", "upload"] {
+        assert!(kinds.contains(&want), "missing {want} event; kinds: {kinds:?}");
+    }
+    assert!(
+        events.iter().any(|e| e["kind"] == "run" && e["summary"].as_str().map(|s| s.contains("started")).unwrap_or(false)),
+        "run start event missing: {events:?}"
+    );
+    let search = events
+        .iter()
+        .find(|e| {
+            e["kind"] == "match"
+                && e["data"]["query"].is_object()
+                && e["data"]["candidates"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+        })
+        .unwrap_or_else(|| panic!("no match search with raw candidates: {events:?}"));
+    assert!(search["reason"].as_str().map(|s| !s.is_empty()).unwrap_or(false), "search row has a reason: {search}");
+    let candidates = search["data"]["candidates"].as_array().unwrap();
+    assert!(candidates.iter().all(|c| c["verdict"].is_string()), "every candidate has a verdict: {candidates:?}");
+    assert!(
+        candidates.iter().any(|c| c["verdict"].as_str().unwrap_or("").starts_with("chosen")),
+        "chosen candidate marked: {candidates:?}"
+    );
+    assert!(
+        candidates.iter().any(|c| c.get("duration_ok_4s").is_some() && c.get("artist_ok").is_some()),
+        "raw checks present: {candidates:?}"
+    );
+    let run_id = search["run_id"].as_u64().unwrap();
+
+    // A local tag edit adds decision and apply rows on the next sync.
+    let dup_path = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
+    edit_tags(&dup_path, |tag| {
+        tag.set_title("Server Song Remastered".to_string());
+    });
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "{st}");
+    let (_, decisions, _) = json_call(&ctx.app, "GET", "/api/trace?kind=decision&limit=1000", None, &key_hdr).await;
+    let d = decisions["events"].as_array().unwrap();
+    assert!(!d.is_empty(), "decision rows after a tag edit: {decisions}");
+    assert!(d.iter().all(|e| e["kind"] == "decision"), "{decisions}");
+    assert!(d.iter().all(|e| e["reason"].is_string()), "every decision explains why: {decisions}");
+    let (_, applied, _) = json_call(&ctx.app, "GET", "/api/trace?kind=apply&limit=1000", None, &key_hdr).await;
+    assert!(!applied["events"].as_array().unwrap().is_empty(), "apply rows after a tag edit: {applied}");
+
+    // Filters: kind, text, run_id, limit/has_more.
+    let (_, only_match, _) = json_call(&ctx.app, "GET", "/api/trace?kind=match&limit=1000", None, &key_hdr).await;
+    let m = only_match["events"].as_array().unwrap();
+    assert!(!m.is_empty() && m.iter().all(|e| e["kind"] == "match"), "kind filter: {only_match}");
+    let (_, text, _) = json_call(&ctx.app, "GET", "/api/trace?q=Orig%20Song&limit=1000", None, &key_hdr).await;
+    assert!(!text["events"].as_array().unwrap().is_empty(), "text search finds events: {text}");
+    let (_, by_run, _) = json_call(&ctx.app, "GET", &format!("/api/trace?run_id={run_id}&limit=1000"), None, &key_hdr).await;
+    let r = by_run["events"].as_array().unwrap();
+    assert!(!r.is_empty() && r.iter().all(|e| e["run_id"] == json!(run_id)), "run filter: {by_run}");
+    let (_, limited, _) = json_call(&ctx.app, "GET", "/api/trace?limit=3", None, &key_hdr).await;
+    assert_eq!(limited["events"].as_array().unwrap().len(), 3, "{limited}");
+    assert_eq!(limited["has_more"], json!(true), "{limited}");
+    let cursor = trace["last_id"].as_u64().unwrap();
+
+    // Clear wipes the feed; only the marker event remains.
+    let (status, cleared, _) = json_call(&ctx.app, "POST", "/api/trace/clear", None, &key_hdr).await;
+    assert_eq!(status, StatusCode::OK, "clear: {cleared}");
+    assert!(cleared["cleared"].as_u64().unwrap() > 0, "{cleared}");
+    let (_, after_clear, _) = json_call(&ctx.app, "GET", "/api/trace", None, &key_hdr).await;
+    assert_eq!(after_clear["stored"], json!(1), "{after_clear}");
+    assert_eq!(after_clear["events"][0]["summary"], json!("Trace cleared"), "{after_clear}");
+
+    // Start turns automatic sync back on and runs a sync now.
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/sync/start", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "start: {started}");
+    assert_eq!(started["auto_paused"], json!(false), "{started}");
+    assert_eq!(started["started"], json!(true), "{started}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["auto_paused"], json!(false), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+    assert!(st["sync"]["auto_next_run_seconds"].as_u64().unwrap() > 3000, "{st}");
+    // since_id returns only newer events; with no newer events the cursor stays put.
+    let (_, newer, _) = json_call(&ctx.app, "GET", &format!("/api/trace?since_id={cursor}&limit=1000"), None, &key_hdr).await;
+    let n = newer["events"].as_array().unwrap();
+    assert!(!n.is_empty() && n.iter().all(|e| e["id"].as_u64().unwrap() > cursor), "since_id filter: {newer}");
+    let newest = newer["last_id"].as_u64().unwrap();
+    let (_, empty, _) = json_call(&ctx.app, "GET", &format!("/api/trace?since_id={newest}"), None, &key_hdr).await;
+    assert!(empty["events"].as_array().unwrap().is_empty(), "{empty}");
+    assert_eq!(empty["last_id"].as_u64(), Some(newest), "{empty}");
+}
+
+#[tokio::test]
+async fn stop_halts_a_running_sync_then_start_runs_it_again() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let files_before = list_files(&ctx.music_dir);
+
+    // Slow down iBroadcast library reads so the sync is still running when Stop hits.
+    ctx.fake.lock().unwrap().library_delay_ms = 400;
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now: {value}");
+    let mut saw_running = false;
+    for _ in 0..40 {
+        let st = get_status(&ctx, &cookie).await;
+        if st["sync"]["running"].as_bool() == Some(true) {
+            saw_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_running, "sync should start");
+    let (status, stop, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "stop: {stop}");
+    assert_eq!(stop["auto_paused"], json!(true), "{stop}");
+    assert_eq!(stop["running"], json!(true), "{stop}");
+    assert_eq!(stop["stopping"], json!(true), "{stop}");
+    assert!(stop["message"].as_str().unwrap().contains("stop"), "{stop}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "stopped").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "stopped before downloading: {st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(0), "{st}");
+    assert_eq!(st["sync"]["stopping"], json!(false), "{st}");
+    assert_eq!(st["sync"]["last_error"], Value::Null, "{st}");
+    assert_eq!(list_files(&ctx.music_dir), files_before, "no file or .nbpart left behind");
+    assert!(
+        st["logs"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("stopped by user")),
+        "logs: {}",
+        st["logs"]
+    );
+
+    // Turn auto sync back on: a full sync now runs and finishes.
+    ctx.fake.lock().unwrap().library_delay_ms = 0;
+    let prev_run = st["sync"]["last_run"].clone();
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/sync/start", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "start: {started}");
+    assert_eq!(started["started"], json!(true), "{started}");
+    assert_eq!(started["auto_paused"], json!(false), "{started}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "{st}");
+    assert_eq!(st["sync"]["auto_paused"], json!(false), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+}
+
+#[tokio::test]
+async fn startup_sync_runs_immediately_when_enabled_and_respects_pause() {
+    // Enabled before startup: the first scheduler pass runs a sync at once.
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let before = get_status(&ctx, &cookie).await;
+    assert_eq!(before["sync"]["last_run"], Value::Null, "setup itself must not run a sync: {before}");
+    sync::start_scheduler(ctx.state.clone());
+    let st = wait_new_run(&ctx, &cookie, Value::Null, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "{st}");
+    assert!(
+        st["logs"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("Sync started (startup")),
+        "startup trigger in logs: {}",
+        st["logs"]
+    );
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?limit=1000", None, &cookie_header(&cookie)).await;
+    let events = trace["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["kind"] == "run" && e["data"]["trigger"] == "startup"),
+        "startup trigger in trace: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["kind"] == "run" && e["data"]["trigger"] == "startup" && e["summary"].as_str().map(|s| s.contains("sync started")).unwrap_or(false)),
+        "trace run start names the startup trigger: {events:?}"
+    );
+
+    // Paused before startup: no sync runs, then Start auto sync runs it.
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let (status, stop, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "stop: {stop}");
+    assert_eq!(stop["auto_paused"], json!(true), "{stop}");
+    sync::start_scheduler(ctx.state.clone());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["last_run"], Value::Null, "paused startup must not run a sync: {st}");
+    assert_eq!(st["sync"]["auto_active"], json!(false), "{st}");
+    assert!(
+        st["logs"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("auto sync is paused; no sync started")),
+        "logs: {}",
+        st["logs"]
+    );
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/sync/start", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "start: {started}");
+    assert_eq!(started["started"], json!(true), "{started}");
+    assert_eq!(started["auto_paused"], json!(false), "{started}");
+    let st = wait_new_run(&ctx, &cookie, Value::Null, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+}
+
+#[tokio::test]
+async fn stop_flag_does_not_block_scan_link_or_recheck_and_failures_are_traced() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    // One Downtify track that matches iBroadcast track 101 by title, artist and length.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.push(dwn_track(
+            "t1111111111111111",
+            "The Band/First Album/The Band - Server Song.wav",
+            "Server Song",
+            "The Band",
+            "First Album",
+            2.0,
+        ));
+        f.dwn_cursor = 1;
+    }
+    // Stop a running sync; its stop request must be cleared when the job ends.
+    ctx.fake.lock().unwrap().library_delay_ms = 400;
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now: {value}");
+    let mut saw_running = false;
+    for _ in 0..40 {
+        if get_status(&ctx, &cookie).await["sync"]["running"].as_bool() == Some(true) {
+            saw_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_running, "sync should start");
+    let (status, stop, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "stop: {stop}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "stopped").await;
+    assert_eq!(st["sync"]["last_result"], json!("stopped"), "{st}");
+    assert!(!ctx.state.sync.stop_requested(), "stop request must be cleared when the stopped job ends");
+    ctx.fake.lock().unwrap().library_delay_ms = 0;
+
+    // Scan & link and Recheck still work after a stopped sync.
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan after stop: {scan}");
+    assert_eq!(scan["report"]["new_links"], json!(1), "scan must link even after Stop: {scan}");
+    assert_eq!(ctx.state.store.get_sync_map("101").expect("linked row").downtify_id, "t1111111111111111");
+    let logs = ctx.state.sync.logs(80).join("\n");
+    assert!(!logs.contains("Link pass stopped by user"), "stale stop flag reached link pass: {logs}");
+    let (_, trace, _) = json_call(&ctx.app, "GET", "/api/trace?kind=match&limit=1000", None, &ch).await;
+    assert!(
+        trace["events"].as_array().unwrap().iter().any(|e| {
+            e["summary"].as_str().map(|s| s.contains("Linked") && s.contains("101")).unwrap_or(false)
+        }),
+        "link trace row: {trace}"
+    );
+
+    // Recheck ignores the stop flag too.
+    let (status, recheck, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck after stop: {recheck}");
+    assert_eq!(recheck["report"]["linked"], json!(1), "{recheck}");
+
+    // Failed scans and rechecks record an error event with the reason.
+    ctx.fake.lock().unwrap().library_down = true;
+    let (status, err, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "scan failure: {err}");
+    let (_, errors, _) = json_call(&ctx.app, "GET", "/api/trace?kind=error&limit=100", None, &ch).await;
+    assert!(
+        errors["events"].as_array().unwrap().iter().any(|e| {
+            e["summary"].as_str().map(|s| s.contains("Scan & link failed")).unwrap_or(false) && e["reason"].is_string()
+        }),
+        "scan failure traced: {errors}"
+    );
+    let (status, err, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "recheck failure: {err}");
+    let (_, errors, _) = json_call(&ctx.app, "GET", "/api/trace?kind=error&limit=100", None, &ch).await;
+    assert!(
+        errors["events"].as_array().unwrap().iter().any(|e| {
+            e["summary"].as_str().map(|s| s.contains("Recheck failed")).unwrap_or(false)
+        }),
+        "recheck failure traced: {errors}"
+    );
 }
