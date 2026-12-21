@@ -280,14 +280,14 @@
     const dry = !!sync.dry_run;
     if (!state.dryBusy) $("dry-run-toggle").checked = dry;
     $("dry-run-note").textContent = dry
-      ? "What-if mode is ON: Sync now only lists what it would download, which repair, tag or cover changes and new Downtify songs it would send to iBroadcast. Downtify stream requests and uploads are blocked, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
+      ? "What-if mode is ON: Sync now only lists what it would download, which repair, tag or cover changes and new Downtify songs it would send to iBroadcast. Downtify stream requests and uploads are blocked, pending uploads are not retried automatically, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
       : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes and new Downtify uploads to iBroadcast, and Downtify playlist syncs change iBroadcast playlists for real. The previews below are read-only in both modes.";
     // Repair/tag sync toggle
     const twoWay = sync.two_way_sync !== false;
     if (!state.twoWayBusy) $("two-way-toggle").checked = twoWay;
     $("two-way-note").textContent = twoWay
-      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, and new Downtify songs are uploaded. What-if mode lists them without sending."
-      : "Repair & tag sync is OFF: local repairs and tag edits stay local, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works.";
+      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, and new Downtify songs are uploaded. Pending uploads are retried automatically by the timer when download sync is on and What-if is off. What-if mode lists them without sending."
+      : "Repair & tag sync is OFF: local repairs and tag edits stay local, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works and finishes pending uploads when pressed.";
     // Setup checklist and status view gating
     $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
     $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
@@ -905,7 +905,7 @@
     if (state.uploadBusy) return;
     state.uploadBusy = true;
     $("upload-missing-btn").disabled = true;
-    $("upload-missing-msg").textContent = "Uploading missing songs to iBroadcast…";
+    $("upload-missing-msg").textContent = "Uploading missing songs to iBroadcast… The log shows each song and any wait for iBroadcast to list it.";
     try {
       const data = await api("/api/library/upload-missing", { method: "POST" });
       const r = data.report || {};

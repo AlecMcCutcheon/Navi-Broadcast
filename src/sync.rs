@@ -151,18 +151,36 @@ pub fn start_scheduler(state: Arc<AppState>) {
                 continue;
             }
             let interval = effective_interval(&state);
-            let due = {
+            let (due, retry_pending) = {
                 let last = *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner());
-                match last {
-                    Some(t) => interval > 0 && now_unix() - t >= interval as i64,
+                let elapsed = last.map(|t| now_unix() - t);
+                let due = match elapsed {
+                    Some(e) => interval > 0 && e >= interval as i64,
                     None => false,
-                }
+                };
+                // Pending uploads (a song sent to iBroadcast that was not shown
+                // yet) are retried by themselves instead of waiting the full
+                // sync interval, so an upload never needs a manual restart.
+                let retry_pending = two_way_enabled(&state)
+                    && !dry_run_enabled(&state)
+                    && state.store.get_setting(K_PENDING_UPLOADS).is_some()
+                    && match elapsed {
+                        Some(e) => e >= state.cfg.pending_upload_retry_seconds as i64,
+                        None => true,
+                    };
+                (due, retry_pending)
             };
-            if manual || due {
+            if manual || due || retry_pending {
                 if manual {
                     state.sync.update(|s| s.queued = false);
                 }
-                let trigger = if manual { "manual" } else { "schedule" };
+                let trigger = if manual {
+                    "manual"
+                } else if due {
+                    "schedule"
+                } else {
+                    "pending upload retry"
+                };
                 run_sync(&state, trigger).await;
             }
         }
@@ -251,6 +269,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         state.sync.log(format!("Removed {removed} leftover partial download(s)"));
     }
     let lib = state.library.snapshot();
+    cleanup_upload_leftovers(state, &lib).await;
     backfill_sync_map(state, &lib).await;
     let before_linked = state.store.count_linked_downtify();
     let applied = apply_downtify_map(state, &dwn_snapshot);
@@ -2012,6 +2031,7 @@ pub async fn recheck_libraries(state: &Arc<AppState>) -> Result<RecheckReport> {
     folder_guard(state, &snap, "Recheck", true).await?;
     crate::folders::refresh_cache_quietly(state).await;
     let lib = state.library.snapshot();
+    cleanup_upload_leftovers(state, &lib).await;
     backfill_sync_map(state, &lib).await;
     let applied = apply_downtify_map(state, &snap);
     link_pass(state, &lib, &snap, true).await;
@@ -2516,7 +2536,15 @@ async fn replace_audio_track(
     }
     let abs = state.cfg.music_dir.join(relpath);
     let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
-    let new_id = state.ib.upload_audio(&abs, &filename, relpath).await?;
+    let new_id = match state.ib.upload_audio(&abs, &filename, relpath).await? {
+        crate::ibclient::UploadAudioResult::Accepted(Some(id)) => id,
+        crate::ibclient::UploadAudioResult::Accepted(None) => {
+            bail!("iBroadcast accepted the upload but did not name the new track. Check iBroadcast before the next sync.");
+        }
+        crate::ibclient::UploadAudioResult::MaybeArrived(msg) => {
+            bail!("{msg}. The file may still arrive; the next sync checks iBroadcast before replacing the audio again.");
+        }
+    };
     let mut pending = load_pending(state);
     pending.insert(track_id.to_string(), PendingReplacement { new_id, relpath: relpath.to_string() });
     save_pending(state, &pending);
@@ -2646,11 +2674,76 @@ async fn finish_replacement(
 // -- Upload new Downtify songs to iBroadcast ---------------------------------
 
 const K_PENDING_UPLOADS: &str = "pending_uploads";
+const K_UPLOAD_LEFTOVERS: &str = "upload_leftovers";
+/// Wait-and-check rounds in one upload run: the upload and one retry after the
+/// wait for iBroadcast to show the song runs out.
+const MAX_UPLOAD_WAIT_ROUNDS: usize = 2;
+/// Most late extra upload copies remembered for a later trash check.
+const MAX_UPLOAD_LEFTOVERS: usize = 100;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct PendingUpload {
+    /// Track ID from the latest upload reply, or 0 when iBroadcast did not name one.
+    #[serde(default)]
     new_id: i64,
+    /// Upload IDs from earlier attempts that iBroadcast has not shown yet.
+    #[serde(default)]
+    old_ids: Vec<i64>,
     file: String,
+}
+
+impl PendingUpload {
+    fn candidate_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        if self.new_id > 0 {
+            ids.push(self.new_id);
+        }
+        for id in &self.old_ids {
+            if *id > 0 && !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+}
+
+enum UploadWait {
+    Found(i64),
+    /// The wait ran out. `library_read` is false when no iBroadcast library
+    /// read worked during the wait (then the audio must not be uploaded again).
+    TimedOut { library_read: bool },
+}
+
+/// One extra track from an upload retry that was not listed in iBroadcast yet
+/// when the confirmed track was mapped. Later syncs check for it and move it
+/// to the trash when it appears with this song's title, artist and length.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UploadLeftover {
+    id: i64,
+    file: String,
+    titles: Vec<String>,
+    artist: String,
+    album_artist: String,
+    duration: f64,
+}
+
+fn load_upload_leftovers(state: &AppState) -> Vec<UploadLeftover> {
+    state.store.get_json(K_UPLOAD_LEFTOVERS).unwrap_or_default()
+}
+
+fn save_upload_leftovers(state: &AppState, list: &[UploadLeftover]) {
+    if list.is_empty() {
+        let _ = state.store.delete_setting(K_UPLOAD_LEFTOVERS);
+    } else {
+        let _ = state.store.set_json(K_UPLOAD_LEFTOVERS, &list);
+    }
+}
+
+fn leftover_for(d: &DwnTrack, local: &LocalSnapshot, id: i64, file: &str) -> UploadLeftover {
+    let (titles, artist, album_artist, duration) = upload_match_terms(d, local);
+    let mut titles: Vec<String> = titles.into_iter().collect();
+    titles.sort();
+    UploadLeftover { id, file: file.to_string(), titles, artist, album_artist, duration }
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -2917,7 +3010,287 @@ enum UploadOne {
     AlreadyInIbroadcast,
 }
 
+fn wait_limit_text(ms: u64) -> String {
+    if ms >= 60_000 {
+        format!("{} min", ms / 60_000)
+    } else if ms >= 1_000 {
+        format!("{} s", ms / 1_000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// True when the library lists this track ID and it is not in the trash.
+fn library_has_track(lib: &Library, id: i64) -> bool {
+    lib.track(&id.to_string()).map(|t| !val_truthy(t, "trashed")).unwrap_or(false)
+}
+
+/// Titles, artist and duration used to find an uploaded song in iBroadcast.
+fn upload_match_terms(d: &DwnTrack, local: &LocalSnapshot) -> (HashSet<String>, String, String, f64) {
+    let desired = desired_upload_meta(local, d);
+    let mut titles: HashSet<String> = HashSet::new();
+    for text in [&desired.title, &d.title, &local.meta.title] {
+        let key = norm_text(text);
+        if !key.is_empty() {
+            titles.insert(key);
+        }
+    }
+    let artist = norm_text(&desired.artist);
+    let album_artist = norm_text(if desired.album_artist.is_empty() { &d.album_artist } else { &desired.album_artist });
+    let duration = if d.duration > 0.0 { d.duration } else { local.props.duration_ms as f64 / 1000.0 };
+    (titles, artist, album_artist, duration)
+}
+
+fn track_matches_upload(
+    lib: &Library,
+    t: &Value,
+    titles: &HashSet<String>,
+    artist: &str,
+    album_artist: &str,
+    duration: f64,
+) -> bool {
+    if !titles.contains(&norm_text(&val_str(t, "title"))) {
+        return false;
+    }
+    if !duration_close(val_f64(t, "length"), duration, 4.0) {
+        return false;
+    }
+    let ib_artist = norm_text(&lib.track_artist(t));
+    let ib_album_artist = norm_text(&lib.album_artist_name(t));
+    artist_matches(artist, &ib_artist, &ib_album_artist)
+        || (!album_artist.is_empty() && (album_artist == ib_album_artist || album_artist == ib_artist))
+}
+
+/// Find an uploaded Downtify song in the iBroadcast library by title, artist
+/// and length (the same rules as link matching), ignoring tracks already
+/// mapped to another Downtify song. Returns None unless the match is unique.
+fn find_uploaded_track(state: &Arc<AppState>, lib: &Library, d: &DwnTrack, local: &LocalSnapshot) -> Option<String> {
+    let (titles, artist, album_artist, duration) = upload_match_terms(d, local);
+    if titles.is_empty() {
+        return None;
+    }
+    let album = norm_text(&desired_upload_meta(local, d).album);
+    let map = state.store.all_sync_map();
+    let mut candidates: Vec<&Value> = lib
+        .playable_tracks()
+        .into_iter()
+        .filter(|t| {
+            let tid = val_id(t, "id");
+            if let Some(row) = map.get(&tid) {
+                if !row.downtify_id.is_empty() && row.downtify_id != d.id {
+                    return false;
+                }
+            }
+            track_matches_upload(lib, t, &titles, &artist, &album_artist, duration)
+        })
+        .collect();
+    if candidates.len() > 1 && !album.is_empty() {
+        let narrowed: Vec<&Value> = candidates
+            .iter()
+            .filter(|t| norm_text(&lib.track_album(t)) == album)
+            .copied()
+            .collect();
+        if !narrowed.is_empty() {
+            candidates = narrowed;
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    Some(val_id(candidates[0], "id")).filter(|id| !id.is_empty())
+}
+
+/// Poll the iBroadcast library until the uploaded song shows up: first by a
+/// track ID from an upload reply, then by a single clear title, artist and
+/// length match. Reports whether any library read worked during the wait.
+async fn wait_for_uploaded_track(
+    state: &Arc<AppState>,
+    d: &DwnTrack,
+    local: &LocalSnapshot,
+    pending: &PendingUpload,
+    timeout_ms: u64,
+    interval_ms: u64,
+) -> Result<UploadWait, String> {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let interval = Duration::from_millis(interval_ms.max(1));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let title = if d.title.is_empty() { pending.file.clone() } else { d.title.clone() };
+    let artist = if d.artist.is_empty() { "unknown artist".to_string() } else { d.artist.clone() };
+    let limit = wait_limit_text(timeout_ms);
+    state.sync.update(|s| s.phase = format!("waiting for iBroadcast to show {artist} - {title}"));
+    state
+        .sync
+        .log(format!("Waiting up to {limit} for iBroadcast to show {artist} - {title} ({})", pending.file));
+    let mut last_refresh_error: Option<String> = None;
+    let mut library_read = false;
+    loop {
+        if dry_run_enabled(state) {
+            return Err("What-if mode turned on while waiting for iBroadcast to show the uploaded song; upload stopped".to_string());
+        }
+        match state.library.refresh(&state.ib, true, 0).await {
+            Ok(_) => {
+                last_refresh_error = None;
+                library_read = true;
+                let lib = state.library.snapshot();
+                for id in pending.candidate_ids() {
+                    if library_has_track(&lib, id) {
+                        return Ok(UploadWait::Found(id));
+                    }
+                }
+                if let Some(id) = find_uploaded_track(state, &lib, d, local) {
+                    if let Ok(found) = id.parse::<i64>() {
+                        state.sync.log(format!(
+                            "Found the uploaded song in iBroadcast by title, artist and length: {artist} - {title} -> track {found} ({})",
+                            pending.file
+                        ));
+                        return Ok(UploadWait::Found(found));
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if last_refresh_error.as_deref() != Some(msg.as_str()) {
+                    state
+                        .sync
+                        .log(format!("Could not refresh the iBroadcast library while waiting for {}: {msg}", pending.file));
+                    last_refresh_error = Some(msg);
+                }
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(UploadWait::TimedOut { library_read });
+        }
+        let sleep_for = interval.min(deadline - now);
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
+/// Move late-arriving extra upload copies to the trash. Only a listed, unmapped
+/// track whose title, artist and length match the song is trashed; an ID that
+/// points at another song is dropped without touching it.
+async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
+    if dry_run_enabled(state) {
+        return;
+    }
+    let list = load_upload_leftovers(state);
+    if list.is_empty() {
+        return;
+    }
+    let mut keep: Vec<UploadLeftover> = Vec::new();
+    let mut trash: Vec<UploadLeftover> = Vec::new();
+    for item in list {
+        let key = item.id.to_string();
+        let mapped = state.store.get_sync_map(&key).map(|r| !r.downtify_id.is_empty()).unwrap_or(false);
+        match lib.track(&key) {
+            None => keep.push(item),
+            Some(t) if mapped || val_truthy(t, "trashed") => {}
+            Some(t) => {
+                let titles: HashSet<String> = item.titles.iter().cloned().collect();
+                if track_matches_upload(lib, t, &titles, &item.artist, &item.album_artist, item.duration) {
+                    trash.push(item);
+                }
+            }
+        }
+    }
+    if !trash.is_empty() {
+        let ids: Vec<i64> = trash.iter().map(|i| i.id).collect();
+        match state.ib.trash_tracks(&ids).await {
+            Ok(()) => state.sync.log(format!("Moved {} late extra upload copy(ies) to the trash: {ids:?}", ids.len())),
+            Err(err) => {
+                state.sync.log(format!("Could not move late extra upload copy(ies) to the trash: {err}"));
+                keep.extend(trash);
+            }
+        }
+    }
+    if keep.len() > MAX_UPLOAD_LEFTOVERS {
+        let skip = keep.len() - MAX_UPLOAD_LEFTOVERS;
+        keep.drain(..skip);
+    }
+    save_upload_leftovers(state, &keep);
+}
+
+/// Save the confirmed track ID in the map, then move any extra copy created by
+/// an upload retry to the trash. Extra copies that are not listed yet are saved
+/// for a later cleanup check.
+async fn finish_confirmed_upload(
+    state: &Arc<AppState>,
+    d: &DwnTrack,
+    found_id: i64,
+    entry: &PendingUpload,
+    local: &LocalSnapshot,
+    resolver: &mut ArtistResolver,
+    artwork_cache: &mut HashMap<String, i64>,
+) -> Result<UploadOne, String> {
+    let others: Vec<i64> = entry.candidate_ids().into_iter().filter(|id| *id != found_id).collect();
+    // Point the pending entry at the confirmed track before anything else, so
+    // a failed tag or map step retries with this ID and never uploads again.
+    let mut all = load_pending_uploads(state);
+    let mut updated = entry.clone();
+    updated.new_id = found_id;
+    updated.old_ids.retain(|id| *id != found_id);
+    all.insert(d.id.clone(), updated);
+    save_pending_uploads(state, &all);
+    // An earlier link pass may have linked another copy of this song to the
+    // same Downtify track. Unlink it; the confirmed upload is the right row.
+    for mut row in state.store.all_sync_map().into_values() {
+        if row.downtify_id == d.id && row.track_id != found_id.to_string() {
+            row.downtify_id.clear();
+            row.updated_at = now_iso();
+            let _ = state.store.set_sync_map(&row);
+        }
+    }
+    finish_new_upload(state, d, found_id, &entry.file, local, resolver, artwork_cache)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if !others.is_empty() {
+        let lib = state.library.snapshot();
+        let (titles, artist, album_artist, duration) = upload_match_terms(d, local);
+        let mut trash: Vec<i64> = Vec::new();
+        let mut late: Vec<UploadLeftover> = Vec::new();
+        for id in others {
+            let key = id.to_string();
+            let mapped = state.store.get_sync_map(&key).map(|r| !r.downtify_id.is_empty()).unwrap_or(false);
+            if mapped {
+                continue;
+            }
+            // Only trash a listed track that matches this song, so a wrong ID
+            // from an upload reply never removes another song.
+            match lib.track(&key).filter(|t| !val_truthy(t, "trashed")) {
+                Some(t) if track_matches_upload(&lib, t, &titles, &artist, &album_artist, duration) => trash.push(id),
+                Some(_) => {}
+                None => late.push(leftover_for(d, local, id, &entry.file)),
+            }
+        }
+        if !trash.is_empty() {
+            match state.ib.trash_tracks(&trash).await {
+                Ok(()) => state.sync.log(format!("Moved {} extra upload copy(ies) to the trash: {trash:?}", trash.len())),
+                Err(err) => {
+                    state.sync.log(format!("Could not move extra upload copy(ies) to the trash: {err}"));
+                    for id in trash {
+                        late.push(leftover_for(d, local, id, &entry.file));
+                    }
+                }
+            }
+        }
+        if !late.is_empty() {
+            let mut list = load_upload_leftovers(state);
+            for item in late {
+                if !list.iter().any(|l| l.id == item.id) {
+                    list.push(item);
+                }
+            }
+            save_upload_leftovers(state, &list);
+        }
+    }
+    Ok(UploadOne::Uploaded)
+}
+
 /// Upload one Downtify-only song, or finish an upload that stopped halfway.
+/// After each upload, wait and poll iBroadcast for up to the configured time:
+/// first for the track ID from the upload reply, then by searching for the
+/// song by title, artist and length. If the song never shows, upload it again
+/// once. The pending entry is kept for the next run if it still does not show.
 async fn upload_one_downtify(
     state: &Arc<AppState>,
     d: &DwnTrack,
@@ -2926,74 +3299,110 @@ async fn upload_one_downtify(
     resolver: &mut ArtistResolver,
     artwork_cache: &mut HashMap<String, i64>,
 ) -> Result<UploadOne, String> {
-    let pending = load_pending_uploads(state);
-    if let Some(p) = pending.get(&d.id).cloned() {
-        let (path, _tmp) = upload_source_path(state, &p.file, &d.id).await.map_err(|e| format!("{e:#}"))?;
-        let local = read_upload_file(path, p.file.clone())
-            .await
-            .ok_or_else(|| format!("file is no longer readable audio: {}", p.file))?;
-        if state.library.snapshot().track(&p.new_id.to_string()).is_none() {
+    let existing = load_pending_uploads(state).get(&d.id).cloned();
+    let file = existing.as_ref().map(|p| p.file.clone()).unwrap_or_else(|| item.file.clone());
+    let (path, _tmp) = upload_source_path(state, &file, &d.id).await.map_err(|e| format!("{e:#}"))?;
+    let local = read_upload_file(path.clone(), file.clone())
+        .await
+        .ok_or_else(|| format!("file is not valid audio: {file}"))?;
+    let name = if item.artist.is_empty() { "unknown artist".to_string() } else { item.artist.clone() };
+    let title = if item.title.is_empty() { file.clone() } else { item.title.clone() };
+    let timeout_ms = state.cfg.upload_confirm_timeout_ms;
+    let interval_ms = state.cfg.upload_confirm_interval_ms;
+    let limit = wait_limit_text(timeout_ms);
+    let mut waits = 0usize;
+    let mut entry = match existing {
+        Some(entry) => {
+            // An upload was already sent for this song: check and search for it
+            // before the audio is uploaded again.
+            waits += 1;
+            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, interval_ms).await? {
+                UploadWait::Found(id) => {
+                    return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
+                }
+                UploadWait::TimedOut { library_read: false } => {
+                    return Err(format!(
+                        "Could not read the iBroadcast library during the {limit} wait for {name} - {title}. The song stays pending; the next upload run checks and tries again."
+                    ));
+                }
+                UploadWait::TimedOut { library_read: true } => {}
+            }
             state
-                .library
-                .refresh(&state.ib, true, 0)
-                .await
-                .map_err(|e| format!("iBroadcast library refresh failed: {e}"))?;
-            if state.library.snapshot().track(&p.new_id.to_string()).is_none() {
-                // The uploaded track was trashed or deleted in iBroadcast: forget
-                // the saved id so this run uploads the song again.
-                let mut pending = load_pending_uploads(state);
-                pending.remove(&d.id);
-                save_pending_uploads(state, &pending);
-                return Err(format!(
-                    "uploaded track {} is no longer in iBroadcast; uploading the song again",
-                    p.new_id
+                .sync
+                .log(format!("iBroadcast did not show the earlier upload of {name} - {title} after {limit}; uploading it again"));
+            entry
+        }
+        None => {
+            if remote_md5s.is_none() {
+                match state.ib.remote_md5s().await {
+                    Ok(set) => *remote_md5s = Some(set),
+                    Err(err) => state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}")),
+                }
+            }
+            if let Some(set) = remote_md5s.as_ref() {
+                if set.contains(&local.md5.to_lowercase()) {
+                    state.sync.log(format!(
+                        "Already in iBroadcast with the same audio checksum, not uploaded again: {} - {} ({})",
+                        item.artist, item.title, item.file
+                    ));
+                    return Ok(UploadOne::AlreadyInIbroadcast);
+                }
+            }
+            PendingUpload { new_id: 0, old_ids: Vec::new(), file: file.clone() }
+        }
+    };
+    loop {
+        let filename = Path::new(&file).file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
+        match state.ib.upload_audio(&path, &filename, &file).await {
+            Ok(crate::ibclient::UploadAudioResult::Accepted(reply)) => {
+                if entry.new_id > 0 && reply != Some(entry.new_id) && !entry.old_ids.contains(&entry.new_id) {
+                    entry.old_ids.push(entry.new_id);
+                }
+                entry.new_id = reply.unwrap_or(0);
+                match reply {
+                    Some(id) => state.sync.log(format!(
+                        "Uploaded {name} - {title} to iBroadcast as track {id}; checking for up to {limit} that iBroadcast lists it"
+                    )),
+                    None => state.sync.log(format!(
+                        "iBroadcast accepted the upload of {name} - {title} but did not name the track; searching iBroadcast for it for up to {limit}"
+                    )),
+                }
+            }
+            Ok(crate::ibclient::UploadAudioResult::MaybeArrived(message)) => {
+                // The upload may have reached iBroadcast. Keep the earlier IDs and
+                // check iBroadcast before uploading the audio again.
+                if entry.new_id > 0 && !entry.old_ids.contains(&entry.new_id) {
+                    entry.old_ids.push(entry.new_id);
+                }
+                entry.new_id = 0;
+                state.sync.log(format!(
+                    "{message} for {name} - {title}; checking iBroadcast for up to {limit} before uploading again"
                 ));
             }
+            Err(err) => return Err(format!("{err:#}")),
         }
-        finish_new_upload(state, d, p.new_id, &p.file, &local, resolver, artwork_cache)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        return Ok(UploadOne::Uploaded);
-    }
-    let (path, _tmp) = upload_source_path(state, &item.file, &d.id).await.map_err(|e| format!("{e:#}"))?;
-    let local = read_upload_file(path.clone(), item.file.clone())
-        .await
-        .ok_or_else(|| format!("file is not valid audio: {}", item.file))?;
-    if remote_md5s.is_none() {
-        match state.ib.remote_md5s().await {
-            Ok(set) => *remote_md5s = Some(set),
-            Err(err) => state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}")),
+        let mut all = load_pending_uploads(state);
+        all.insert(d.id.clone(), entry.clone());
+        save_pending_uploads(state, &all);
+        waits += 1;
+        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, interval_ms).await? {
+            UploadWait::Found(id) => {
+                return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
+            }
+            UploadWait::TimedOut { library_read: false } => {
+                return Err(format!(
+                    "Could not read the iBroadcast library during the {limit} wait for {name} - {title}. The song stays pending; the next upload run checks and tries again."
+                ));
+            }
+            UploadWait::TimedOut { library_read: true } => {}
         }
-    }
-    if let Some(set) = remote_md5s.as_ref() {
-        if set.contains(&local.md5.to_lowercase()) {
-            state.sync.log(format!(
-                "Already in iBroadcast with the same audio checksum, not uploaded again: {} - {} ({})",
-                item.artist, item.title, item.file
+        if waits >= MAX_UPLOAD_WAIT_ROUNDS {
+            return Err(format!(
+                "iBroadcast did not show {name} - {title} after {limit} of waiting following its upload. The song stays pending; the next upload run checks and tries again."
             ));
-            return Ok(UploadOne::AlreadyInIbroadcast);
         }
+        state.sync.log(format!("iBroadcast did not show {name} - {title} after {limit}; uploading it again"));
     }
-    let filename = Path::new(&item.file)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("track")
-        .to_string();
-    let new_id = state.ib.upload_audio(&path, &filename, &item.file).await.map_err(|e| format!("{e:#}"))?;
-    // Save the uploaded id first so a failure in tags, cover or the map never
-    // causes the same file to be uploaded twice.
-    let mut pending = load_pending_uploads(state);
-    pending.insert(d.id.clone(), PendingUpload { new_id, file: item.file.clone() });
-    save_pending_uploads(state, &pending);
-    state
-        .library
-        .refresh(&state.ib, true, 0)
-        .await
-        .map_err(|e| format!("uploaded track {new_id} but the iBroadcast library refresh failed: {e}"))?;
-    finish_new_upload(state, d, new_id, &item.file, &local, resolver, artwork_cache)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(UploadOne::Uploaded)
 }
 
 fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
@@ -3034,6 +3443,7 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
 /// sync runs. Pending uploads finish first (never upload the same file twice).
 pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool) -> UploadReport {
     let mut report = UploadReport { dry_run: dry, ..Default::default() };
+    let mut attempted: HashSet<String> = HashSet::new();
     if !dry {
         let pending = load_pending_uploads(state);
         if !pending.is_empty() {
@@ -3064,6 +3474,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
                     file: p.file.clone(),
                     source: source.to_string(),
                 };
+                attempted.insert(dwn_id.clone());
                 match upload_one_downtify(state, d, &item, &mut remote_md5s, &mut resolver, &mut artwork_cache).await {
                     Ok(_) => {
                         resumed += 1;
@@ -3122,6 +3533,9 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     let mut remote_md5s: Option<HashSet<String>> = None;
     let mut stopped_for_dry = false;
     for item in &plan.items {
+        if attempted.contains(&item.downtify_id) {
+            continue;
+        }
         if dry_run_enabled(state) {
             stopped_for_dry = true;
             state.sync.update(|s| s.dry_run = true);
@@ -3251,6 +3665,7 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
         .await
         .context("Downtify library could not be read")?;
     let lib = state.library.snapshot();
+    cleanup_upload_leftovers(state, &lib).await;
     backfill_sync_map(state, &lib).await;
     let applied = apply_downtify_map(state, &snap);
     if applied.moved > 0 {
@@ -3350,3 +3765,22 @@ async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOu
     outcome
 }
 
+
+#[cfg(test)]
+mod upload_confirm_tests {
+    use super::PendingUpload;
+
+    #[test]
+    fn legacy_pending_upload_json_still_parses() {
+        let p: PendingUpload = serde_json::from_value(serde_json::json!({"new_id": 2001, "file": "A/B.mp3"})).unwrap();
+        assert_eq!(p.new_id, 2001);
+        assert_eq!(p.candidate_ids(), vec![2001]);
+        assert!(p.old_ids.is_empty());
+    }
+
+    #[test]
+    fn pending_upload_without_id_keeps_earlier_ids() {
+        let p: PendingUpload = serde_json::from_value(serde_json::json!({"new_id": 0, "old_ids": [2001], "file": "A/B.mp3"})).unwrap();
+        assert_eq!(p.candidate_ids(), vec![2001]);
+    }
+}

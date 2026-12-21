@@ -98,7 +98,7 @@
               <button id="upload-missing-btn" type="button" class="btn primary">Upload missing songs to iBroadcast</button>
               <span id="upload-missing-msg" class="muted small"></span>
             </div>
-            <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on.</span>
+            <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. After each upload it waits up to 4 minutes for iBroadcast to list the song (searching by title, artist and length if needed), then uploads it again once if it still does not show. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on, and retry pending uploads by themselves when download sync is on and What-if is off.</span>
           </div>
           <div id="step-download" class="step-body stack">
             <label class="switch"><input id="download-sync-toggle" type="checkbox"><span class="slider"></span><span>Enable download sync from iBroadcast</span></label>
@@ -185,7 +185,7 @@
           <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
           <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Send repairs, tag edits, covers and new Downtify songs to iBroadcast</span></label>
           <p id="two-way-note" class="muted small"></p>
-          <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder).</p>
+          <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
         </article>
       </div>
 

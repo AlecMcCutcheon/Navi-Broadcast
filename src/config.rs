@@ -20,6 +20,11 @@ pub struct Config {
     // How long to wait after each download for Downtify to list the new file.
     pub downtify_confirm_attempts: u32,
     pub downtify_confirm_delay_ms: u64,
+    // How long to wait and poll for an uploaded song to show in iBroadcast,
+    // and how long the scheduler waits before it retries pending uploads.
+    pub upload_confirm_timeout_ms: u64,
+    pub upload_confirm_interval_ms: u64,
+    pub pending_upload_retry_seconds: u64,
     pub client_name: String,
     pub version: String,
     pub device_name: String,
@@ -50,6 +55,9 @@ impl Default for Config {
             downtify_url: String::new(),
             downtify_confirm_attempts: 10,
             downtify_confirm_delay_ms: 1000,
+            upload_confirm_timeout_ms: 240_000,
+            upload_confirm_interval_ms: 5_000,
+            pending_upload_retry_seconds: 60,
             client_name: "navi-broadcast".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             device_name: env::var("HOSTNAME").unwrap_or_else(|_| "navi-broadcast".to_string()),
@@ -109,6 +117,9 @@ impl Config {
         cfg.downtify_url = env_or("NAVI_DOWNTIFY_URL", "");
         cfg.downtify_confirm_attempts = env_u64("NAVI_DOWNTIFY_CONFIRM_ATTEMPTS", 10).clamp(1, 120) as u32;
         cfg.downtify_confirm_delay_ms = env_u64("NAVI_DOWNTIFY_CONFIRM_DELAY_MS", 1000).min(60_000);
+        cfg.upload_confirm_timeout_ms = env_u64("NAVI_UPLOAD_CONFIRM_TIMEOUT_SECONDS", 240).clamp(1, 3600) * 1000;
+        cfg.upload_confirm_interval_ms = env_u64("NAVI_UPLOAD_CONFIRM_INTERVAL_SECONDS", 5).clamp(1, 300) * 1000;
+        cfg.pending_upload_retry_seconds = env_u64("NAVI_PENDING_UPLOAD_RETRY_SECONDS", 60).min(3600);
         cfg.client_id = env_or("IBROADCAST_CLIENT_ID", "");
         cfg.client_secret = env_or("IBROADCAST_CLIENT_SECRET", "");
         cfg.sync_interval_seconds = env_u64("NAVI_SYNC_INTERVAL_SECONDS", 3600);

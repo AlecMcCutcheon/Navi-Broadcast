@@ -683,8 +683,10 @@ impl IBClient {
         bail!("iBroadcast upload authentication failed");
     }
 
-    /// Upload one audio file to iBroadcast. Returns the id of the new track.
-    pub async fn upload_audio(&self, path: &Path, filename: &str, file_path: &str) -> Result<i64> {
+    /// Upload one audio file to iBroadcast. `Accepted(None)` means iBroadcast
+    /// accepted the upload but did not name the new track. `MaybeArrived` means
+    /// the request failed after the file may have reached iBroadcast.
+    pub async fn upload_audio(&self, path: &Path, filename: &str, file_path: &str) -> Result<UploadAudioResult> {
         let url = self.cfg.upload_url.clone();
         let mut last_error: Option<anyhow::Error> = None;
         for attempt in 0..2 {
@@ -701,9 +703,7 @@ impl IBClient {
                 .part("file", reqwest::multipart::Part::bytes(data).file_name(filename.to_string()));
             let resp = match self.upload_http.post(&url).bearer_auth(&token).multipart(form).send().await {
                 Ok(resp) => resp,
-                Err(err) => {
-                    bail!("upload to iBroadcast failed: {err}. The file may still arrive; the next sync checks iBroadcast before uploading again.");
-                }
+                Err(err) => return Ok(UploadAudioResult::MaybeArrived(format!("upload to iBroadcast failed: {err}"))),
             };
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -716,13 +716,12 @@ impl IBClient {
                 bail!("iBroadcast refused the upload permission. Disconnect iBroadcast and connect it again to grant the upload scope.");
             }
             if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                bail!("iBroadcast upload failed with HTTP {status}; the file may still arrive. The next sync checks iBroadcast before uploading again.");
+                return Ok(UploadAudioResult::MaybeArrived(format!("iBroadcast upload failed with HTTP {status}")));
             }
             if status.is_success() && parsed.get("result") == Some(&Value::Bool(true)) {
-                if let Some(id) = parsed.get("message").and_then(|v| v.as_str()).and_then(parse_uploaded_id) {
-                    return Ok(id);
-                }
-                bail!("iBroadcast accepted the upload but did not name the new track. Check iBroadcast before the next sync.");
+                return Ok(UploadAudioResult::Accepted(
+                    parsed.get("message").and_then(|v| v.as_str()).and_then(parse_uploaded_id),
+                ));
             }
             let message = parsed
                 .get("message")
@@ -792,6 +791,16 @@ impl IBClient {
         }
         Err(last_error.unwrap_or_else(|| anyhow!("iBroadcast artwork upload authentication failed")))
     }
+}
+
+/// Result of one audio upload request.
+#[derive(Clone, Debug)]
+pub enum UploadAudioResult {
+    /// iBroadcast accepted the file. The id is None when the reply named no track.
+    Accepted(Option<i64>),
+    /// The request failed after the file may have reached iBroadcast (network
+    /// error, timeout, server error or rate limit). The file may still arrive.
+    MaybeArrived(String),
 }
 
 /// Read the new track id from an upload message like "path (123456) uploaded successfully".

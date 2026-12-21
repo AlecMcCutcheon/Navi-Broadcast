@@ -104,6 +104,15 @@ struct Fake {
     dwn_media: HashMap<String, Vec<u8>>,
     dwn_media_calls: Vec<String>,
     fail_next_metadata_update: bool,
+    // Upload confirmation tests: hide new uploads from library reads, or reply
+    // without an ID / with a wrong ID.
+    hide_new_upload_checks: usize,
+    hide_uploaded_matching: String,
+    hidden_uploads: HashMap<i64, usize>,
+    upload_no_id: bool,
+    upload_wrong_id: bool,
+    library_down: bool,
+    fail_library_after_upload: bool,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -178,10 +187,16 @@ fn encode_playlists(playlists: &HashMap<i64, FPlaylist>) -> Value {
 }
 
 fn fake_library(fake: &Fake) -> Value {
+    let visible: Vec<FTrack> = fake
+        .tracks
+        .iter()
+        .filter(|t| !fake.hidden_uploads.contains_key(&t.id))
+        .cloned()
+        .collect();
     json!({
         "result": true,
         "library": {
-            "tracks": encode_tracks(&fake.tracks),
+            "tracks": encode_tracks(&visible),
             "albums": encode_albums(&fake.albums),
             "artists": encode_artists(&fake.artists),
             "playlists": encode_playlists(&fake.playlists),
@@ -251,11 +266,20 @@ async fn fake_status(State(fake): State<FakeRef>, headers: HeaderMap) -> Respons
 }
 
 async fn fake_library_handler(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
-    let data = fake.lock().unwrap();
+    let mut data = fake.lock().unwrap();
     if !data.valid_tokens.contains(&header_token(&headers)) {
         return Json(json!({"result": false, "authenticated": false})).into_response();
     }
-    Json(fake_library(&data)).into_response()
+    if data.library_down {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "library unavailable"}))).into_response();
+    }
+    let body = fake_library(&data);
+    // Each hidden upload is left out of this many library reads, then shows up.
+    data.hidden_uploads.retain(|_, left| {
+        *left = left.saturating_sub(1);
+        *left > 0
+    });
+    Json(body).into_response()
 }
 
 async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -548,7 +572,22 @@ async fn fake_upload(State(fake): State<FakeRef>, headers: HeaderMap, request: a
         uploaded_time: "10:00:00".into(), trashed: false, size: bytes.len() as i64,
     });
     data.orig.insert(id, bytes);
-    Json(json!({"result": true, "message": format!("{shown_path} ({id}) uploaded successfully")})).into_response()
+    let hide_checks = data.hide_new_upload_checks;
+    if hide_checks > 0 && (data.hide_uploaded_matching.is_empty() || shown_path.contains(&data.hide_uploaded_matching)) {
+        data.hidden_uploads.insert(id, hide_checks);
+    }
+    if data.fail_library_after_upload {
+        data.fail_library_after_upload = false;
+        data.library_down = true;
+    }
+    let message = if data.upload_no_id {
+        format!("{shown_path} uploaded successfully")
+    } else if data.upload_wrong_id {
+        format!("{shown_path} ({}) uploaded successfully", id + 9000)
+    } else {
+        format!("{shown_path} ({id}) uploaded successfully")
+    };
+    Json(json!({"result": true, "message": message})).into_response()
 }
 
 async fn fake_artwork_upload(State(fake): State<FakeRef>, headers: HeaderMap, mut multipart: Multipart) -> Response {
@@ -794,6 +833,10 @@ struct Ctx {
 }
 
 async fn setup_ctx() -> Ctx {
+    setup_ctx_with(|_| {}).await
+}
+
+async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     let music_dir = tmp.path().join("music");
@@ -848,6 +891,10 @@ async fn setup_ctx() -> Ctx {
     cfg.library_ttl_seconds = 3600;
     cfg.downtify_confirm_attempts = 3;
     cfg.downtify_confirm_delay_ms = 20;
+    cfg.upload_confirm_timeout_ms = 150;
+    cfg.upload_confirm_interval_ms = 15;
+    cfg.pending_upload_retry_seconds = 3600;
+    tweak(&mut cfg);
 
     let state = AppState::build(cfg).unwrap();
     let app = web::build_router(state.clone());
@@ -2301,6 +2348,335 @@ async fn upload_missing_song_retries_tags_without_second_upload() {
     let sum = &lib_status["status"]["summary"];
     assert_eq!(sum["linked"], json!(4), "{sum}");
     assert_eq!(sum["only_downtify"], json!(0), "{sum}");
+}
+
+async fn seed_upload_base(ctx: &Ctx, cookie: &str) {
+    connect_ib(ctx, cookie).await;
+    // Existing iBroadcast songs are in the folder, so the folder check passes.
+    for (rel, freq) in [
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", 550.0),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.mp3", 660.0),
+    ] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+}
+
+fn base_dwn_tracks(extra: Vec<Value>) -> Vec<Value> {
+    let mut tracks = vec![
+        dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+        dwn_track("t2", "Second Artist/Second Album/Second Artist - Orig Song.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+        dwn_track("t3", "Low Artist/Low Album/Low Artist - Low Only Song.mp3", "Low Only Song", "Low Artist", "Low Album", 1.0),
+    ];
+    tracks.extend(extra);
+    tracks
+}
+
+#[tokio::test]
+async fn upload_missing_waits_for_delayed_ibroadcast_track() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album D/Shared Only - Delayed Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 415.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // The uploaded track is left out of the first two library reads.
+        f.hide_new_upload_checks = 2;
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track("t20", rel, "Delayed Song", "Shared Only", "Album D", 1.0)]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(1), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(report["report"]["remaining"], json!(0), "{report}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 1, "one upload: {:?}", f.upload_calls);
+        assert!(f.hidden_uploads.is_empty(), "the track showed up during the wait");
+    }
+    let row = ctx.state.store.get_sync_map("2001").expect("uploaded track mapped");
+    assert_eq!(row.downtify_id, "t20");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+}
+
+#[tokio::test]
+async fn upload_missing_finds_track_without_reply_id_or_with_wrong_id() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel1 = "Shared Only/Album N/Shared Only - No Id Song.wav";
+    let abs1 = ctx.music_dir.join(rel1);
+    std::fs::create_dir_all(abs1.parent().unwrap()).unwrap();
+    std::fs::write(&abs1, make_wav(1, 425.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // iBroadcast accepts the upload but the reply names no track ID.
+        f.upload_no_id = true;
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track("t30", rel1, "No Id Song", "Shared Only", "Album N", 1.0)]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["uploaded"], json!(1), "{first}");
+    assert_eq!(first["report"]["failed"], json!(0), "{first}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 1, "no second upload when the ID is missing: {:?}", f.upload_calls);
+        let t = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded track 2001");
+        assert_eq!(t.title, "No Id Song");
+        assert_eq!(t.genre, "Pop", "tags set on the track found by search");
+    }
+    let row = ctx.state.store.get_sync_map("2001").expect("track found by title, artist and length");
+    assert_eq!(row.downtify_id, "t30");
+    assert_eq!(row.relpath, rel1);
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+
+    // Second song: the reply names a wrong ID. The track is found by searching.
+    let rel2 = "Shared Only/Album W/Shared Only - Wrong Id Song.wav";
+    let abs2 = ctx.music_dir.join(rel2);
+    std::fs::create_dir_all(abs2.parent().unwrap()).unwrap();
+    std::fs::write(&abs2, make_wav(1, 435.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.upload_no_id = false;
+        f.upload_wrong_id = true;
+        f.dwn_tracks.push(dwn_track("t31", rel2, "Wrong Id Song", "Shared Only", "Album W", 1.0));
+    }
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {second}");
+    assert_eq!(second["report"]["uploaded"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 2, "no second upload when the ID is wrong: {:?}", f.upload_calls);
+        let t = f.tracks.iter().find(|t| t.id == 2002).expect("uploaded track 2002");
+        assert_eq!(t.title, "Wrong Id Song");
+        assert!(f.tracks.iter().all(|t| t.id == 101 || t.id == 102 || t.id == 103 || t.id == 2001 || t.id == 2002), "no extra track for the wrong ID");
+    }
+    let row2 = ctx
+        .state
+        .store
+        .all_sync_map()
+        .into_values()
+        .find(|r| r.downtify_id == "t31")
+        .expect("track found by search despite the wrong ID");
+    assert_eq!(row2.track_id, "2002");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+}
+
+#[tokio::test]
+async fn upload_missing_retries_upload_after_wait_and_finishes_pending_without_new_upload() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album H/Shared Only - Hidden Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 470.0)).unwrap();
+    let rel2 = "Shared Only/Album V/Shared Only - Visible Song.wav";
+    let abs2 = ctx.music_dir.join(rel2);
+    std::fs::create_dir_all(abs2.parent().unwrap()).unwrap();
+    std::fs::write(&abs2, make_wav(1, 475.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // The first song's uploads stay hidden from the library during the first run.
+        f.hide_new_upload_checks = 1_000_000;
+        f.hide_uploaded_matching = "Hidden Song".to_string();
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t40", rel, "Hidden Song", "Shared Only", "Album H", 1.0),
+            dwn_track("t41", rel2, "Visible Song", "Shared Only", "Album V", 1.0),
+        ]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    // First run: the hidden song is tried twice and fails; the next song still uploads.
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["result"], json!("completed with errors"), "{first}");
+    assert_eq!(first["report"]["uploaded"], json!(1), "{first}");
+    assert_eq!(first["report"]["failed"], json!(1), "{first}");
+    assert_eq!(first["report"]["remaining"], json!(1), "{first}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        // Hidden song: first upload (2001) and one retry (2002). Visible song: 2003.
+        assert_eq!(f.upload_calls.len(), 3, "two attempts for the hidden song and one for the next song: {:?}", f.upload_calls);
+        assert!(f.tracks.iter().any(|t| t.id == 2001) && f.tracks.iter().any(|t| t.id == 2002));
+        let visible = f.tracks.iter().find(|t| t.id == 2003).expect("visible song uploaded");
+        assert_eq!(visible.title, "Visible Song");
+    }
+    let visible_row = ctx.state.store.get_sync_map("2003").expect("the next song is mapped");
+    assert_eq!(visible_row.downtify_id, "t41");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some(), "pending entry kept for the next run");
+    assert!(ctx.state.store.get_sync_map("2001").is_none());
+    assert!(ctx.state.store.get_sync_map("2002").is_none());
+
+    // Only the newest upload shows up; the older copy is still hidden.
+    ctx.fake.lock().unwrap().hidden_uploads.remove(&2002);
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {second}");
+    assert_eq!(second["report"]["result"], json!("completed"), "{second}");
+    assert_eq!(second["report"]["uploaded"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    assert_eq!(second["report"]["remaining"], json!(0), "{second}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 3, "no new upload after the wait");
+    let row = ctx.state.store.get_sync_map("2002").expect("pending upload mapped with its saved id");
+    assert_eq!(row.downtify_id, "t40");
+    assert_eq!(row.relpath, rel);
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+    assert!(ctx.state.store.get_setting("upload_leftovers").is_some(), "the hidden older copy is kept for a later trash check");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let newest = f.tracks.iter().find(|t| t.id == 2002).expect("track 2002");
+        assert_eq!(newest.title, "Hidden Song");
+        assert_eq!(newest.genre, "Pop");
+        assert!(!newest.trashed);
+        let older = f.tracks.iter().find(|t| t.id == 2001).expect("track 2001");
+        assert!(!older.trashed);
+    }
+
+    // Later the older copy shows up: the next run moves it to the trash.
+    ctx.fake.lock().unwrap().hidden_uploads.clear();
+    let (status, third, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(third["report"]["result"], json!("nothing to upload"), "{third}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 3, "the late copy is trashed, not uploaded again");
+        let older = f.tracks.iter().find(|t| t.id == 2001).expect("track 2001");
+        assert!(older.trashed, "late extra upload copy is moved to the trash");
+        let newest = f.tracks.iter().find(|t| t.id == 2002).expect("track 2002");
+        assert!(!newest.trashed);
+    }
+    assert_eq!(ctx.state.store.get_setting("upload_leftovers"), None, "leftover list cleared after the trash");
+}
+
+#[tokio::test]
+async fn upload_keeps_pending_when_ibroadcast_library_is_unreadable() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album L/Shared Only - Unreadable Library Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 420.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // Library reads fail after the upload, so the new track cannot be checked.
+        f.fail_library_after_upload = true;
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track("t60", rel, "Unreadable Library Song", "Shared Only", "Album L", 1.0)]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["result"], json!("completed with errors"), "{first}");
+    assert_eq!(first["report"]["uploaded"], json!(0), "{first}");
+    assert_eq!(first["report"]["failed"], json!(1), "{first}");
+    assert_eq!(first["report"]["remaining"], json!(1), "{first}");
+    assert!(
+        first["report"]["errors"][0].as_str().unwrap_or("").contains("Could not read the iBroadcast library"),
+        "{first}"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no second upload while the library cannot be read");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some(), "pending entry kept");
+
+    // The library works again: the next run maps the saved upload without a new upload.
+    ctx.fake.lock().unwrap().library_down = false;
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {second}");
+    assert_eq!(second["report"]["uploaded"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no second upload after the library is readable again");
+    let row = ctx.state.store.get_sync_map("2001").expect("pending upload mapped");
+    assert_eq!(row.downtify_id, "t60");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+}
+
+#[tokio::test]
+async fn pending_upload_retried_automatically_by_scheduler() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.pending_upload_retry_seconds = 1;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album S/Shared Only - Scheduled Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 480.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.hide_new_upload_checks = 1_000_000;
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track("t50", rel, "Scheduled Song", "Shared Only", "Album S", 1.0)]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    let (status, recheck, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck: {recheck}");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"download_sync_enabled": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "enable download sync: {value}");
+
+    // A manual upload leaves a pending entry after both upload attempts time out.
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["failed"], json!(1), "{first}");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some());
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 2);
+    // The hidden tracks show up. No button press: the scheduler must retry.
+    ctx.fake.lock().unwrap().hidden_uploads.clear();
+    let mut mapped = None;
+    for _ in 0..160 {
+        if ctx.state.store.get_setting("pending_uploads").is_none() {
+            if let Some(row) = ctx.state.store.all_sync_map().into_values().find(|r| r.downtify_id == "t50") {
+                mapped = Some(row);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let row = mapped.expect("scheduler did not finish the pending upload by itself");
+    assert_eq!(row.relpath, rel);
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 2, "the pending upload finishes without a third upload");
+    // The retry ran as a sync triggered by the pending upload.
+    let mut saw_trigger = false;
+    for _ in 0..100 {
+        let st = get_status(&ctx, &cookie).await;
+        if st["sync"]["running"].as_bool() == Some(false) {
+            let logs = st["logs"].as_array().cloned().unwrap_or_default();
+            if logs.iter().any(|l| l.as_str().unwrap_or("").contains("Sync started (pending upload retry)")) {
+                saw_trigger = true;
+                break;
+            }
+            let _ = st;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_trigger, "the scheduler should log a pending upload retry sync");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 2);
+    assert_eq!(ctx.fake.lock().unwrap().tracks.iter().filter(|t| t.id == 2002).count(), 1);
 }
 
 // Same shape as the real Downtify API: it sends year as a string.
