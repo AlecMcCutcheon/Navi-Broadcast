@@ -41,6 +41,8 @@ pub struct SyncStatus {
     pub audio_replaced: usize,
     pub artwork_updated: usize,
     pub update_failed: usize,
+    pub uploaded_to_ibroadcast: usize,
+    pub upload_failed: usize,
     pub last_run: Option<String>,
     pub last_result: Option<String>,
     pub last_error: Option<String>,
@@ -187,6 +189,8 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         s.audio_replaced = 0;
         s.artwork_updated = 0;
         s.update_failed = 0;
+        s.uploaded_to_ibroadcast = 0;
+        s.upload_failed = 0;
         s.last_error = None;
         s.dry_run = dry;
     });
@@ -267,8 +271,8 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         s.skipped = plan.already_present;
     });
     state.sync.log(format!(
-        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder ({} duplicate(s) skipped)",
-        plan.total, plan.to_download, plan.already_present, plan.duplicates_skipped
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped
     ));
     register_existing_mappings(state, &lib, &plan, dry).await;
     // Attach Downtify IDs to rows that folder matching just registered.
@@ -278,6 +282,8 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     let update_plan = compute_update_plan(state, &lib, !dry).await;
     log_update_summary(state, &update_plan);
     if dry {
+        let upload_plan = compute_upload_plan(state, &dwn_snapshot);
+        log_upload_summary(state, &upload_plan);
         for item in plan.items.iter().filter(|i| i.action == "download").take(25) {
             state.sync.log(format!("Would download: {} - {} -> {}", item.artist, item.title, item.target));
         }
@@ -285,6 +291,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             state.sync.log(format!("... and {} more", plan.to_download - 25));
         }
         log_update_preview(state, &update_plan);
+        log_upload_preview(state, &upload_plan);
         // Preview which iBroadcast playlist folders the mirrored playlists would use.
         let _ = crate::folders::sync_folders(state, true, None).await;
         state.sync.update(|s| s.dry_run = true);
@@ -326,6 +333,35 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     if after.moved > 0 {
         state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", after.moved));
     }
+    // Upload Downtify songs that have no iBroadcast match yet, so both
+    // libraries hold the same songs. The snapshot now also lists files Downtify
+    // found during the download confirmations. Pending uploads finish first.
+    let has_pending_uploads = state.store.get_setting(K_PENDING_UPLOADS).is_some();
+    if two_way_enabled(state) && !stopped_for_dry {
+        let upload_plan = compute_upload_plan(state, &dwn_snapshot);
+        if upload_plan.only_downtify > 0 {
+            log_upload_summary(state, &upload_plan);
+        }
+        if upload_plan.only_downtify > 0 || has_pending_uploads {
+            state.sync.update(|s| s.phase = "uploading new Downtify songs to iBroadcast".to_string());
+            let upload_dry = dry_run_enabled(state);
+            let report = run_upload_phase(state, &dwn_snapshot, upload_dry).await;
+            if report.result == "dry-run" {
+                stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+            }
+            state.sync.update(|s| {
+                s.uploaded_to_ibroadcast = report.uploaded;
+                s.upload_failed = report.failed;
+            });
+            if let Some(err) = report.errors.last() {
+                last_error = Some(match last_error.take() {
+                    Some(prev) => format!("{prev}; {err}"),
+                    None => err.clone(),
+                });
+            }
+        }
+    }
     // File Downtify's mirrored playlists in iBroadcast playlist folders, one
     // folder per Downtify user. If What-if is on, this only previews.
     let folder_dry = dry_run_enabled(state);
@@ -356,12 +392,15 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         s.update_failed = counts.failed;
     });
     if let Some(err) = update_last_error {
-        last_error = Some(err);
+        last_error = Some(match last_error.take() {
+            Some(prev) => format!("{prev}; {err}"),
+            None => err,
+        });
     }
     let status = state.sync.status();
     let label = if stopped_for_dry {
         "dry-run"
-    } else if status.failed > 0 || status.update_failed > 0 {
+    } else if status.failed > 0 || status.update_failed > 0 || status.upload_failed > 0 {
         "completed with errors"
     } else {
         "completed"
@@ -381,6 +420,12 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     }
     if status.update_failed > 0 {
         summary.push_str(&format!(", {} change(s) failed", status.update_failed));
+    }
+    if status.uploaded_to_ibroadcast > 0 {
+        summary.push_str(&format!(", {} uploaded to iBroadcast", status.uploaded_to_ibroadcast));
+    }
+    if status.upload_failed > 0 {
+        summary.push_str(&format!(", {} upload(s) failed", status.upload_failed));
     }
     state.sync.log(summary);
     Ok((label.to_string(), last_error))
@@ -516,6 +561,8 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
         s.audio_replaced = 0;
         s.artwork_updated = 0;
         s.update_failed = 0;
+        s.uploaded_to_ibroadcast = 0;
+        s.upload_failed = 0;
         s.last_error = None;
         s.dry_run = false;
     });
@@ -584,8 +631,8 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
         s.skipped = plan.already_present;
     });
     state.sync.log(format!(
-        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder ({} duplicate(s) skipped)",
-        plan.total, plan.to_download, plan.already_present, plan.duplicates_skipped
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped
     ));
     register_existing_mappings(state, &lib, &plan, true).await;
     apply_downtify_map(state, &dwn_snapshot);
@@ -677,6 +724,8 @@ pub struct Plan {
     pub to_download: usize,
     pub already_present: usize,
     pub duplicates_skipped: usize,
+    /// iBroadcast songs already in Downtify's own slskd/ or ext/ folder.
+    pub in_downtify_folder: usize,
     pub items: Vec<PlanItem>,
 }
 
@@ -851,7 +900,13 @@ fn unique_target(target: &str, track_id: &str, taken: &HashSet<String>) -> Strin
     }
 }
 
-fn plan_from(state: &AppState, lib: &Library, downloads: &HashMap<String, DownloadRow>, index: &LocalIndex) -> Plan {
+fn plan_from(
+    state: &AppState,
+    lib: &Library,
+    downloads: &HashMap<String, DownloadRow>,
+    index: &LocalIndex,
+    downtify_storage: &HashMap<String, String>,
+) -> Plan {
     let mut taken: HashSet<String> = index.files.clone();
     for row in downloads.values() {
         taken.insert(row.relpath.clone());
@@ -907,6 +962,21 @@ fn plan_from(state: &AppState, lib: &Library, downloads: &HashMap<String, Downlo
             });
             continue;
         }
+        if let Some(dwn_file) = downtify_storage.get(&track_id) {
+            plan.in_downtify_folder += 1;
+            plan.items.push(PlanItem {
+                track_id,
+                title,
+                artist,
+                album,
+                duration,
+                target: dwn_file.clone(),
+                action: "skip".to_string(),
+                reason: "in_downtify_folder".to_string(),
+                matched_file: Some(dwn_file.clone()),
+            });
+            continue;
+        }
         let target = unique_target(&predicted, &track_id, &taken);
         taken.insert(target.clone());
         plan.to_download += 1;
@@ -926,10 +996,37 @@ fn plan_from(state: &AppState, lib: &Library, downloads: &HashMap<String, Downlo
 }
 
 /// Compute what a sync would do right now, without touching the music folder.
+/// Map rows linked to a current Downtify track whose file lives outside the
+/// shared music folder (slskd/ or ext/). The song is already in Downtify, so
+/// download sync must not fetch a second copy into the music folder.
+pub fn downtify_storage_tracks(state: &AppState) -> HashMap<String, String> {
+    let Some(snap) = crate::downtify::stored_snapshot(state) else {
+        return HashMap::new();
+    };
+    let mut outside: HashMap<String, String> = HashMap::new();
+    for t in &snap.tracks {
+        if !t.id.is_empty() && crate::downtify::is_outside_shared_folder(&t.file) {
+            outside.insert(t.id.clone(), crate::downtify::normalize_rel(&t.file));
+        }
+    }
+    if outside.is_empty() {
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
+    for row in state.store.all_sync_map().into_values() {
+        if let Some(file) = outside.get(&row.downtify_id) {
+            out.insert(row.track_id, file.clone());
+        }
+    }
+    out
+}
+
+/// Compute what a sync would do right now, without touching the music folder.
 pub async fn compute_plan(state: &Arc<AppState>, lib: &Arc<Library>) -> Plan {
     let downloads = state.store.all_downloads();
     let index = scan_local_index(state).await;
-    plan_from(state, lib, &downloads, &index)
+    let downtify_storage = downtify_storage_tracks(state);
+    plan_from(state, lib, &downloads, &index, &downtify_storage)
 }
 
 // -- Downloading -----------------------------------------------------------
@@ -1239,6 +1336,8 @@ pub struct UpdatePlan {
     pub scanned: usize,
     pub unchanged: usize,
     pub missing: usize,
+    /// Mapped songs whose file is in Downtify's own slskd/ or ext/ folder.
+    pub in_downtify_folder: usize,
     pub items: Vec<UpdateItem>,
 }
 
@@ -1930,11 +2029,12 @@ pub async fn recheck_libraries(state: &Arc<AppState>) -> Result<RecheckReport> {
         synced: s.synced,
         changed: s.changed,
         missing_file: s.missing_file,
+        downtify_storage: s.downtify_storage,
     };
     state.store.set_json(crate::setup::K_RECHECK, &report)?;
     state.log(format!(
-        "Recheck: {} in Downtify, {} in iBroadcast, {} linked, {} synced, {} changed, {} missing file(s), {} only in Downtify, {} only in iBroadcast ({} moved file(s))",
-        report.downtify_tracks, report.ibroadcast_tracks, report.linked, report.synced, report.changed, report.missing_file, report.only_downtify, report.only_ibroadcast, applied.moved + applied_after.moved
+        "Recheck: {} in Downtify, {} in iBroadcast, {} linked, {} synced, {} changed, {} missing file(s), {} in Downtify's slskd/ext folder (not shared), {} only in Downtify, {} only in iBroadcast ({} moved file(s))",
+        report.downtify_tracks, report.ibroadcast_tracks, report.linked, report.synced, report.changed, report.missing_file, report.downtify_storage, report.only_downtify, report.only_ibroadcast, applied.moved + applied_after.moved
     ));
     Ok(report)
 }
@@ -1949,6 +2049,15 @@ pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, pers
     let map = state.store.all_sync_map();
     let downloads = state.store.all_downloads();
     let music_dir = state.cfg.music_dir.clone();
+    let outside_ids: HashSet<String> = crate::downtify::stored_snapshot(state)
+        .map(|s| {
+            s.tracks
+                .iter()
+                .filter(|t| crate::downtify::is_outside_shared_folder(&t.file))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rows: Vec<SyncMapRow> = map.into_values().collect();
     rows.sort_by(|a, b| a.relpath.cmp(&b.relpath));
     for mut row in rows {
@@ -1969,7 +2078,11 @@ pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, pers
             }
         }
         let Ok(fs) = std::fs::metadata(&abs) else {
-            plan.missing += 1;
+            if !row.downtify_id.is_empty() && outside_ids.contains(&row.downtify_id) {
+                plan.in_downtify_folder += 1;
+            } else {
+                plan.missing += 1;
+            }
             continue;
         };
         if relpath != row.relpath {
@@ -2528,6 +2641,627 @@ async fn finish_replacement(
         if playlists.is_empty() { String::new() } else { format!("; {} playlist(s) updated", playlists.len()) }
     ));
     Ok(())
+}
+
+// -- Upload new Downtify songs to iBroadcast ---------------------------------
+
+const K_PENDING_UPLOADS: &str = "pending_uploads";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingUpload {
+    new_id: i64,
+    file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UploadItem {
+    pub downtify_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Downtify library path (relative to its music root).
+    pub file: String,
+    /// "shared" when the file is in Navi-Broadcast's music folder, or
+    /// "downtify" when it is read from Downtify's slskd/ext folder.
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UploadPlan {
+    pub enabled: bool,
+    pub only_downtify: usize,
+    pub in_shared_folder: usize,
+    pub from_downtify: usize,
+    pub unavailable: usize,
+    pub items: Vec<UploadItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct UploadReport {
+    /// completed, completed with errors, nothing to upload, dry-run or failed
+    pub result: String,
+    pub dry_run: bool,
+    pub only_downtify: usize,
+    pub uploadable: usize,
+    pub in_shared_folder: usize,
+    pub from_downtify: usize,
+    pub unavailable: usize,
+    pub uploaded: usize,
+    pub already_in_ibroadcast: usize,
+    pub failed: usize,
+    /// Uploadable Downtify songs that are still not linked to iBroadcast.
+    pub remaining: usize,
+    pub errors: Vec<String>,
+    pub message: String,
+}
+
+/// Downtify tracks that have no iBroadcast match yet, split by where their
+/// audio file can be read: the shared music folder, Downtify's own slskd/ext
+/// folders (through `GET /media/<path>`), or nowhere.
+pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadPlan {
+    let mut plan = UploadPlan { enabled: two_way_enabled(state), ..Default::default() };
+    // A Downtify ID in the map counts as linked, the same rule Library & sync
+    // status uses (a trashed iBroadcast copy shows there as "iBroadcast song gone").
+    let linked: HashSet<String> = state
+        .store
+        .all_sync_map()
+        .into_values()
+        .filter(|r| !r.downtify_id.is_empty())
+        .map(|r| r.downtify_id)
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for d in &snap.tracks {
+        if d.id.is_empty() || !seen.insert(d.id.as_str()) {
+            continue;
+        }
+        let file = crate::downtify::normalize_rel(&d.file);
+        if file.is_empty() || linked.contains(&d.id) {
+            continue;
+        }
+        plan.only_downtify += 1;
+        let source = if state.cfg.music_dir.join(&file).is_file() {
+            "shared"
+        } else if crate::downtify::is_outside_shared_folder(&file) {
+            "downtify"
+        } else {
+            plan.unavailable += 1;
+            continue;
+        };
+        if source == "shared" {
+            plan.in_shared_folder += 1;
+        } else {
+            plan.from_downtify += 1;
+        }
+        plan.items.push(UploadItem {
+            downtify_id: d.id.clone(),
+            title: d.title.clone(),
+            artist: d.artist.clone(),
+            album: d.album.clone(),
+            file,
+            source: source.to_string(),
+        });
+    }
+    plan
+}
+
+fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
+    if !plan.enabled || plan.only_downtify == 0 {
+        return;
+    }
+    state.sync.log(format!(
+        "Upload to iBroadcast: {} only in Downtify, {} ready to upload ({} in the shared folder, {} in Downtify's slskd/ext folder), {} without a readable file",
+        plan.only_downtify, plan.items.len(), plan.in_shared_folder, plan.from_downtify, plan.unavailable
+    ));
+}
+
+fn log_upload_preview(state: &Arc<AppState>, plan: &UploadPlan) {
+    if !plan.enabled {
+        return;
+    }
+    for item in plan.items.iter().take(25) {
+        state.sync.log(format!(
+            "Would upload to iBroadcast: {} - {} ({}{})",
+            item.artist,
+            item.title,
+            item.file,
+            if item.source == "downtify" { ", from Downtify's slskd/ext folder" } else { "" }
+        ));
+    }
+    if plan.items.len() > 25 {
+        state.sync.log(format!("... and {} more upload(s)", plan.items.len() - 25));
+    }
+}
+
+fn load_pending_uploads(state: &AppState) -> HashMap<String, PendingUpload> {
+    state.store.get_json(K_PENDING_UPLOADS).unwrap_or_default()
+}
+
+fn save_pending_uploads(state: &AppState, pending: &HashMap<String, PendingUpload>) {
+    if pending.is_empty() {
+        let _ = state.store.delete_setting(K_PENDING_UPLOADS);
+    } else {
+        let _ = state.store.set_json(K_PENDING_UPLOADS, pending);
+    }
+}
+
+/// A temporary file fetched from Downtify. Removed when dropped.
+struct TempSource {
+    path: PathBuf,
+}
+
+impl Drop for TempSource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn upload_temp_path(state: &AppState, downtify_id: &str, file: &str) -> PathBuf {
+    let safe_id: String = downtify_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let name = Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or("track");
+    state.cfg.data_dir.join("tmp").join(format!("upload-{safe_id}-{name}.nbpart"))
+}
+
+/// Path of the audio to upload: the shared music file, or a temporary copy
+/// fetched from Downtify for slskd/ and ext/ files.
+async fn upload_source_path(
+    state: &Arc<AppState>,
+    file: &str,
+    downtify_id: &str,
+) -> Result<(PathBuf, Option<TempSource>)> {
+    let shared = state.cfg.music_dir.join(file);
+    if shared.is_file() {
+        return Ok((shared, None));
+    }
+    if !crate::downtify::is_outside_shared_folder(file) {
+        bail!("file is not in the shared music folder: {file}");
+    }
+    let tmp = upload_temp_path(state, downtify_id, file);
+    let _ = tokio::fs::remove_file(&tmp).await;
+    // Guard first: a failed or interrupted fetch must not leave a .nbpart behind.
+    let guard = TempSource { path: tmp.clone() };
+    crate::downtify::download_media(state, file, &tmp).await?;
+    Ok((tmp, Some(guard)))
+}
+
+async fn read_upload_file(path: PathBuf, file: String) -> Option<LocalSnapshot> {
+    tokio::task::spawn_blocking(move || local_snapshot(&path, &file)).await.unwrap_or(None)
+}
+
+/// Local tags win; empty local fields fall back to Downtify's metadata.
+fn desired_upload_meta(local: &LocalSnapshot, d: &DwnTrack) -> TrackMeta {
+    let mut meta = local.meta.clone();
+    if meta.title.is_empty() {
+        meta.title = d.title.clone();
+    }
+    if meta.artist.is_empty() {
+        meta.artist = d.artist.clone();
+    }
+    if meta.album.is_empty() {
+        meta.album = d.album.clone();
+    }
+    if meta.album_artist.is_empty() {
+        meta.album_artist = d.album_artist.clone();
+    }
+    if meta.genre.is_empty() {
+        meta.genre = d.genre.clone();
+    }
+    if meta.year == 0 {
+        meta.year = d.year;
+    }
+    if meta.track == 0 {
+        meta.track = d.track_number;
+    }
+    meta
+}
+
+/// Set tags and cover on a newly uploaded iBroadcast track and save its map
+/// and download rows. The caller saved the pending upload before this runs, so
+/// a failure here is retried on the next upload run without uploading again.
+async fn finish_new_upload(
+    state: &Arc<AppState>,
+    d: &DwnTrack,
+    new_id: i64,
+    file: &str,
+    local: &LocalSnapshot,
+    resolver: &mut ArtistResolver,
+    artwork_cache: &mut HashMap<String, i64>,
+) -> Result<()> {
+    let fresh = state.library.snapshot();
+    let new_key = new_id.to_string();
+    let Some(new_track) = fresh.track(&new_key).cloned() else {
+        bail!("uploaded track {new_id} is not in the iBroadcast library yet; the next upload run finishes it without uploading again");
+    };
+    let desired = desired_upload_meta(local, d);
+    let remote = remote_meta_for(&fresh, &new_track);
+    let all_fields: Vec<String> = META_FIELDS.iter().map(|f| f.to_string()).collect();
+    apply_metadata_patch(state, resolver, new_id, &remote, &desired, &all_fields)
+        .await
+        .with_context(|| format!("could not set tags on uploaded track {new_id}; the next upload run finishes it without uploading again"))?;
+    if local.props.has_cover {
+        if let Err(err) = push_artwork(state, new_id, local, artwork_cache).await {
+            state.sync.log(format!("Uploaded {file} as track {new_id}, but could not set its cover: {err}"));
+        }
+    }
+    let quality = if crate::downtify::is_outside_shared_folder(file) && !state.cfg.music_dir.join(file).is_file() {
+        "downtify"
+    } else {
+        "existing"
+    };
+    state.store.set_download(&new_key, file, local.size, local.mtime, quality)?;
+    state.store.set_sync_map(&SyncMapRow {
+        track_id: new_key,
+        relpath: file.to_string(),
+        downtify_id: d.id.clone(),
+        audio_md5: local.md5.clone(),
+        file_size: local.size,
+        file_mtime: local.mtime,
+        props: local.props.clone(),
+        local_meta: local.meta.clone(),
+        remote,
+        updated_at: now_iso(),
+    })?;
+    let mut pending = load_pending_uploads(state);
+    if pending.remove(&d.id).is_some() {
+        save_pending_uploads(state, &pending);
+    }
+    state.sync.log(format!(
+        "Uploaded to iBroadcast: {} - {} -> track {new_id} ({file})",
+        if desired.artist.is_empty() { "unknown artist".to_string() } else { desired.artist.clone() },
+        if desired.title.is_empty() { file.to_string() } else { desired.title.clone() },
+    ));
+    Ok(())
+}
+
+enum UploadOne {
+    Uploaded,
+    AlreadyInIbroadcast,
+}
+
+/// Upload one Downtify-only song, or finish an upload that stopped halfway.
+async fn upload_one_downtify(
+    state: &Arc<AppState>,
+    d: &DwnTrack,
+    item: &UploadItem,
+    remote_md5s: &mut Option<HashSet<String>>,
+    resolver: &mut ArtistResolver,
+    artwork_cache: &mut HashMap<String, i64>,
+) -> Result<UploadOne, String> {
+    let pending = load_pending_uploads(state);
+    if let Some(p) = pending.get(&d.id).cloned() {
+        let (path, _tmp) = upload_source_path(state, &p.file, &d.id).await.map_err(|e| format!("{e:#}"))?;
+        let local = read_upload_file(path, p.file.clone())
+            .await
+            .ok_or_else(|| format!("file is no longer readable audio: {}", p.file))?;
+        if state.library.snapshot().track(&p.new_id.to_string()).is_none() {
+            state
+                .library
+                .refresh(&state.ib, true, 0)
+                .await
+                .map_err(|e| format!("iBroadcast library refresh failed: {e}"))?;
+            if state.library.snapshot().track(&p.new_id.to_string()).is_none() {
+                // The uploaded track was trashed or deleted in iBroadcast: forget
+                // the saved id so this run uploads the song again.
+                let mut pending = load_pending_uploads(state);
+                pending.remove(&d.id);
+                save_pending_uploads(state, &pending);
+                return Err(format!(
+                    "uploaded track {} is no longer in iBroadcast; uploading the song again",
+                    p.new_id
+                ));
+            }
+        }
+        finish_new_upload(state, d, p.new_id, &p.file, &local, resolver, artwork_cache)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        return Ok(UploadOne::Uploaded);
+    }
+    let (path, _tmp) = upload_source_path(state, &item.file, &d.id).await.map_err(|e| format!("{e:#}"))?;
+    let local = read_upload_file(path.clone(), item.file.clone())
+        .await
+        .ok_or_else(|| format!("file is not valid audio: {}", item.file))?;
+    if remote_md5s.is_none() {
+        match state.ib.remote_md5s().await {
+            Ok(set) => *remote_md5s = Some(set),
+            Err(err) => state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}")),
+        }
+    }
+    if let Some(set) = remote_md5s.as_ref() {
+        if set.contains(&local.md5.to_lowercase()) {
+            state.sync.log(format!(
+                "Already in iBroadcast with the same audio checksum, not uploaded again: {} - {} ({})",
+                item.artist, item.title, item.file
+            ));
+            return Ok(UploadOne::AlreadyInIbroadcast);
+        }
+    }
+    let filename = Path::new(&item.file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("track")
+        .to_string();
+    let new_id = state.ib.upload_audio(&path, &filename, &item.file).await.map_err(|e| format!("{e:#}"))?;
+    // Save the uploaded id first so a failure in tags, cover or the map never
+    // causes the same file to be uploaded twice.
+    let mut pending = load_pending_uploads(state);
+    pending.insert(d.id.clone(), PendingUpload { new_id, file: item.file.clone() });
+    save_pending_uploads(state, &pending);
+    state
+        .library
+        .refresh(&state.ib, true, 0)
+        .await
+        .map_err(|e| format!("uploaded track {new_id} but the iBroadcast library refresh failed: {e}"))?;
+    finish_new_upload(state, d, new_id, &item.file, &local, resolver, artwork_cache)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(UploadOne::Uploaded)
+}
+
+fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
+    let mut m = if dry {
+        format!(
+            "What-if preview: {} song(s) would be uploaded to iBroadcast ({} from the shared music folder, {} from Downtify's slskd/ext folder).",
+            r.uploadable, r.in_shared_folder, r.from_downtify
+        )
+    } else if r.uploaded > 0 {
+        format!("Uploaded {} song(s) to iBroadcast.", r.uploaded)
+    } else if r.failed > 0 {
+        "Upload failed for the songs below.".to_string()
+    } else if r.only_downtify == 0 {
+        "All Downtify songs are already in iBroadcast.".to_string()
+    } else {
+        format!("No songs uploaded: {} Downtify song(s) are still not in iBroadcast.", r.only_downtify)
+    };
+    if !dry {
+        if r.already_in_ibroadcast > 0 {
+            m.push_str(&format!(" {} already in iBroadcast (same audio).", r.already_in_ibroadcast));
+        }
+        if r.failed > 0 {
+            m.push_str(&format!(" {} failed.", r.failed));
+        }
+        if r.remaining > 0 {
+            m.push_str(&format!(" {} still only in Downtify.", r.remaining));
+        }
+    }
+    if r.unavailable > 0 {
+        m.push_str(&format!(" {} Downtify song(s) have no readable file.", r.unavailable));
+    }
+    m
+}
+
+/// Upload Downtify tracks that are not in iBroadcast yet. With `dry` true this
+/// only computes the plan (no files fetched, no uploads). Does not require the
+/// Repair & tag sync switch; callers use `plan.enabled` to decide for automatic
+/// sync runs. Pending uploads finish first (never upload the same file twice).
+pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool) -> UploadReport {
+    let mut report = UploadReport { dry_run: dry, ..Default::default() };
+    if !dry {
+        let pending = load_pending_uploads(state);
+        if !pending.is_empty() {
+            let mut resolver = ArtistResolver::new(&state.library.snapshot());
+            let mut artwork_cache: HashMap<String, i64> = HashMap::new();
+            let mut remote_md5s: Option<HashSet<String>> = None;
+            let mut resumed = 0usize;
+            let mut dropped: Vec<String> = Vec::new();
+            for (dwn_id, p) in pending {
+                let Some(d) = snap.tracks.iter().find(|t| t.id == dwn_id) else {
+                    state.sync.log(format!(
+                        "Pending upload track {} for Downtify {dwn_id} is no longer in Downtify; dropping the pending entry",
+                        p.new_id
+                    ));
+                    dropped.push(dwn_id);
+                    continue;
+                };
+                let source = if state.cfg.music_dir.join(&p.file).is_file() || !crate::downtify::is_outside_shared_folder(&p.file) {
+                    "shared"
+                } else {
+                    "downtify"
+                };
+                let item = UploadItem {
+                    downtify_id: dwn_id.clone(),
+                    title: d.title.clone(),
+                    artist: d.artist.clone(),
+                    album: d.album.clone(),
+                    file: p.file.clone(),
+                    source: source.to_string(),
+                };
+                match upload_one_downtify(state, d, &item, &mut remote_md5s, &mut resolver, &mut artwork_cache).await {
+                    Ok(_) => {
+                        resumed += 1;
+                        report.uploaded += 1;
+                    }
+                    Err(err) => {
+                        report.failed += 1;
+                        state.sync.log(format!("Could not finish earlier upload to iBroadcast for {}: {err}", p.file));
+                        if report.errors.len() < 20 {
+                            report.errors.push(err);
+                        }
+                    }
+                }
+            }
+            if !dropped.is_empty() {
+                let mut current = load_pending_uploads(state);
+                for id in &dropped {
+                    current.remove(id);
+                }
+                save_pending_uploads(state, &current);
+            }
+            if resumed > 0 {
+                state.sync.log(format!("Finished {resumed} earlier upload(s) to iBroadcast without uploading again"));
+                let _ = state.library.refresh(&state.ib, true, 0).await;
+                apply_downtify_map(state, snap);
+            }
+        }
+    }
+    let plan = compute_upload_plan(state, snap);
+    report.only_downtify = plan.only_downtify;
+    report.uploadable = plan.items.len();
+    report.in_shared_folder = plan.in_shared_folder;
+    report.from_downtify = plan.from_downtify;
+    report.unavailable = plan.unavailable;
+    if dry {
+        report.result = "dry-run".to_string();
+        report.remaining = plan.items.len();
+        report.message = upload_summary_message(&report, true);
+        return report;
+    }
+    if plan.items.is_empty() {
+        report.result = if report.failed > 0 {
+            "completed with errors".to_string()
+        } else if report.uploaded > 0 {
+            "completed".to_string()
+        } else {
+            "nothing to upload".to_string()
+        };
+        report.remaining = 0;
+        report.message = upload_summary_message(&report, false);
+        return report;
+    }
+    let lib = state.library.snapshot();
+    let mut resolver = ArtistResolver::new(&lib);
+    let mut artwork_cache: HashMap<String, i64> = HashMap::new();
+    let mut remote_md5s: Option<HashSet<String>> = None;
+    let mut stopped_for_dry = false;
+    for item in &plan.items {
+        if dry_run_enabled(state) {
+            stopped_for_dry = true;
+            state.sync.update(|s| s.dry_run = true);
+            state.sync.log("What-if mode turned on while upload was running: stopped uploading");
+            break;
+        }
+        state.sync.update(|s| s.phase = format!("uploading {} - {} to iBroadcast", item.artist, item.title));
+        let Some(d) = snap.tracks.iter().find(|t| t.id == item.downtify_id) else {
+            continue;
+        };
+        match upload_one_downtify(state, d, item, &mut remote_md5s, &mut resolver, &mut artwork_cache).await {
+            Ok(UploadOne::Uploaded) => report.uploaded += 1,
+            Ok(UploadOne::AlreadyInIbroadcast) => report.already_in_ibroadcast += 1,
+            Err(err) => {
+                report.failed += 1;
+                state.sync.log(format!("Failed to upload to iBroadcast: {} - {}: {err}", item.artist, item.title));
+                if report.errors.len() < 20 {
+                    report.errors.push(err);
+                }
+            }
+        }
+    }
+    if report.uploaded > 0 {
+        if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
+            state.sync.log(format!("Could not refresh the iBroadcast library after uploads: {err}"));
+        }
+        apply_downtify_map(state, snap);
+    }
+    let plan2 = compute_upload_plan(state, snap);
+    report.only_downtify = plan2.only_downtify;
+    report.uploadable = plan2.items.len();
+    report.remaining = plan2.items.len();
+    report.result = if stopped_for_dry {
+        "dry-run".to_string()
+    } else if report.failed > 0 {
+        "completed with errors".to_string()
+    } else {
+        "completed".to_string()
+    };
+    report.message = upload_summary_message(&report, false);
+    report
+}
+
+/// Upload Downtify songs that have no iBroadcast match yet. Needs checklist
+/// steps 1 to 3 (Downtify, iBroadcast, Scan & link). With What-if on it only
+/// previews. Returns Err when the button cannot start (not connected, not
+/// linked, or a sync is running); upload failures are inside the report.
+pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<UploadReport, String> {
+    if !crate::downtify::is_connected(state) {
+        return Err("Step 1: add the Downtify API details first.".to_string());
+    }
+    if !state.ib.connected() {
+        return Err("Step 2: connect your iBroadcast account first.".to_string());
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err("Step 3: run Scan & link before uploading missing songs.".to_string());
+    }
+    let _busy = acquire_busy(state).map_err(|e| e.to_string())?;
+    let dry = dry_run_enabled(state);
+    state.sync.update(|s| {
+        s.running = true;
+        s.queued = false;
+        s.phase = "starting".to_string();
+        s.processed = 0;
+        s.total = 0;
+        s.downloaded = 0;
+        s.skipped = 0;
+        s.failed = 0;
+        s.metadata_updated = 0;
+        s.audio_replaced = 0;
+        s.artwork_updated = 0;
+        s.update_failed = 0;
+        s.uploaded_to_ibroadcast = 0;
+        s.upload_failed = 0;
+        s.last_error = None;
+        s.dry_run = dry;
+    });
+    state.sync.log(format!(
+        "Upload missing songs to iBroadcast started{}",
+        if dry { ", what-if dry run" } else { "" }
+    ));
+    let outcome = upload_missing_inner(state, dry).await;
+    let (report, last_error) = match outcome {
+        Ok(report) => {
+            let last = report.errors.last().cloned();
+            (report, last)
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            state.sync.log(format!("Upload missing songs failed: {msg}"));
+            (
+                UploadReport {
+                    result: "failed".to_string(),
+                    dry_run: dry,
+                    errors: vec![msg.clone()],
+                    message: msg.clone(),
+                    ..Default::default()
+                },
+                Some(msg),
+            )
+        }
+    };
+    state.sync.update(|s| {
+        s.running = false;
+        s.phase = "idle".to_string();
+        s.last_run = Some(now_iso_ms());
+        s.last_result = Some(report.result.clone());
+        s.last_error = last_error;
+        s.uploaded_to_ibroadcast = report.uploaded;
+        s.upload_failed = report.failed;
+    });
+    drop(_busy);
+    if state.sync.pending.swap(false, Ordering::SeqCst) {
+        state.sync.notify.notify_one();
+    }
+    Ok(report)
+}
+
+async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<UploadReport> {
+    if !state.ib.connected() {
+        bail!("iBroadcast account is not connected");
+    }
+    state.sync.update(|s| s.phase = "refreshing library".to_string());
+    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.sync.update(|s| s.phase = "reading Downtify library".to_string());
+    let snap = crate::downtify::refresh_snapshot(state)
+        .await
+        .context("Downtify library could not be read")?;
+    let lib = state.library.snapshot();
+    backfill_sync_map(state, &lib).await;
+    let applied = apply_downtify_map(state, &snap);
+    if applied.moved > 0 {
+        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", applied.moved));
+    }
+    link_pass(state, &lib, &snap, !dry).await;
+    apply_downtify_map(state, &snap);
+    state.sync.update(|s| s.phase = "uploading to iBroadcast".to_string());
+    let report = run_upload_phase(state, &snap, dry).await;
+    state.sync.log(format!("Upload missing songs to iBroadcast finished: {}", report.message));
+    Ok(report)
 }
 
 async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOutcome {

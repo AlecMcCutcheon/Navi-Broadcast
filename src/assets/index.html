@@ -93,6 +93,13 @@
             <button id="recheck-btn" type="button" class="btn primary">Run sync check (recheck both libraries)</button>
             <span id="recheck-msg" class="muted small"></span>
           </div>
+          <div id="step-upload" class="step-body stack">
+            <div class="row wrap gap">
+              <button id="upload-missing-btn" type="button" class="btn primary">Upload missing songs to iBroadcast</button>
+              <span id="upload-missing-msg" class="muted small"></span>
+            </div>
+            <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on.</span>
+          </div>
           <div id="step-download" class="step-body stack">
             <label class="switch"><input id="download-sync-toggle" type="checkbox"><span class="slider"></span><span>Enable download sync from iBroadcast</span></label>
             <span id="download-sync-msg" class="muted small"></span>
@@ -176,9 +183,9 @@
         <article class="card" id="repair-card">
           <h2>Repair &amp; tag sync</h2>
           <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
-          <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Send repairs, tag edits and covers to iBroadcast</span></label>
+          <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Send repairs, tag edits, covers and new Downtify songs to iBroadcast</span></label>
           <p id="two-way-note" class="muted small"></p>
-          <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. Files that Downtify adds and that are not in iBroadcast are not uploaded.</p>
+          <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder).</p>
         </article>
       </div>
 
@@ -186,7 +193,7 @@
         <div class="card-head">
           <div>
             <h2>What-if preview</h2>
-            <p class="muted">See what a sync would download from iBroadcast, what repairs or tag edits it would send back, and what Downtify sends to mirror, without changing iBroadcast or downloading files while What-if mode is on.</p>
+            <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, and what Downtify sends to mirror, without changing iBroadcast or downloading files while What-if mode is on.</p>
           </div>
           <label class="switch"><input id="dry-run-toggle" type="checkbox"><span class="slider"></span><span>What-if mode (dry run)</span></label>
         </div>
@@ -204,6 +211,8 @@
         </div>
         <div class="subhead"><h3>Changes to send to iBroadcast</h3><span id="update-count" class="badge ok">0 changes</span></div>
         <div id="update-list" class="list"></div>
+        <div class="subhead"><h3>Would upload to iBroadcast</h3><span id="upload-count" class="badge ok">0 uploads</span></div>
+        <div id="upload-list" class="list"></div>
         <div class="subhead"><h3>Playlist mirror from Downtify</h3><button id="mirror-folders-btn" class="btn tiny" type="button">Sync playlist folders</button></div>
         <p class="muted small">Playlists Downtify creates or updates through the Subsonic API. Each playlist is filed in an iBroadcast playlist folder named after its Downtify owner (username). <span id="mirror-msg"></span></p>
         <div id="mirror-list" class="list"></div>
@@ -213,7 +222,7 @@
         <div class="card-head">
           <div>
             <h2>Library &amp; sync status</h2>
-            <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced?</p>
+            <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced? A file in Downtify's own slskd/ext folder is linked but not in the shared folder.</p>
           </div>
           <button id="library-refresh" class="btn tiny" type="button">Refresh status</button>
         </div>
@@ -225,6 +234,7 @@
             <option value="synced">Synced</option>
             <option value="changed">Local file changed (sync pending)</option>
             <option value="missing_file">Linked, file missing</option>
+            <option value="downtify_storage">Linked, file in Downtify's slskd/ext folder</option>
             <option value="only_downtify">Only in Downtify</option>
             <option value="only_ibroadcast">Only in iBroadcast</option>
             <option value="ibroadcast_missing">iBroadcast song gone</option>

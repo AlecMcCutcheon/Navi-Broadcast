@@ -8,9 +8,12 @@
 
 use crate::app::AppState;
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 pub const K_URL: &str = "downtify_url";
 pub const K_TOKEN: &str = "downtify_token";
@@ -94,6 +97,100 @@ pub fn normalize_rel(path: &str) -> String {
         }
     }
     s
+}
+
+/// Downtify library paths under `slskd/` (Soulseek files left in place) and
+/// `ext/` (extra music folders) live outside its shared downloads folder. It
+/// serves those only through `GET /media/<path>`, not from the shared folder.
+pub fn is_outside_shared_folder(path: &str) -> bool {
+    let rel = normalize_rel(path);
+    rel.starts_with("slskd/") || rel.starts_with("ext/")
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// URL for one Downtify library file: `GET /media/<path>`, with every path
+/// segment percent-encoded.
+pub fn media_url(base: &str, relpath: &str) -> String {
+    let encoded: Vec<String> = normalize_rel(relpath)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_encode_segment)
+        .collect();
+    format!("{}/media/{}", base.trim_end_matches('/'), encoded.join("/"))
+}
+
+/// Download one Downtify library file (including `slskd/` and `ext/` paths)
+/// to `dest`. Used to upload Downtify songs that live outside the shared music
+/// folder without copying them into it first.
+pub async fn download_media(state: &AppState, relpath: &str, dest: &Path) -> Result<u64> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Add the Downtify URL and login first.");
+    }
+    let base = saved_url(state);
+    let url = media_url(&base, relpath);
+    let mut req = state.http_stream.get(&url);
+    if let Some(t) = auth_token(state) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            bail!("Downtify refused the login while reading a library file. Reconnect Downtify.");
+        }
+        bail!("Downtify returned HTTP {status} for {relpath}");
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("create {}", dest.display()))?;
+    let mut stream = resp.bytes_stream();
+    let mut total = 0u64;
+    let mut failure: Option<anyhow::Error> = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => {
+                if let Err(err) = file.write_all(&chunk).await {
+                    failure = Some(err.into());
+                    break;
+                }
+                total += chunk.len() as u64;
+            }
+            Err(err) => {
+                failure = Some(anyhow::Error::new(err).context("read Downtify media stream"));
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        if let Err(err) = file.flush().await {
+            failure = Some(err.into());
+        }
+    }
+    drop(file);
+    if let Some(err) = failure {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(err);
+    }
+    if total == 0 {
+        let _ = tokio::fs::remove_file(dest).await;
+        bail!("Downtify returned an empty file for {relpath}");
+    }
+    Ok(total)
 }
 
 pub fn normalize_url(raw: &str) -> String {
@@ -565,6 +662,7 @@ pub fn disconnect(state: &AppState) {
         K_USER,
         K_SNAPSHOT,
         K_LAST_ERROR,
+        "pending_uploads",
         crate::folders::K_DIRECTORY,
         crate::folders::K_FOLDERS,
     ] {
@@ -607,6 +705,17 @@ mod tests {
         let ids: Vec<&str> = snap.tracks.iter().map(|t| t.id.as_str()).collect();
         assert!(ids.contains(&"t2") && ids.contains(&"t3") && !ids.contains(&"t1"), "{ids:?}");
         assert_eq!(snap.tracks.iter().find(|t| t.id == "t2").unwrap().file, "b (new).wav");
+    }
+
+    #[test]
+    fn media_url_encodes_each_path_segment() {
+        assert_eq!(
+            media_url("http://downtify:8000/", "/slskd/downloads/A & B/02 - It's Here.flac"),
+            "http://downtify:8000/media/slskd/downloads/A%20%26%20B/02%20-%20It%27s%20Here.flac"
+        );
+        assert!(is_outside_shared_folder("slskd/downloads/x.flac"));
+        assert!(is_outside_shared_folder("ext/abc/x.mp3"));
+        assert!(!is_outside_shared_folder("Artist/Album/x.mp3"));
     }
 
     #[test]

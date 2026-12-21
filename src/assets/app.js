@@ -22,6 +22,7 @@
     recheckBusy: false,
     downBusy: false,
     nextBusy: false,
+    uploadBusy: false,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -264,6 +265,8 @@
     if (sync.audio_replaced) bits.push(`${sync.audio_replaced} audio replaced`);
     if (sync.artwork_updated) bits.push(`${sync.artwork_updated} cover updated`);
     if (sync.update_failed) bits.push(`${sync.update_failed} change(s) failed`);
+    if (sync.uploaded_to_ibroadcast) bits.push(`${sync.uploaded_to_ibroadcast} uploaded to iBroadcast`);
+    if (sync.upload_failed) bits.push(`${sync.upload_failed} upload(s) failed`);
     if (sync.last_run) bits.push(fmtTime(sync.last_run));
     if (sync.last_error) bits.push(`Error: ${sync.last_error}`);
     $("sync-last").textContent = bits.length ? bits.join(" · ") : "No sync has run yet.";
@@ -277,14 +280,14 @@
     const dry = !!sync.dry_run;
     if (!state.dryBusy) $("dry-run-toggle").checked = dry;
     $("dry-run-note").textContent = dry
-      ? "What-if mode is ON: Sync now only lists what it would download and which repair, tag or cover changes it would send. Downtify stream requests are blocked, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
-      : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes to iBroadcast, and Downtify playlist syncs change iBroadcast playlists for real. The previews below are read-only in both modes.";
+      ? "What-if mode is ON: Sync now only lists what it would download, which repair, tag or cover changes and new Downtify songs it would send to iBroadcast. Downtify stream requests and uploads are blocked, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
+      : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes and new Downtify uploads to iBroadcast, and Downtify playlist syncs change iBroadcast playlists for real. The previews below are read-only in both modes.";
     // Repair/tag sync toggle
     const twoWay = sync.two_way_sync !== false;
     if (!state.twoWayBusy) $("two-way-toggle").checked = twoWay;
     $("two-way-note").textContent = twoWay
-      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs. What-if mode lists them without sending."
-      : "Repair & tag sync is OFF: local repairs and tag edits stay local. Downloads from iBroadcast still continue.";
+      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, and new Downtify songs are uploaded. What-if mode lists them without sending."
+      : "Repair & tag sync is OFF: local repairs and tag edits stay local, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works.";
     // Setup checklist and status view gating
     $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
     $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
@@ -356,6 +359,16 @@
     const linked = both && !!setup.link;
     $("recheck-btn").disabled = !linked || state.recheckBusy;
     $("recheck-btn").title = linked ? "" : "Run Scan & link first.";
+    const uploadRunning = !!(data && data.sync && data.sync.running);
+    const uploadDry = !!(data && data.sync && data.sync.dry_run);
+    $("upload-missing-btn").disabled = !linked || state.uploadBusy || uploadRunning;
+    $("upload-missing-btn").title = !linked
+      ? "Finish checklist steps 1 to 3 first."
+      : (uploadRunning
+        ? "Wait for the current sync to finish."
+        : (uploadDry
+          ? "What-if is on: this only previews the upload list."
+          : "Upload Downtify songs that have no iBroadcast match yet."));
     const canEnable = !!setup.ready_to_enable_download;
     const enabled = !!setup.download_sync_enabled;
     const toggle = $("download-sync-toggle");
@@ -403,7 +416,9 @@
       ["Synced", sum.synced ?? 0],
       ["Changed locally", sum.changed ?? 0],
       ["Missing file", sum.missing_file ?? 0],
+      ["In Downtify's slskd/ext folder (linked)", sum.downtify_storage ?? 0],
       ["Only in Downtify", sum.only_downtify ?? 0],
+      ["Only in Downtify (shared / slskd-ext / no file)", `${sum.only_downtify_shared ?? 0} / ${sum.only_downtify_outside ?? 0} / ${sum.only_downtify_missing_file ?? 0}`],
       ["Only in iBroadcast", sum.only_ibroadcast ?? 0],
     ];
     if (sum.ibroadcast_missing) chips.push(["iBroadcast song gone", sum.ibroadcast_missing]);
@@ -421,7 +436,7 @@
     $("library-count").textContent = items.length
       ? `Showing ${shown.length} of ${items.length} song(s).` + (items.length > shown.length ? " Use search or the filter to narrow the list." : "")
       : "No songs match this view.";
-    const tagClass = (status) => status === "synced" ? "skip"
+    const tagClass = (status) => (status === "synced" || status === "downtify_storage") ? "skip"
       : (status === "changed" || status === "missing_file" || status === "ibroadcast_missing") ? "warn" : "new";
     $("library-list").innerHTML = shown.length ? shown.map((it) => `
       <div class="item">
@@ -625,6 +640,7 @@
         connected: false,
         plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, items: [] },
         updates: { enabled: false, scanned: 0, unchanged: 0, missing: 0, items: [] },
+        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, items: [] },
         mirror_events: (state.status && state.status.mirror && state.status.mirror.events) || [],
       });
       return;
@@ -647,6 +663,7 @@
       ["Total in iBroadcast", plan.total ?? 0],
       ["Would download", plan.to_download ?? toDownload.length],
       ["Already in folder", plan.already_present ?? skipped.length],
+      ["In Downtify's own folder", plan.in_downtify_folder ?? 0],
       ["Duplicates skipped", plan.duplicates_skipped ?? 0],
     ];
     $("plan-summary").innerHTML = chips.map(([label, value]) =>
@@ -674,10 +691,12 @@
       sk.innerHTML = `<div class="empty">No songs are skipped yet.</div>`;
     } else {
       sk.innerHTML = skipped.slice(0, 400).map((item) => {
-        const tag = item.reason === "already_in_folder" ? "in folder" : "downloaded";
+        const tag = item.reason === "already_in_folder" ? "in folder" : (item.reason === "in_downtify_folder" ? "Downtify folder" : "downloaded");
         const sub = item.reason === "already_in_folder"
           ? `Matches existing file: ${item.matched_file || item.target}`
-          : `Already downloaded: ${item.target}`;
+          : (item.reason === "in_downtify_folder"
+            ? `Already in Downtify's slskd/ext folder: ${item.target}`
+            : `Already downloaded: ${item.target}`);
         return `
         <div class="item">
           <div class="item-main">
@@ -712,6 +731,28 @@
           <span class="item-tag new">${esc(tag)}</span>
         </div>`;
       }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
+    }
+
+    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, items: [] };
+    const uploadItems = uploads.items || [];
+    $("upload-count").textContent = `${uploadItems.length} upload${uploadItems.length === 1 ? "" : "s"}`;
+    const upl = $("upload-list");
+    if (!uploads.enabled) {
+      upl.innerHTML = `<div class="empty">Repair &amp; tag sync is off, so full sync does not upload new Downtify songs. The Upload missing songs button in the checklist still uploads them when you press it.</div>`;
+    } else if (!uploadItems.length) {
+      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}</div>`;
+    } else {
+      upl.innerHTML = uploadItems.slice(0, 200).map((item) => {
+        const src = item.source === "downtify" ? "from Downtify's slskd/ext folder" : "from the shared music folder";
+        return `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">${esc(item.artist)} — ${esc(item.title)}</div>
+            <div class="item-sub">${esc(item.file)} · ${esc(src)}</div>
+          </div>
+          <span class="item-tag new">new</span>
+        </div>`;
+      }).join("") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
     }
 
     const ml = $("mirror-list");
@@ -812,7 +853,7 @@
     try {
       const data = await api("/api/library/recheck", { method: "POST" });
       const r = data.report || {};
-      $("recheck-msg").textContent = `Checked: ${r.downtify_tracks} in Downtify, ${r.ibroadcast_tracks} in iBroadcast, ${r.linked} linked, ${r.synced} synced.`;
+      $("recheck-msg").textContent = `Checked: ${r.downtify_tracks} in Downtify, ${r.ibroadcast_tracks} in iBroadcast, ${r.linked} linked, ${r.synced} synced, ${r.downtify_storage} in Downtify's slskd/ext folder (not shared), ${r.only_downtify} only in Downtify.`;
       state.recheckBusy = false;
       await refreshStatus();
       await refreshLibrary();
@@ -857,6 +898,27 @@
       $("mirror-msg").textContent = err.message;
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  $("upload-missing-btn").addEventListener("click", async () => {
+    if (state.uploadBusy) return;
+    state.uploadBusy = true;
+    $("upload-missing-btn").disabled = true;
+    $("upload-missing-msg").textContent = "Uploading missing songs to iBroadcast…";
+    try {
+      const data = await api("/api/library/upload-missing", { method: "POST" });
+      const r = data.report || {};
+      let msg = r.message || r.result || "Done.";
+      if (r.errors && r.errors.length) msg += ` First error: ${r.errors[0]}`;
+      $("upload-missing-msg").textContent = msg;
+    } catch (err) {
+      $("upload-missing-msg").textContent = err.message;
+    } finally {
+      state.uploadBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
     }
   });
 

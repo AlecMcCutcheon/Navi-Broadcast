@@ -2,7 +2,8 @@ use crate::app::AppState;
 use crate::store::Store;
 use crate::subsonic;
 use crate::sync::{
-    self, compute_plan, compute_update_plan, dry_run_enabled, effective_quality, trigger_sync, two_way_enabled,
+    self, compute_plan, compute_update_plan, compute_upload_plan, dry_run_enabled, effective_quality, trigger_sync,
+    two_way_enabled,
 };
 use crate::util::{
     constant_time_eq, hash_password, now_iso, random_api_key, random_setup_token, ts_iso, verify_password,
@@ -72,6 +73,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/downtify/disconnect", post(api_downtify_disconnect))
         .route("/api/library/scan-link", post(api_library_scan_link))
         .route("/api/library/recheck", post(api_library_recheck))
+        .route("/api/library/upload-missing", post(api_library_upload_missing))
         .route("/api/library/status", get(api_library_status))
         .route("/api/sync/now", post(api_sync_now))
         .route("/api/sync/next", post(api_sync_next))
@@ -421,6 +423,8 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "audio_replaced": sync_status.audio_replaced,
             "artwork_updated": sync_status.artwork_updated,
             "update_failed": sync_status.update_failed,
+            "uploaded_to_ibroadcast": sync_status.uploaded_to_ibroadcast,
+            "upload_failed": sync_status.upload_failed,
             "two_way_sync": two_way_enabled(&state),
             "download_sync_enabled": crate::setup::download_sync_enabled(&state),
             "last_run": sync_status.last_run,
@@ -577,6 +581,24 @@ async fn api_library_status(State(state): State<Arc<AppState>>, headers: HeaderM
     })))
 }
 
+/// Upload Downtify songs that have no iBroadcast match yet. Needs checklist
+/// steps 1 to 3; works with What-if as a preview; refused while a sync runs.
+async fn api_library_upload_missing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    match sync::upload_missing_to_ibroadcast(&state).await {
+        Ok(report) => {
+            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+            Ok(Json(json!({
+                "ok": ok,
+                "report": report,
+                "status": crate::setup::library_status(&state),
+                "setup": crate::setup::setup_info(&state)
+            })))
+        }
+        Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
+    }
+}
+
 async fn api_sync_now(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     if !state.ib.connected() {
@@ -634,9 +656,9 @@ async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Js
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
         if was_dry && !dry {
             let _ = state.store.delete_setting("preview_playlists");
-            state.log("What-if dry run turned off: downloads, playlist syncs and repair/tag sends now change iBroadcast for real");
+            state.log("What-if dry run turned off: downloads, uploads, playlist syncs and repair/tag sends now change iBroadcast for real");
         } else if !was_dry && dry {
-            state.log("What-if dry run turned on: downloads, playlist syncs and repair/tag sends are previews only");
+            state.log("What-if dry run turned on: downloads, uploads, playlist syncs and repair/tag sends are previews only");
         }
     }
     if let Some(two_way) = body.get("two_way_sync").and_then(|v| v.as_bool()) {
@@ -675,6 +697,10 @@ async fn api_preview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         sync::prepare_mappings(&state, &lib, &plan).await;
     }
     let updates = compute_update_plan(&state, &lib, false).await;
+    let uploads = match crate::downtify::stored_snapshot(&state) {
+        Some(snap) => compute_upload_plan(&state, &snap),
+        None => sync::UploadPlan::default(),
+    };
     let events = state.store.recent_mirror_events(40);
     Ok(Json(json!({
         "dry_run": dry_run_enabled(&state),
@@ -682,6 +708,7 @@ async fn api_preview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         "connected": state.ib.connected(),
         "plan": plan,
         "updates": updates,
+        "uploads": uploads,
         "mirror_events": events
     })))
 }

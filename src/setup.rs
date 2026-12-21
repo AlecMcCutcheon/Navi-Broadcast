@@ -59,6 +59,7 @@ pub struct LinkReport {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RecheckReport {
     pub at: String,
     pub downtify_tracks: usize,
@@ -69,6 +70,8 @@ pub struct RecheckReport {
     pub synced: usize,
     pub changed: usize,
     pub missing_file: usize,
+    /// Linked songs whose file is in Downtify's slskd/ or ext/ folder, not the shared folder.
+    pub downtify_storage: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -80,7 +83,15 @@ pub struct StatusSummary {
     pub synced: usize,
     pub changed: usize,
     pub missing_file: usize,
+    /// Linked songs whose file is in Downtify's slskd/ or ext/ folder, not the shared folder.
+    pub downtify_storage: usize,
     pub only_downtify: usize,
+    /// Only in Downtify, with the file in the shared music folder (can be uploaded).
+    pub only_downtify_shared: usize,
+    /// Only in Downtify, in its slskd/ or ext/ folder (read from Downtify to upload).
+    pub only_downtify_outside: usize,
+    /// Only in Downtify, with no file in the shared folder and not in slskd/ext.
+    pub only_downtify_missing_file: usize,
     pub only_ibroadcast: usize,
     pub ibroadcast_missing: usize,
 }
@@ -322,6 +333,8 @@ pub fn invalidate_connection(state: &AppState, clear_download_switch: bool) {
     let _ = state.store.delete_setting(K_LINK);
     let _ = state.store.delete_setting(K_RECHECK);
     let _ = state.store.delete_setting(K_FOLDER);
+    // A new connection means new Downtify IDs and possibly another iBroadcast account.
+    let _ = state.store.delete_setting("pending_uploads");
     if clear_download_switch {
         let _ = state.store.set_setting(K_DOWNLOAD_SYNC, "false");
     }
@@ -335,6 +348,44 @@ pub fn recheck_report(state: &AppState) -> Option<RecheckReport> {
     state.store.get_json::<RecheckReport>(K_RECHECK)
 }
 
+/// Counts for the Downtify snapshot used by the checklist text:
+/// (linked in the map, only in Downtify, of which in the shared folder, in
+/// Downtify's slskd/ext folder, and with no readable file).
+fn current_link_breakdown(state: &AppState, snap: &downtify::DwnSnapshot) -> (usize, usize, usize, usize, usize) {
+    // Same rule as Library & sync status: any map row with this Downtify ID counts as linked.
+    let map = state.store.all_sync_map();
+    let linked_ids: HashSet<&str> = map
+        .values()
+        .filter(|r| !r.downtify_id.is_empty())
+        .map(|r| r.downtify_id.as_str())
+        .collect();
+    let mut linked = 0usize;
+    let mut only = 0usize;
+    let mut shared = 0usize;
+    let mut outside = 0usize;
+    let mut missing = 0usize;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for t in &snap.tracks {
+        if !seen.insert(t.id.as_str()) {
+            continue;
+        }
+        if linked_ids.contains(t.id.as_str()) {
+            linked += 1;
+            continue;
+        }
+        only += 1;
+        let file = crate::downtify::normalize_rel(&t.file);
+        if !file.is_empty() && state.cfg.music_dir.join(&file).is_file() {
+            shared += 1;
+        } else if crate::downtify::is_outside_shared_folder(&file) {
+            outside += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    (linked, only, shared, outside, missing)
+}
+
 pub fn setup_info(state: &AppState) -> Value {
     let dwn_connected = downtify::is_connected(state);
     let ib_connected = state.ib.connected();
@@ -342,6 +393,7 @@ pub fn setup_info(state: &AppState) -> Value {
     let url = downtify::saved_url(state);
     let link = link_report(state);
     let recheck = recheck_report(state);
+    let link_counts = snapshot.as_ref().map(|s| current_link_breakdown(state, s));
     let folder = folder_check(state);
     let folder_ok = folder.as_ref().map(|f| f.ok).unwrap_or(false);
     let link_done = dwn_connected && ib_connected && link.is_some() && folder_ok;
@@ -361,10 +413,34 @@ pub fn setup_info(state: &AppState) -> Value {
         },
     };
     let recheck_detail = match &recheck {
-        Some(r) if recheck_done => format!(
-            "Checked both libraries: {} in Downtify, {} in iBroadcast, {} linked, {} synced, {} changed, {} missing file(s).",
-            r.downtify_tracks, r.ibroadcast_tracks, r.linked, r.synced, r.changed, r.missing_file
-        ),
+        Some(r) if recheck_done => {
+            let mut detail = format!(
+                "Checked both libraries: {} in Downtify, {} in iBroadcast, {} linked, {} synced, {} changed, {} missing file(s), {} in Downtify's slskd/ext folder (not shared).",
+                r.downtify_tracks, r.ibroadcast_tracks, r.linked, r.synced, r.changed, r.missing_file, r.downtify_storage
+            );
+            if r.only_downtify > 0 {
+                if let Some((_, only, shared, outside, missing)) = link_counts {
+                    let count = if only > 0 { only } else { r.only_downtify };
+                    let mut parts = Vec::new();
+                    if shared > 0 {
+                        parts.push(format!("{shared} in the shared folder"));
+                    }
+                    if outside > 0 {
+                        parts.push(format!("{outside} in Downtify's slskd/ext folder"));
+                    }
+                    if missing > 0 {
+                        parts.push(format!("{missing} with no readable file"));
+                    }
+                    if !parts.is_empty() {
+                        detail.push_str(&format!(
+                            " {count} only in Downtify ({}). Upload them to iBroadcast with the button below.",
+                            parts.join(", ")
+                        ));
+                    }
+                }
+            }
+            detail
+        }
         _ => "Run a check of both libraries, then look at the song status list.".to_string(),
     };
     let step5_detail = if step5_done {
@@ -454,7 +530,7 @@ pub fn setup_info(state: &AppState) -> Value {
             "tracks": snapshot.as_ref().map(|s| s.tracks.len()).unwrap_or(0),
             "last_fetch": snapshot.as_ref().map(|s| s.fetched_at.clone()),
             "last_error": downtify::last_error(state),
-            "linked": state.store.count_linked_downtify(),
+            "linked": link_counts.map(|c| c.0).unwrap_or_else(|| state.store.count_linked_downtify()),
         }
     })
 }
@@ -464,7 +540,8 @@ fn status_text(status: &str) -> &'static str {
         "synced" => "Synced",
         "changed" => "Local file changed - sync pending",
         "missing_file" => "Linked, but the file is not in the shared folder",
-        "only_downtify" => "Only in Downtify - no iBroadcast match",
+        "downtify_storage" => "Linked - file is in Downtify's slskd/ext folder, not the shared music folder",
+        "only_downtify" => "Only in Downtify - no iBroadcast match yet",
         "only_ibroadcast" => "Only in iBroadcast - not in Downtify",
         "ibroadcast_missing" => "Linked, but the iBroadcast song is gone",
         _ => "Unknown",
@@ -503,6 +580,7 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
                 let rel = if row.relpath.is_empty() { d.file.clone() } else { row.relpath.clone() };
                 let abs = music_dir.join(&rel);
                 let (status, synced) = match std::fs::metadata(&abs) {
+                    Err(_) if crate::downtify::is_outside_shared_folder(&d.file) => ("downtify_storage", false),
                     Err(_) => ("missing_file", false),
                     Ok(meta) => {
                         let size = meta.len() as i64;
@@ -626,8 +704,25 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
                 summary.linked += 1;
                 summary.missing_file += 1;
             }
-            "ibroadcast_missing" => summary.ibroadcast_missing += 1,
-            "only_downtify" => summary.only_downtify += 1,
+            "downtify_storage" => {
+                summary.linked += 1;
+                summary.downtify_storage += 1;
+            }
+            "ibroadcast_missing" => {
+                summary.linked += 1;
+                summary.ibroadcast_missing += 1;
+            }
+            "only_downtify" => {
+                summary.only_downtify += 1;
+                let file = crate::downtify::normalize_rel(&item.downtify_file);
+                if !file.is_empty() && music_dir.join(&file).is_file() {
+                    summary.only_downtify_shared += 1;
+                } else if crate::downtify::is_outside_shared_folder(&file) {
+                    summary.only_downtify_outside += 1;
+                } else {
+                    summary.only_downtify_missing_file += 1;
+                }
+            }
             "only_ibroadcast" => summary.only_ibroadcast += 1,
             _ => {}
         }

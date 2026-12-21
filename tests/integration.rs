@@ -100,6 +100,10 @@ struct Fake {
     dwn_pending: Vec<Value>,
     dwn_events: Vec<String>,
     music_dir: Option<std::path::PathBuf>,
+    // Downtify GET /media/<path> files (slskd/ and ext/ paths) and call log.
+    dwn_media: HashMap<String, Vec<u8>>,
+    dwn_media_calls: Vec<String>,
+    fail_next_metadata_update: bool,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -343,6 +347,10 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
             Json(json!({"result": true})).into_response()
         }
         "update_track" => {
+            if data.fail_next_metadata_update {
+                data.fail_next_metadata_update = false;
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "temporary update failure"}))).into_response();
+            }
             if let Some(rows) = body.get("tracks").and_then(|v| v.as_array()) {
                 for row in rows {
                     let Some(fid) = row.get("file_id").and_then(|v| v.as_i64()) else { continue };
@@ -696,6 +704,20 @@ async fn fake_dwn_usernames(State(fake): State<FakeRef>, headers: HeaderMap) -> 
     }
 }
 
+async fn fake_dwn_media(State(fake): State<FakeRef>, headers: HeaderMap, AxPath(rest): AxPath<String>) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let key = rest.trim_start_matches('/').to_string();
+    let mut f = fake.lock().unwrap();
+    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
+    }
+    f.dwn_media_calls.push(key.clone());
+    match f.dwn_media.get(&key).cloned() {
+        Some(bytes) => (StatusCode::OK, [("content-type", "audio/wav")], bytes).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
+    }
+}
+
 async fn fake_dwn_playlists(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let f = fake.lock().unwrap();
@@ -712,6 +734,7 @@ fn fake_router(fake: FakeRef) -> Router {
         .route("/downtify/api/users", get(fake_dwn_users))
         .route("/downtify/api/v1/usernames", get(fake_dwn_usernames))
         .route("/downtify/api/v1/playlists", get(fake_dwn_playlists))
+        .route("/downtify/media/{*rest}", get(fake_dwn_media))
         .route("/oauth/device/code", get(fake_device_code))
         .route("/oauth/token", post(fake_token))
         .route("/api/status", post(fake_status))
@@ -1160,6 +1183,18 @@ async fn full_sync_preview_and_downtify_flow() {
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
     assert_eq!(st["sync"]["skipped"], json!(1));
+    // Downtify lists the folder's unmatched local song, so the sync uploads it to iBroadcast.
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "sync: {st}");
+    let row2001 = ctx.state.store.get_sync_map("2001").expect("uploaded track mapped");
+    assert_eq!(row2001.relpath, "Local Artist/Local Album/Local Artist - Local Song.wav");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded track 2001");
+        assert_eq!(t.title, "Local Song");
+        assert_eq!(f.artists.get(&t.artist_id).map(String::as_str), Some("Local Artist"));
+        assert_eq!(f.albums.get(&t.album_id).unwrap().name, "Local Album");
+        assert_eq!(t.genre, "Pop");
+    }
     let files = list_files(&ctx.music_dir);
     assert_eq!(files.len(), 4, "files: {files:?}");
     assert!(files.contains(&"Second Artist/Second Album/Second Artist - Orig Song.wav".to_string()), "{files:?}");
@@ -1208,7 +1243,7 @@ async fn full_sync_preview_and_downtify_flow() {
     // to its file, so it counts as already downloaded.
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
     assert_eq!(preview["plan"]["to_download"], json!(0), "preview after sync: {preview}");
-    assert_eq!(preview["plan"]["already_present"], json!(3));
+    assert_eq!(preview["plan"]["already_present"], json!(4), "including the uploaded Local Song: {preview}");
     assert_eq!(preview["plan"]["duplicates_skipped"], json!(0));
     assert!(ctx.state.store.get_sync_map("101").is_some(), "folder duplicate is mapped for repair/tag sync");
 
@@ -1216,8 +1251,10 @@ async fn full_sync_preview_and_downtify_flow() {
     let calls_before = ctx.fake.lock().unwrap().stream_calls.len();
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(0));
-    assert_eq!(st["sync"]["skipped"], json!(3));
+    assert_eq!(st["sync"]["skipped"], json!(4));
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(0), "no upload on the second sync: {st}");
     assert_eq!(ctx.fake.lock().unwrap().stream_calls.len(), calls_before, "no streams fetched on second sync");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no second upload on the second sync");
     assert_eq!(list_files(&ctx.music_dir).len(), 4);
 
     // --- Downtify / Subsonic compatibility ---
@@ -1233,7 +1270,12 @@ async fn full_sync_preview_and_downtify_flow() {
     let uri = subsonic_uri("search3", "admin", "supersecret1", &[("query", ""), ("songCount", "500"), ("songOffset", "0"), ("artistCount", "0"), ("albumCount", "0")]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
     let songs = sub_body(&value)["searchResult3"]["song"].as_array().unwrap().clone();
-    assert_eq!(songs.len(), 3, "songs: {songs:?}");
+    assert_eq!(songs.len(), 4, "the uploaded Downtify song is listed too: {songs:?}");
+    let s2001 = songs.iter().find(|s| s["id"] == "2001").expect("uploaded song in Subsonic list");
+    assert_eq!(s2001["title"], json!("Local Song"));
+    assert_eq!(s2001["artist"], json!("Local Artist"));
+    assert_eq!(s2001["album"], json!("Local Album"));
+    assert_eq!(s2001["path"], json!("/Local Artist/Local Album/Local Artist - Local Song.wav"));
     let s102 = songs.iter().find(|s| s["id"] == "102").unwrap();
     assert_eq!(s102["title"], json!("Orig Song"));
     assert_eq!(s102["artist"], json!("Second Artist"));
@@ -1292,7 +1334,7 @@ async fn full_sync_preview_and_downtify_flow() {
     let uri = subsonic_uri("getAlbumList2", "admin", "supersecret1", &[("type", "frequent"), ("size", "10")]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
     let albums = sub_body(&value)["albumList2"]["album"].as_array().unwrap().clone();
-    assert_eq!(albums.len(), 3);
+    assert_eq!(albums.len(), 4, "albums: {albums:?}");
     assert_eq!(albums[0]["name"], json!("First Album"), "most played album first: {albums:?}");
     let uri = subsonic_uri("getAlbum", "admin", "supersecret1", &[("id", "1")]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
@@ -1300,7 +1342,9 @@ async fn full_sync_preview_and_downtify_flow() {
     let uri = subsonic_uri("getArtists", "admin", "supersecret1", &[]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
     let indexes = sub_body(&value)["artists"]["index"].as_array().unwrap().clone();
-    assert_eq!(indexes.len(), 3, "one index letter per artist: {indexes:?}");
+    assert_eq!(indexes.len(), 3, "one index letter per artist name letter: {indexes:?}");
+    let l_index = indexes.iter().find(|i| i["name"] == "L").expect("L index");
+    assert_eq!(l_index["artist"].as_array().unwrap().len(), 2, "Local Artist and Low Artist share L: {indexes:?}");
     let uri = subsonic_uri("getArtist", "admin", "supersecret1", &[("id", "2")]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
     assert_eq!(sub_body(&value)["artist"]["album"].as_array().unwrap().len(), 1);
@@ -1696,13 +1740,19 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     // First real sync downloads 2 songs and maps the duplicate + the downloads.
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    // Downtify also lists the folder's Local Song, which is not in iBroadcast, so sync uploads it.
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "sync: {st}");
+    assert_eq!(ctx.state.store.get_sync_map("2001").expect("uploaded track mapped").relpath, "Local Artist/Local Album/Local Artist - Local Song.wav");
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
     assert_eq!(preview["updates"]["enabled"], json!(true));
-    assert_eq!(preview["updates"]["scanned"], json!(3), "preview: {preview}");
+    assert_eq!(preview["updates"]["scanned"], json!(4), "preview: {preview}");
     assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0);
     assert!(ctx.state.store.get_sync_map("101").is_some(), "existing folder duplicate must be mapped");
     assert!(ctx.state.store.get_sync_map("102").is_some());
     assert!(ctx.state.store.get_sync_map("103").is_some());
+
+    // Calls made by the first sync's new-song upload must not count as preview writes.
+    let api_calls_before = ctx.fake.lock().unwrap().api_calls.len();
 
     // --- Tag edit on the mapped duplicate (track 101, as Downtify/DJ tools do) ---
     let dup_path = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
@@ -1722,7 +1772,7 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     for want in ["title", "genre", "year", "album"] {
         assert!(fields.contains(&want), "fields: {fields:?}");
     }
-    assert!(ctx.fake.lock().unwrap().api_calls.iter().all(|m| m != "update_track"), "preview must not write");
+    assert!(ctx.fake.lock().unwrap().api_calls[api_calls_before..].iter().all(|m| m != "update_track"), "preview must not write");
 
     // What-if mode lists the change and sends nothing.
     let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
@@ -1732,9 +1782,9 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     {
         let f = ctx.fake.lock().unwrap();
         assert!(
-            f.api_calls.iter().all(|m| m != "update_track" && m != "update_album"),
+            f.api_calls[api_calls_before..].iter().all(|m| m != "update_track" && m != "update_album"),
             "what-if must not send metadata: {:?}",
-            f.api_calls
+            &f.api_calls[api_calls_before..]
         );
         assert_eq!(f.tracks.iter().find(|t| t.id == 101).unwrap().title, "Server Song");
     }
@@ -1799,8 +1849,8 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     {
         let f = ctx.fake.lock().unwrap();
         let t = f.tracks.iter().find(|t| t.id == 102).unwrap();
-        assert_eq!(t.artist_id, 51);
-        assert_eq!(f.artists.get(&51).map(|s| s.as_str()), Some("Brand New Artist"));
+        assert_eq!(t.artist_id, 52, "51 is the Local Artist created by the earlier upload");
+        assert_eq!(f.artists.get(&52).map(|s| s.as_str()), Some("Brand New Artist"));
         assert_eq!(f.albums.get(&2).unwrap().artist_id, 2, "album artist must stay unchanged");
         assert!(f.api_calls.iter().any(|m| m == "create_artist"));
     }
@@ -1825,15 +1875,15 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     assert_eq!(st["sync"]["audio_replaced"], json!(0));
     {
         let f = ctx.fake.lock().unwrap();
-        assert_eq!(f.upload_calls.len(), 1, "one upload happened");
-        let new_track = f.tracks.iter().find(|t| t.id == 2001).expect("new uploaded track");
+        assert_eq!(f.upload_calls.len(), 2, "the Local Song upload and one replacement upload");
+        let new_track = f.tracks.iter().find(|t| t.id == 2002).expect("new uploaded track");
         assert!(!new_track.trashed);
         assert_eq!(new_track.title, "Orig Song");
         assert_eq!(new_track.genre, "Pop", "old tags are carried over when the local file has none");
         assert_eq!(new_track.year, 2021);
         assert_eq!(new_track.track, 2);
         assert_eq!(f.albums.get(&new_track.album_id).unwrap().name, "Second Album");
-        assert_eq!(f.orig.get(&2001), Some(&upgraded), "uploaded bytes kept");
+        assert_eq!(f.orig.get(&2002), Some(&upgraded), "uploaded bytes kept");
         assert!(!f.tracks.iter().find(|t| t.id == 102).unwrap().trashed, "old track still active");
         assert_eq!(f.playlists.get(&501).unwrap().tracks, vec![101, 102, 103], "playlist unchanged so far");
     }
@@ -1845,31 +1895,31 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     assert_eq!(st["sync"]["update_failed"], json!(0));
     {
         let f = ctx.fake.lock().unwrap();
-        assert_eq!(f.upload_calls.len(), 1, "no second upload");
+        assert_eq!(f.upload_calls.len(), 2, "no second upload");
         assert!(f.tracks.iter().find(|t| t.id == 102).unwrap().trashed, "old track moved to trash");
         let pl = f.playlists.get(&501).expect("playlist");
-        assert_eq!(pl.tracks, vec![101, 2001, 103], "playlist moved to the new track id");
+        assert_eq!(pl.tracks, vec![101, 2002, 103], "playlist moved to the new track id");
     }
     assert!(ctx.state.store.get_setting("pending_replacements").is_none(), "pending replacement cleared");
     let map = ctx.state.store.all_sync_map();
     assert!(!map.contains_key("102"));
-    assert!(map.contains_key("2001"));
+    assert!(map.contains_key("2002"));
     assert!(ctx.state.store.all_downloads().get("102").is_none());
     assert_eq!(
-        ctx.state.store.all_downloads().get("2001").unwrap().relpath,
+        ctx.state.store.all_downloads().get("2002").unwrap().relpath,
         "Second Artist/Second Album/Second Artist - Orig Song.wav"
     );
-    assert_eq!(ctx.state.store.get_track_alias("102"), Some("2001".to_string()));
+    assert_eq!(ctx.state.store.get_track_alias("102"), Some("2002".to_string()));
 
     // Old ids from Downtify still work: getSong and stream follow the alias.
     let uri = subsonic_uri("getSong", "admin", "supersecret1", &[("id", "102")]);
     let (_, value, _) = json_call(&ctx.app, "GET", &uri, None, &[]).await;
-    assert_eq!(sub_body(&value)["song"]["id"], json!("2001"), "alias getSong: {value}");
+    assert_eq!(sub_body(&value)["song"]["id"], json!("2002"), "alias getSong: {value}");
     let uri = subsonic_uri("stream", "admin", "supersecret1", &[("id", "102")]);
     let (status, _, hdrs) = call(&ctx.app, "GET", &uri, None, None, &[]).await;
     assert_eq!(status, StatusCode::FOUND);
     let location = hdrs.get("location").unwrap().to_str().unwrap().to_string();
-    assert!(location.contains("/2001?"), "stream should use the new track: {location}");
+    assert!(location.contains("/2002?"), "stream should use the new track: {location}");
     let fetched = reqwest::get(&location).await.unwrap().bytes().await.unwrap();
     assert_eq!(fetched.as_ref(), upgraded.as_slice(), "stream serves the upgraded audio");
     // Old ids in new Downtify playlist writes resolve to the new track id.
@@ -1877,7 +1927,7 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     let (_, value, _) = call(&ctx.app, "POST", &uri, Some("songId=102".into()), Some("application/x-www-form-urlencoded"), &[]).await;
     let value: Value = serde_json::from_slice(&value).unwrap();
     let pid: i64 = sub_body(&value)["playlist"]["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(ctx.fake.lock().unwrap().playlists.get(&pid).unwrap().tracks, vec![2001]);
+    assert_eq!(ctx.fake.lock().unwrap().playlists.get(&pid).unwrap().tracks, vec![2002]);
 
     // A following sync has nothing left to send.
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
@@ -1886,7 +1936,7 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     assert_eq!(st["sync"]["metadata_updated"], json!(0));
     assert_eq!(st["sync"]["audio_replaced"], json!(0));
     assert_eq!(st["sync"]["artwork_updated"], json!(0));
-    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no second upload");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 2, "no second upload");
 
     // --- Turn repair/tag sync off: local edits stay local ---
     let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"two_way_sync": false})), &ch).await;
@@ -1902,7 +1952,355 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["metadata_updated"], json!(0));
     assert_eq!(ctx.fake.lock().unwrap().api_calls.len(), calls_before, "two-way off must not call iBroadcast write modes");
-    assert_eq!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 2001).unwrap().title, "Orig Song");
+    assert_eq!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 2002).unwrap().title, "Orig Song");
+}
+
+#[tokio::test]
+async fn upload_missing_songs_to_ibroadcast_from_shared_and_downtify_folder() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+
+    // The two songs that download sync will fetch later are already in the folder,
+    // so the folder check passes and no stream download is needed here.
+    let ib_dup_files = [
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", make_wav(1, 550.0)),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.mp3", make_wav(1, 660.0)),
+    ];
+    for (rel, bytes) in &ib_dup_files {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, bytes).unwrap();
+    }
+    // Four Downtify-only songs: one in the shared folder, one in slskd/ (read
+    // from Downtify /media), one in ext/ (also /media), one with no file at all.
+    let shared_rel = "Shared Only/Album S/Shared Only - Shared Song.wav";
+    let shared_bytes = make_wav(1, 400.0);
+    let shared_abs = ctx.music_dir.join(shared_rel);
+    std::fs::create_dir_all(shared_abs.parent().unwrap()).unwrap();
+    std::fs::write(&shared_abs, &shared_bytes).unwrap();
+    let slskd_rel = "slskd/downloads/Outsider/Outsider - Slskd Song.wav";
+    let slskd_bytes = make_wav(1, 500.0);
+    let ext_rel = "ext/abc123/Outsider - Ext Song.wav";
+    let ext_bytes = make_wav(1, 520.0);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_media.insert(slskd_rel.to_string(), slskd_bytes.clone());
+        f.dwn_media.insert(ext_rel.to_string(), ext_bytes.clone());
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("t2", "Second Artist/Second Album/Second Artist - Orig Song.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track("t3", "Low Artist/Low Album/Low Artist - Low Only Song.mp3", "Low Only Song", "Low Artist", "Low Album", 1.0),
+            dwn_track("t8", shared_rel, "Shared Song", "Shared Only", "Album S", 1.0),
+            dwn_track("t9", slskd_rel, "Slskd Song", "Outsider", "Slskd Album", 1.0),
+            dwn_track("t10", ext_rel, "Ext Song", "Outsider", "Ext Album", 1.0),
+            dwn_track("t11", "Elsewhere/Nowhere/Elsewhere - Gone.wav", "Gone", "Elsewhere", "Nowhere", 1.0),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+
+    // The upload button needs checklist step 3 (Scan & link).
+    let (status, error, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::CONFLICT, "upload before scan-link must fail: {error}");
+    assert!(error["error"].as_str().unwrap().contains("Scan & link"), "{error}");
+
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    assert_eq!(scan["report"]["linked"], json!(3), "{scan}");
+    assert_eq!(scan["report"]["only_downtify"], json!(4), "{scan}");
+
+    // Library status splits Only in Downtify by where the file is.
+    let (status, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let sum = &lib_status["status"]["summary"];
+    assert_eq!(sum["only_downtify"], json!(4), "{sum}");
+    assert_eq!(sum["only_downtify_shared"], json!(1), "{sum}");
+    assert_eq!(sum["only_downtify_outside"], json!(2), "{sum}");
+    assert_eq!(sum["only_downtify_missing_file"], json!(1), "{sum}");
+    // Step 4 (recheck) shows the breakdown of songs that are only in Downtify.
+    let (status, recheck, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck: {recheck}");
+    assert_eq!(recheck["report"]["only_downtify"], json!(4), "{recheck}");
+    assert_eq!(recheck["report"]["downtify_storage"], json!(0), "{recheck}");
+    let st = get_status(&ctx, &cookie).await;
+    let detail = st["setup"]["steps"][3]["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("4 only in Downtify (1 in the shared folder, 2 in Downtify's slskd/ext folder, 1 with no readable file)"), "recheck detail: {detail}");
+    assert!(detail.contains("Upload them to iBroadcast"), "recheck detail: {detail}");
+
+    // What-if: preview lists the uploads and fetches or uploads nothing.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let up = &preview["uploads"];
+    assert_eq!(up["enabled"], json!(true), "{up}");
+    assert_eq!(up["only_downtify"], json!(4), "{up}");
+    assert_eq!(up["in_shared_folder"], json!(1), "{up}");
+    assert_eq!(up["from_downtify"], json!(2), "{up}");
+    assert_eq!(up["unavailable"], json!(1), "{up}");
+    let items = up["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{up}");
+    assert_eq!(items[0]["source"], json!("shared"), "{up}");
+    assert_eq!(items[1]["source"], json!("downtify"), "{up}");
+    assert_eq!(items[1]["file"], json!(slskd_rel), "{up}");
+    assert_eq!(items[2]["file"], json!(ext_rel), "{up}");
+    let (status, dry_report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "what-if upload: {dry_report}");
+    assert_eq!(dry_report["report"]["result"], json!("dry-run"), "{dry_report}");
+    assert_eq!(dry_report["report"]["uploadable"], json!(3), "{dry_report}");
+    assert_eq!(dry_report["report"]["uploaded"], json!(0), "{dry_report}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.upload_calls.is_empty(), "what-if must not upload: {:?}", f.upload_calls);
+        assert!(f.dwn_media_calls.is_empty(), "what-if must not fetch Downtify files: {:?}", f.dwn_media_calls);
+        assert_eq!(f.tracks.len(), 3, "what-if must not add iBroadcast tracks");
+    }
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Real upload: shared file read locally, slskd/ and ext/ files read from Downtify /media.
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["ok"], json!(true), "{report}");
+    let rep = &report["report"];
+    assert_eq!(rep["result"], json!("completed"), "{rep}");
+    assert_eq!(rep["dry_run"], json!(false), "{rep}");
+    assert_eq!(rep["uploaded"], json!(3), "{rep}");
+    assert_eq!(rep["failed"], json!(0), "{rep}");
+    assert_eq!(rep["unavailable"], json!(1), "{rep}");
+    assert_eq!(rep["only_downtify"], json!(1), "{rep}");
+    assert_eq!(rep["remaining"], json!(0), "{rep}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 3, "uploads: {:?}", f.upload_calls);
+        assert_eq!(f.dwn_media_calls, vec![slskd_rel.to_string(), ext_rel.to_string()], "only slskd/ext files are read from Downtify");
+        assert_eq!(f.orig.get(&2001), Some(&shared_bytes), "shared file uploaded from the music folder");
+        assert_eq!(f.orig.get(&2002), Some(&slskd_bytes), "slskd file uploaded from Downtify media");
+        assert_eq!(f.orig.get(&2003), Some(&ext_bytes), "ext file uploaded from Downtify media");
+        let t2 = f.tracks.iter().find(|t| t.id == 2002).expect("uploaded track 2002");
+        assert_eq!(t2.title, "Slskd Song");
+        assert_eq!(f.artists.get(&t2.artist_id).map(String::as_str), Some("Outsider"));
+        assert_eq!(f.albums.get(&t2.album_id).unwrap().name, "Slskd Album");
+        assert_eq!(t2.genre, "Pop");
+        assert_eq!(t2.year, 2020);
+        assert_eq!(t2.track, 1);
+        let t3 = f.tracks.iter().find(|t| t.id == 2003).expect("uploaded track 2003");
+        assert_eq!(t3.title, "Ext Song");
+        assert_eq!(f.albums.get(&t3.album_id).unwrap().name, "Ext Album");
+    }
+    for (tid, dwn_id, rel, quality) in [
+        ("2001", "t8", shared_rel, "existing"),
+        ("2002", "t9", slskd_rel, "downtify"),
+        ("2003", "t10", ext_rel, "downtify"),
+    ] {
+        let row = ctx.state.store.get_sync_map(tid).unwrap_or_else(|| panic!("missing map row {tid}"));
+        assert_eq!(row.downtify_id, dwn_id, "map row {tid}");
+        assert_eq!(row.relpath, rel, "map row {tid}");
+        let dl = ctx.state.store.all_downloads().get(tid).cloned().unwrap_or_else(|| panic!("missing download row {tid}"));
+        assert_eq!(dl.relpath, rel, "download row {tid}");
+        assert_eq!(dl.quality, quality, "download row {tid}");
+    }
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "pending upload cleared");
+    let tmp_files: Vec<String> = std::fs::read_dir(ctx.state.cfg.data_dir.join("tmp"))
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    assert!(tmp_files.is_empty(), "temporary Downtify downloads must be removed: {tmp_files:?}");
+    assert!(!ctx.music_dir.join(slskd_rel).exists(), "slskd file must not be copied into the shared folder");
+    assert!(!ctx.music_dir.join(ext_rel).exists(), "ext file must not be copied into the shared folder");
+
+    // Status after upload: the slskd/ and ext/ uploads show as linked, not missing.
+    let (_, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
+    let sum = &lib_status["status"]["summary"];
+    assert_eq!(sum["linked"], json!(6), "{sum}");
+    assert_eq!(sum["synced"], json!(4), "{sum}");
+    assert_eq!(sum["missing_file"], json!(0), "{sum}");
+    assert_eq!(sum["downtify_storage"], json!(2), "{sum}");
+    assert_eq!(sum["only_downtify"], json!(1), "{sum}");
+    assert_eq!(sum["only_downtify_outside"], json!(0), "{sum}");
+    assert_eq!(sum["only_downtify_missing_file"], json!(1), "{sum}");
+    let items = lib_status["status"]["items"].as_array().unwrap();
+    let by_ib = |id: &str| items.iter().find(|i| i["ibroadcast_id"] == id).unwrap_or_else(|| panic!("missing status item {id}"));
+    assert_eq!(by_ib("2001")["status"], json!("synced"));
+    assert_eq!(by_ib("2002")["status"], json!("downtify_storage"));
+    assert!(by_ib("2002")["status_text"].as_str().unwrap().contains("slskd/ext"), "{}", by_ib("2002"));
+    assert_eq!(by_ib("2003")["status"], json!("downtify_storage"));
+
+    // A second upload run has nothing to upload.
+    let (status, again, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["report"]["result"], json!("nothing to upload"), "{again}");
+    assert_eq!(again["report"]["uploaded"], json!(0), "{again}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 3, "no second upload");
+
+    // Same audio already in iBroadcast (same checksum as track 101) is not uploaded again.
+    let copy_rel = "Shared Only/Album S/Shared Only - Copy Song.wav";
+    let copy_abs = ctx.music_dir.join(copy_rel);
+    std::fs::write(&copy_abs, make_wav(2, 440.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.push(dwn_track("t12", copy_rel, "Copy Song", "Shared Only", "Album S", 2.0));
+    }
+    let (status, copy_report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{copy_report}");
+    assert_eq!(copy_report["report"]["result"], json!("completed"), "{copy_report}");
+    assert_eq!(copy_report["report"]["uploaded"], json!(0), "{copy_report}");
+    assert_eq!(copy_report["report"]["already_in_ibroadcast"], json!(1), "{copy_report}");
+    assert_eq!(copy_report["report"]["failed"], json!(0), "{copy_report}");
+    assert_eq!(copy_report["report"]["remaining"], json!(1), "{copy_report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 3, "checksum match must not upload again");
+
+    // Step 4 again (now 2 linked songs are in Downtify's own folder), then turn download sync on.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck: {value}");
+    assert_eq!(value["report"]["linked"], json!(6), "recheck report: {value}");
+    assert_eq!(value["report"]["downtify_storage"], json!(2), "recheck report: {value}");
+    assert_eq!(value["report"]["synced"], json!(4), "recheck report: {value}");
+    assert_eq!(value["report"]["missing_file"], json!(0), "recheck report: {value}");
+    assert_eq!(value["report"]["only_downtify"], json!(2), "{value}");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"download_sync_enabled": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "enable download sync: {value}");
+
+    // Download plan and update plan skip the slskd/ext rows (already in Downtify's own folder).
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["plan"]["to_download"], json!(0), "{preview}");
+    assert_eq!(preview["plan"]["in_downtify_folder"], json!(2), "{preview}");
+    let plan_items = preview["plan"]["items"].as_array().unwrap();
+    for tid in ["2002", "2003"] {
+        let it = plan_items.iter().find(|i| i["track_id"] == tid).unwrap_or_else(|| panic!("missing plan item {tid}: {plan_items:?}"));
+        assert_eq!(it["action"], json!("skip"), "{it}");
+        assert_eq!(it["reason"], json!("in_downtify_folder"), "{it}");
+    }
+    assert_eq!(preview["updates"]["in_downtify_folder"], json!(2), "{preview}");
+    assert_eq!(preview["updates"]["missing"], json!(0), "{preview}");
+
+    // With Repair & tag sync off, a full sync does not upload the new Downtify song.
+    let off_rel = "Shared Only/Album S/Shared Only - Off Song.wav";
+    let off_abs = ctx.music_dir.join(off_rel);
+    std::fs::write(&off_abs, make_wav(1, 610.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.push(dwn_track("t13", off_rel, "Off Song", "Shared Only", "Album S", 1.0));
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"two_way_sync": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "sync: {st}");
+    assert_eq!(st["sync"]["skipped"], json!(4), "four songs already in the folder: {st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(0), "sync: {st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 3, "two-way off: sync must not upload: {:?}", f.upload_calls);
+        assert!(f.stream_calls.is_empty(), "nothing to download: {:?}", f.stream_calls);
+        assert_eq!(f.tracks.len(), 6, "no new iBroadcast track from sync");
+    }
+    assert!(ctx.state.store.get_sync_map("2004").is_none(), "no map row for the unsynced upload");
+    assert!(!ctx.music_dir.join(slskd_rel).exists(), "download sync must not copy slskd files into /music");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["uploads"]["enabled"], json!(false), "two-way off: {preview}");
+
+    // The upload button still works when Repair & tag sync is off.
+    let (status, off_report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{off_report}");
+    assert_eq!(off_report["report"]["result"], json!("completed"), "{off_report}");
+    assert_eq!(off_report["report"]["uploaded"], json!(1), "{off_report}");
+    assert_eq!(off_report["report"]["already_in_ibroadcast"], json!(1), "{off_report}");
+    assert_eq!(off_report["report"]["failed"], json!(0), "{off_report}");
+    assert_eq!(off_report["report"]["remaining"], json!(1), "only the checksum duplicate stays unmatched: {off_report}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 4, "manual upload works with two-way off: {:?}", f.upload_calls);
+        let t = f.tracks.iter().find(|t| t.id == 2004).expect("uploaded track 2004");
+        assert_eq!(t.title, "Off Song");
+        assert_eq!(t.genre, "Pop");
+        assert_eq!(t.year, 2020);
+        assert_eq!(f.albums.get(&t.album_id).unwrap().name, "Album S");
+    }
+    let row2004 = ctx.state.store.get_sync_map("2004").expect("uploaded track mapped");
+    assert_eq!(row2004.downtify_id, "t13");
+    assert_eq!(row2004.relpath, off_rel);
+}
+
+#[tokio::test]
+async fn upload_missing_song_retries_tags_without_second_upload() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+
+    // Existing iBroadcast songs are in the folder, so the folder check passes.
+    for (rel, freq) in [
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", 550.0),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.mp3", 660.0),
+    ] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    let rel = "Shared Only/Album R/Shared Only - Retry Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 410.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.fail_next_metadata_update = true;
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("t2", "Second Artist/Second Album/Second Artist - Orig Song.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track("t3", "Low Artist/Low Album/Low Artist - Low Only Song.mp3", "Low Only Song", "Low Artist", "Low Album", 1.0),
+            dwn_track("t14", rel, "Retry Song", "Shared Only", "Album R", 1.0),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    // First run: the audio upload succeeds, setting the tags fails.
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["ok"], json!(false), "{first}");
+    assert_eq!(first["report"]["result"], json!("completed with errors"), "{first}");
+    assert_eq!(first["report"]["uploaded"], json!(0), "{first}");
+    assert_eq!(first["report"]["failed"], json!(1), "{first}");
+    assert_eq!(first["report"]["remaining"], json!(1), "{first}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "one upload attempt");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some(), "pending upload saved after the failed metadata step");
+    assert!(
+        ctx.state.store.all_sync_map().values().all(|r| r.downtify_id != "t14"),
+        "song is not linked before its tags are set"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 2001).unwrap().genre, "", "tags not set yet");
+
+    // Second run finishes the tags and the map with the saved track ID, no new upload.
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["ok"], json!(true), "{second}");
+    assert_eq!(second["report"]["result"], json!("completed"), "{second}");
+    assert_eq!(second["report"]["uploaded"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    assert_eq!(second["report"]["remaining"], json!(0), "{second}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 1, "no second upload after a failed metadata step");
+        let t = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded track 2001");
+        assert_eq!(t.title, "Retry Song");
+        assert_eq!(f.artists.get(&t.artist_id).map(String::as_str), Some("Shared Only"));
+        assert_eq!(f.albums.get(&t.album_id).unwrap().name, "Album R");
+        assert_eq!(t.genre, "Pop");
+        assert_eq!(t.year, 2020);
+        assert_eq!(t.track, 1);
+    }
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "pending upload cleared after retry");
+    let row = ctx.state.store.get_sync_map("2001").expect("uploaded track mapped");
+    assert_eq!(row.downtify_id, "t14");
+    assert_eq!(row.relpath, rel);
+    assert_eq!(ctx.state.store.all_downloads().get("2001").unwrap().relpath, rel);
+    let (_, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
+    let sum = &lib_status["status"]["summary"];
+    assert_eq!(sum["linked"], json!(4), "{sum}");
+    assert_eq!(sum["only_downtify"], json!(0), "{sum}");
 }
 
 // Same shape as the real Downtify API: it sends year as a string.
@@ -2137,6 +2535,33 @@ async fn downtify_checklist_map_and_library_status() {
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
     assert_eq!(st["sync"]["skipped"], json!(1));
+    // The three Downtify-only songs in the shared folder are uploaded automatically
+    // (Repair & tag sync is on by default); the fourth has no readable file.
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(3), "sync: {st}");
+    assert_eq!(st["sync"]["upload_failed"], json!(0), "sync: {st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let calls = &f.upload_calls;
+        assert_eq!(calls.len(), 3, "three uploads expected: {calls:?}");
+        assert!(calls.contains(&"Downtify Only/Album A/Downtify Only - Track A.wav".to_string()), "{calls:?}");
+        assert!(calls.contains(&"Downtify Only/Album B/Downtify Only - Track B.wav".to_string()), "{calls:?}");
+        assert!(calls.contains(&"Local Artist/Local Album/Local Artist - Local Song.wav".to_string()), "{calls:?}");
+        let t = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded track 2001");
+        assert_eq!(t.title, "Track A");
+        assert_eq!(f.artists.get(&t.artist_id).map(String::as_str), Some("Downtify Only"));
+        assert_eq!(f.albums.get(&t.album_id).unwrap().name, "Album A");
+        assert_eq!(t.genre, "Pop", "genre from Downtify applied to the upload");
+        assert_eq!(t.year, 2020);
+        assert_eq!(t.track, 1);
+        let bytes = std::fs::read(ctx.music_dir.join("Downtify Only/Album A/Downtify Only - Track A.wav")).unwrap();
+        assert_eq!(f.orig.get(&2001), Some(&bytes), "uploaded bytes match the shared file");
+    }
+    let row2001 = ctx.state.store.get_sync_map("2001").expect("uploaded track mapped");
+    assert_eq!(row2001.downtify_id, "t5");
+    assert_eq!(row2001.relpath, "Downtify Only/Album A/Downtify Only - Track A.wav");
+    assert_eq!(ctx.state.store.get_sync_map("2002").unwrap().downtify_id, "t6");
+    assert_eq!(ctx.state.store.get_sync_map("2003").unwrap().downtify_id, "t7");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "no pending upload left");
     let row102 = ctx.state.store.get_sync_map("102").unwrap();
     assert_eq!(row102.downtify_id, "t2", "downloaded row keeps the Downtify ID");
     assert_eq!(row102.relpath, "Second Artist/Second Album/Second Artist - Orig Song.wav");
@@ -2144,10 +2569,11 @@ async fn downtify_checklist_map_and_library_status() {
     assert_eq!(row103.downtify_id, "t3");
     let (_, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
     let sum = &lib_status["status"]["summary"];
-    assert_eq!(sum["synced"], json!(3), "after sync: {sum}");
+    assert_eq!(sum["synced"], json!(6), "after sync and upload: {sum}");
     assert_eq!(sum["missing_file"], json!(0), "after sync: {sum}");
-    assert_eq!(sum["linked"], json!(3), "after sync: {sum}");
-    assert_eq!(sum["only_downtify"], json!(4), "after sync: {sum}");
+    assert_eq!(sum["linked"], json!(6), "after sync and upload: {sum}");
+    assert_eq!(sum["only_downtify"], json!(1), "only the song with no readable file stays unmatched: {sum}");
+    assert_eq!(sum["downtify_storage"], json!(0), "{sum}");
 
     // Downtify renames/moves a file: the map follows the Downtify ID and the path stays synced.
     let old_abs = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
@@ -2170,10 +2596,11 @@ async fn downtify_checklist_map_and_library_status() {
     let t1 = items.iter().find(|i| i["downtify_id"] == "t1").unwrap();
     assert_eq!(t1["file"], json!(new_rel));
     assert_eq!(t1["status"], json!("synced"), "renamed file is still synced: {t1}");
-    assert_eq!(lib_status["status"]["summary"]["synced"], json!(3));
+    assert_eq!(lib_status["status"]["summary"]["synced"], json!(6));
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
     assert_eq!(preview["plan"]["to_download"], json!(0), "preview after rename: {preview}");
     assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "no pending changes after follow");
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 0, "only the unreadable song is still only in Downtify: {preview}");
 
     // A move plus tag edit in one Downtify sweep gives the file a new Downtify ID.
     // Recheck clears the stale ID and links the song again by title, artist and length.
@@ -2194,8 +2621,8 @@ async fn downtify_checklist_map_and_library_status() {
     assert_eq!(row102b.relpath, new102_rel, "map must follow the moved file after re-link");
     assert_eq!(ctx.state.store.all_downloads().get("102").unwrap().relpath, new102_rel);
     let (_, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
-    assert_eq!(lib_status["status"]["summary"]["synced"], json!(3), "move+retag must still be synced: {lib_status}");
-    assert_eq!(lib_status["status"]["summary"]["linked"], json!(3), "{lib_status}");
+    assert_eq!(lib_status["status"]["summary"]["synced"], json!(6), "move+retag must still be synced: {lib_status}");
+    assert_eq!(lib_status["status"]["summary"]["linked"], json!(6), "{lib_status}");
 
     // Disconnecting Downtify clears its IDs from the map and locks sync again.
     let (status, value, _) = json_call(&ctx.app, "POST", "/api/downtify/disconnect", None, &ch).await;
