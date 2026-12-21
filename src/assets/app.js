@@ -21,6 +21,7 @@
     scanBusy: false,
     recheckBusy: false,
     downBusy: false,
+    nextBusy: false,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -287,6 +288,15 @@
     // Setup checklist and status view gating
     $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
     $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
+    const readyNext = !!(data.setup && data.setup.ready_to_enable_download);
+    $("sync-next").disabled = !readyNext || !!sync.running || state.nextBusy;
+    $("sync-next").title = !readyNext
+      ? "Finish checklist steps 1 to 4 first."
+      : (sync.running
+        ? "Wait for the current sync to finish."
+        : (dry
+          ? "What-if is on. Turn it off to download the next song for real."
+          : "Download and confirm only the next new iBroadcast song."));
     renderSetup(data.setup, data);
     if (state.lastSyncRun !== null && state.lastSyncRun !== sync.last_run && !sync.running) {
       refreshPreview().catch(() => {});
@@ -529,6 +539,29 @@
       await refreshStatus();
     } catch (err) {
       $("sync-msg").textContent = err.message;
+    }
+  });
+
+  $("sync-next").addEventListener("click", async () => {
+    if (state.nextBusy) return;
+    state.nextBusy = true;
+    $("sync-next").disabled = true;
+    $("next-song-msg").textContent = "Downloading and confirming the next song…";
+    try {
+      const data = await api("/api/sync/next", { method: "POST" });
+      const r = data.report || {};
+      if (r.result === "failed" || r.result === "completed with errors") {
+        $("next-song-msg").textContent = "Failed: " + (r.error || r.message || r.result);
+      } else {
+        $("next-song-msg").textContent = r.message || r.result || "Done.";
+      }
+    } catch (err) {
+      $("next-song-msg").textContent = err.message;
+    } finally {
+      state.nextBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
     }
   });
 

@@ -154,15 +154,17 @@
 
         <article class="card">
           <h2>Download from iBroadcast</h2>
-          <p class="muted">iBroadcast songs are downloaded into <code id="music-dir">/music</code>. Map this to the same host folder that Downtify and Navidrome use. Scan &amp; link checks that this folder holds the files Downtify's API lists; if none of them are there, the check fails and sync stays locked. Only new songs are downloaded; songs already in that folder are skipped by tags and duration, so duplicates are not fetched again. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map before it starts the next song. Sync now and the timer only run after the setup checklist is done and download sync is turned on.</p>
+          <p class="muted">iBroadcast songs are downloaded into <code id="music-dir">/music</code>. Map this to the same host folder that Downtify and Navidrome use. Scan &amp; link checks that this folder holds the files Downtify's API lists; if none of them are there, the check fails and sync stays locked. Only new songs are downloaded, one file per song; songs already in that folder are skipped by tags and duration, so duplicates are not fetched again. Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map before it starts the next song. Sync next song downloads and confirms only the next new song for a test; it works when checklist steps 1 to 4 are done, even before Enable download sync is on (What-if must be off). Sync now and the timer only run after the setup checklist is done and download sync is turned on.</p>
           <p class="muted small">All connections, tokens, the track map and the cached library are kept in one app data folder: <code id="data-dir">/data</code>. Map that folder to the host so everything survives container restarts.</p>
           <form id="sync-form" class="stack">
             <div class="row wrap">
               <label class="grow">Check for new songs every (seconds)<input id="sync-interval" type="number" min="0" max="604800" step="1" required></label>
               <label>Quality<select id="sync-quality"><option value="orig">Original file (fallback 128 kbps MP3)</option><option value="128">128 kbps MP3</option></select></label>
             </div>
-            <div class="row gap"><button type="submit" class="btn">Save settings</button><button id="sync-now" type="button" class="btn primary">Sync now</button><span id="sync-msg" class="muted small"></span></div>
+            <div class="row gap wrap"><button type="submit" class="btn">Save settings</button><button id="sync-now" type="button" class="btn primary">Sync now</button><button id="sync-next" type="button" class="btn">Sync next song</button><span id="sync-msg" class="muted small"></span></div>
+            <p id="next-song-msg" class="muted small"></p>
           </form>
+          <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song, so you can check the logs and the file before the full sync. It needs checklist steps 1 to 4 (not step 5). What-if must be off. Each song is one file: the original upload, or 128 kbps MP3 only if the original fails; the file gets the current iBroadcast tags and cover art.</p>
           <div class="syncbox">
             <div class="sync-head"><span id="sync-phase" class="badge">idle</span><span id="sync-summary" class="muted small"></span></div>
             <div class="progress"><div id="sync-bar" class="progress-fill"></div></div>

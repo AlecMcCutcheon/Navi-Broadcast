@@ -5,6 +5,8 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lofty::file::{AudioFile as _, TaggedFileExt as _};
+use lofty::picture::PictureType;
 use lofty::tag::{Accessor as _, ItemKey};
 use md5::{Digest, Md5};
 use navi_broadcast::app::AppState;
@@ -1162,8 +1164,41 @@ async fn full_sync_preview_and_downtify_flow() {
     assert_eq!(files.len(), 4, "files: {files:?}");
     assert!(files.contains(&"Second Artist/Second Album/Second Artist - Orig Song.wav".to_string()), "{files:?}");
     assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.mp3".to_string()), "{files:?}");
-    let downloaded = std::fs::read(ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav")).unwrap();
-    assert_eq!(downloaded, ctx.fake.lock().unwrap().orig.get(&102).unwrap().clone(), "original bytes kept");
+    // One file per song, with the current iBroadcast tags and cover written into it
+    // (the original upload's stale tags or missing tags are replaced).
+    let orig_path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    let orig_tagged = lofty::read_from_path(&orig_path).expect("read orig download");
+    let orig_tag = orig_tagged.primary_tag().or_else(|| orig_tagged.first_tag()).expect("orig tag");
+    assert_eq!(orig_tag.title().as_deref(), Some("Orig Song"));
+    assert_eq!(orig_tag.artist().as_deref(), Some("Second Artist"));
+    assert_eq!(orig_tag.album().as_deref(), Some("Second Album"));
+    assert_eq!(orig_tag.get_string(&ItemKey::AlbumArtist), Some("Second Artist"));
+    assert_eq!(orig_tag.genre().as_deref(), Some("Pop"));
+    assert_eq!(orig_tag.year(), Some(2021));
+    assert_eq!(orig_tag.track(), Some(2));
+    let orig_pic = orig_tag.pictures().first().expect("orig cover");
+    assert_eq!(orig_pic.pic_type(), PictureType::CoverFront);
+    assert_eq!(orig_pic.data(), b"FAKEJPEG");
+    assert!((orig_tagged.properties().duration().as_secs_f64() - 1.0).abs() < 0.2, "audio kept");
+    let fallback_path = ctx.music_dir.join("Low Artist/Low Album/Low Artist - Low Only Song.mp3");
+    // The fake 128 stream is WAV audio saved with an .mp3 name, so sniff the content.
+    let fb_tagged = lofty::probe::Probe::open(&fallback_path)
+        .expect("open fallback")
+        .guess_file_type()
+        .expect("guess fallback type")
+        .read()
+        .expect("read fallback download");
+    let fb_tag = fb_tagged.primary_tag().or_else(|| fb_tagged.first_tag()).expect("fallback tag");
+    assert_eq!(fb_tag.title().as_deref(), Some("Low Only Song"));
+    assert_eq!(fb_tag.artist().as_deref(), Some("Low Artist"));
+    assert_eq!(fb_tag.album().as_deref(), Some("Low Album"));
+    assert_eq!(fb_tag.get_string(&ItemKey::AlbumArtist), Some("Low Artist"));
+    assert_eq!(fb_tag.genre().as_deref(), Some("Jazz"));
+    assert_eq!(fb_tag.year(), Some(2022));
+    assert_eq!(fb_tag.track(), Some(1));
+    let fb_pic = fb_tag.pictures().first().expect("fallback cover");
+    assert_eq!(fb_pic.pic_type(), PictureType::CoverFront);
+    assert_eq!(fb_pic.data(), b"FAKEJPEG");
     let calls = ctx.fake.lock().unwrap().stream_calls.clone();
     assert!(calls.contains(&"orig/9002".to_string()), "orig request: {calls:?}");
     assert!(calls.contains(&"orig/9003".to_string()) && calls.contains(&"128/9003".to_string()), "fallback requests: {calls:?}");
@@ -1321,6 +1356,224 @@ async fn full_sync_preview_and_downtify_flow() {
 }
 
 #[tokio::test]
+async fn sync_next_song_downloads_and_confirms_one_song_at_a_time() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+
+    // Only checklist steps 1 and 2 are done: Sync next song is refused.
+    let (status, err, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::CONFLICT, "next song before the checklist: {err}");
+    assert!(err["error"].as_str().unwrap().contains("Step 3"), "{err}");
+    assert!(ctx.fake.lock().unwrap().stream_calls.is_empty());
+
+    // Steps 3 and 4, but download sync stays OFF.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link failed: {value}");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck failed: {value}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["setup"]["ready_to_enable_download"], json!(true), "{st}");
+    assert_eq!(st["setup"]["download_sync_enabled"], json!(false));
+    assert_eq!(st["setup"]["ready_for_sync"], json!(false));
+    // Sync now and the timer are still locked until Enable download sync is on.
+    let (status, err, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::CONFLICT, "sync now must wait for step 5: {err}");
+
+    // What-if ON refuses the button so nothing is downloaded by accident.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::CONFLICT, "next song while What-if is on: {err}");
+    assert!(err["error"].as_str().unwrap().contains("What-if"), "{err}");
+    assert!(ctx.fake.lock().unwrap().stream_calls.is_empty());
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // First click: downloads and confirms one song (track 103, 128 kbps fallback).
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "next song failed: {value}");
+    let report = &value["report"];
+    assert_eq!(report["result"], json!("completed"), "{value}");
+    assert_eq!(report["downloaded"], json!(true));
+    assert_eq!(report["track_id"], json!("103"), "{report}");
+    assert_eq!(report["title"], json!("Low Only Song"), "{report}");
+    assert_eq!(report["artist"], json!("Low Artist"), "{report}");
+    assert_eq!(report["quality"], json!("orig"), "{report}");
+    let first_id = report["downtify_id"].as_str().unwrap_or("").to_string();
+    assert!(!first_id.is_empty(), "Downtify ID saved: {report}");
+    let files = list_files(&ctx.music_dir);
+    assert_eq!(files.len(), 3, "one new file only: {files:?}");
+    assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.mp3".to_string()), "{files:?}");
+    let downloads = ctx.state.store.all_downloads();
+    assert!(downloads.contains_key("103"), "download row saved");
+    assert_eq!(downloads.get("103").unwrap().quality, "128");
+    assert!(!downloads.contains_key("102"), "only the next song is downloaded");
+    assert!(!downloads.contains_key("101"));
+    assert_eq!(ctx.state.store.get_sync_map("103").unwrap().downtify_id, first_id);
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "{st}");
+    assert_eq!(st["sync"]["downloaded"], json!(1), "{st}");
+    assert_eq!(st["sync"]["running"], json!(false));
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Sync next song started"), "{logs}");
+    assert!(logs.contains("Next song: Low Artist - Low Only Song"), "{logs}");
+    assert!(logs.contains("Downloaded metadata: wrote current iBroadcast tags and cover"), "{logs}");
+    assert!(logs.contains("Downtify confirmed:"), "{logs}");
+    // The one-song test never turns download sync on.
+    assert_eq!(st["setup"]["download_sync_enabled"], json!(false));
+
+    // Second click: track 102 (original WAV with current tags and cover).
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "second next song failed: {value}");
+    let report = &value["report"];
+    assert_eq!(report["result"], json!("completed"), "{value}");
+    assert_eq!(report["track_id"], json!("102"), "{report}");
+    assert!(!report["downtify_id"].as_str().unwrap_or("").is_empty(), "{report}");
+    let files = list_files(&ctx.music_dir);
+    assert_eq!(files.len(), 4, "one more file only: {files:?}");
+    let downloads = ctx.state.store.all_downloads();
+    assert!(downloads.contains_key("102") && downloads.contains_key("103"));
+    assert!(!downloads.contains_key("101"));
+    let path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path).expect("read second download");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("second download tag");
+    assert_eq!(tag.title().as_deref(), Some("Orig Song"));
+    assert_eq!(tag.pictures().first().map(|p| p.data()), Some(&b"FAKEJPEG"[..]));
+
+    // Third click: nothing left to download; no new stream request.
+    let calls_before = ctx.fake.lock().unwrap().stream_calls.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "nothing-to-download call failed: {value}");
+    assert_eq!(value["report"]["result"], json!("nothing to download"), "{value}");
+    assert_eq!(value["report"]["downloaded"], json!(false));
+    assert_eq!(ctx.fake.lock().unwrap().stream_calls.len(), calls_before, "no stream fetched when nothing is queued");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["last_result"], json!("nothing to download"), "{st}");
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("nothing to download"), "{logs}");
+}
+
+#[tokio::test]
+async fn sync_next_song_reports_download_failure_in_logs() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    // Track 103 has only a 128 stream in the fake; remove it so both streams fail.
+    ctx.fake.lock().unwrap().low.remove(&103);
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+    // Steps 3 and 4 only: download sync stays off.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link failed: {value}");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck failed: {value}");
+
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "failed download should still return a report: {value}");
+    assert_eq!(value["ok"], json!(false), "{value}");
+    let report = &value["report"];
+    assert_eq!(report["result"], json!("completed with errors"), "{value}");
+    assert_eq!(report["downloaded"], json!(false));
+    assert_eq!(report["track_id"], json!("103"), "{report}");
+    assert!(report["error"].as_str().unwrap().contains("404"), "{report}");
+    assert!(report["message"].as_str().unwrap().contains("Download failed"), "{report}");
+    assert_eq!(report["downtify_id"], json!(""), "{report}");
+    let files = list_files(&ctx.music_dir);
+    assert_eq!(files.len(), 2, "no file saved for the failed song: {files:?}");
+    assert!(files.iter().all(|f| !f.ends_with(".nbpart")), "temp cleaned: {files:?}");
+    assert!(!ctx.state.store.all_downloads().contains_key("103"));
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["last_result"], json!("completed with errors"), "{st}");
+    assert_eq!(st["sync"]["failed"], json!(1), "{st}");
+    assert!(st["sync"]["last_error"].as_str().unwrap().contains("404"), "{st}");
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Failed: Low Artist - Low Only Song"), "{logs}");
+    assert!(logs.contains("Sync next song finished: 0 downloaded, 1 failed"), "{logs}");
+    // The next press tries the failed song again (nothing was saved for it).
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["track_id"], json!("103"), "{value}");
+}
+
+#[tokio::test]
+async fn downloaded_file_gets_current_ibroadcast_tags_over_stale_embedded_tags() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+
+    // An original upload with stale tags and an old cover.
+    let stale_path = ctx._tmp.path().join("stale.wav");
+    std::fs::write(&stale_path, make_wav(1, 550.0)).unwrap();
+    edit_tags(&stale_path, |tag| {
+        tag.set_title("Old Uploaded Title".to_string());
+        tag.set_artist("Old Artist".to_string());
+        tag.set_album("Old Album".to_string());
+        tag.insert_text(ItemKey::AlbumArtist, "Old Album Artist".to_string());
+        tag.set_genre("Old Genre".to_string());
+        tag.set_year(1999);
+        tag.set_track(9);
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"OLDCOVER".to_vec(),
+        ));
+    });
+    let stale = std::fs::read(&stale_path).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.orig.insert(102, stale);
+        let track = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        track.title = "Edited Title".into();
+        track.genre = "House".into();
+        track.year = 2025;
+        track.track = 4;
+        f.artists.insert(2, "Edited Artist".to_string());
+        if let Some(album) = f.albums.get_mut(&2) {
+            album.name = "Edited Album".into();
+            album.year = 2025;
+        }
+    }
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+
+    // The saved file is named from the current iBroadcast data and carries current tags + cover.
+    let path = ctx.music_dir.join("Edited Artist/Edited Album/Edited Artist - Edited Title.wav");
+    assert!(path.is_file(), "expected edited metadata path: {}", path.display());
+    let tagged = lofty::read_from_path(&path).expect("read edited download");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("edited tag");
+    assert_eq!(tag.title().as_deref(), Some("Edited Title"));
+    assert_eq!(tag.artist().as_deref(), Some("Edited Artist"));
+    assert_eq!(tag.album().as_deref(), Some("Edited Album"));
+    assert_eq!(tag.get_string(&ItemKey::AlbumArtist), Some("Edited Artist"));
+    assert_eq!(tag.genre().as_deref(), Some("House"));
+    assert_eq!(tag.year(), Some(2025));
+    assert_eq!(tag.track(), Some(4));
+    let pics = tag.pictures();
+    assert_eq!(pics.len(), 1, "old cover replaced by one front cover");
+    assert_eq!(pics[0].pic_type(), PictureType::CoverFront);
+    assert_eq!(pics[0].data(), b"FAKEJPEG");
+    assert!((tagged.properties().duration().as_secs_f64() - 1.0).abs() < 0.2, "audio kept");
+    let downloads = ctx.state.store.all_downloads();
+    assert!(downloads.contains_key("102"));
+    assert_eq!(downloads.get("102").unwrap().relpath, "Edited Artist/Edited Album/Edited Artist - Edited Title.wav");
+    // The fresh download already matches iBroadcast, so repair/tag sync has nothing to send.
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "no pending tag/cover edits: {preview}");
+    let st = get_status(&ctx, &cookie).await;
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Downloaded metadata: wrote current iBroadcast tags and cover to Edited Artist/Edited Album/Edited Artist - Edited Title.wav"), "{logs}");
+}
+
+#[tokio::test]
 async fn what_if_mode_stops_a_running_sync() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
@@ -1369,6 +1622,10 @@ async fn what_if_mode_stops_a_running_sync() {
             // Scan & link must be refused while the sync is running.
             let (status, err, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "scan-link during a sync must be refused: {err}");
+            assert!(err["error"].as_str().unwrap().contains("sync is running"), "{err}");
+            // Sync next song must also be refused while a sync is running.
+            let (status, err, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
+            assert_eq!(status, StatusCode::CONFLICT, "next song during a sync must be refused: {err}");
             assert!(err["error"].as_str().unwrap().contains("sync is running"), "{err}");
             let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
             assert_eq!(status, StatusCode::OK);

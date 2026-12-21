@@ -11,8 +11,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::picture::PictureType;
-use lofty::tag::{Accessor, ItemKey, Tag, TagType};
+use lofty::picture::{MimeType, Picture, PictureType};
+use lofty::tag::{Accessor, ItemKey, Tag};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -306,68 +306,16 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             state.sync.update(|s| s.processed += 1);
             continue;
         };
-        match download_track(state, track, &item.target, &quality).await {
-            Ok(done) => {
-                state.store.set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
-                let mut row = match build_map_row(state, &lib, track, &done.relpath).await {
-                    Some(row) => row,
-                    None => bail!(
-                        "Downloaded {} but its map entry could not be built from the file; sync stopped",
-                        done.relpath
-                    ),
-                };
-                row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
-                if let Err(err) = state.store.set_sync_map(&row) {
-                    bail!(
-                        "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
-                        done.relpath
-                    );
-                }
-                state.sync.update(|s| {
-                    s.processed += 1;
-                    s.downloaded += 1;
-                });
-                state.sync.log(format!("Downloaded: {} ({})", done.relpath, done.quality));
-                // Wait for Downtify to list the new file and save its track ID in the
-                // map before the next song starts.
-                let title = val_str(track, "title");
-                let artist = lib.track_artist(track);
-                let duration = val_f64(track, "length");
-                let dwn_id = match confirm_download_in_downtify(
-                    state,
-                    &mut dwn_snapshot,
-                    &done.relpath,
-                    &title,
-                    &artist,
-                    duration,
-                )
-                .await?
-                {
-                    ConfirmWait::Found(id) => id,
-                    ConfirmWait::DryRun => {
-                        stopped_for_dry = true;
-                        state.sync.update(|s| s.dry_run = true);
-                        state.sync.log("What-if mode turned on while sync was running: stopped downloading");
-                        break;
-                    }
-                };
-                row.downtify_id = dwn_id.clone();
-                row.updated_at = now_iso();
-                if let Err(err) = state.store.set_sync_map(&row) {
-                    bail!(
-                        "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
-                        done.relpath
-                    );
-                }
-                state.sync.log(format!("Downtify confirmed: {} -> {}", done.relpath, dwn_id));
+        match sync_one_download(state, &lib, track, item, &quality, &mut dwn_snapshot).await? {
+            OneSongResult::Confirmed(_) => {}
+            OneSongResult::DryRun => {
+                stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+                break;
             }
-            Err(err) => {
-                last_error = Some(err.to_string());
-                state.sync.update(|s| {
-                    s.processed += 1;
-                    s.failed += 1;
-                });
-                state.sync.log(format!("Failed: {} - {}: {err}", item.artist, item.title));
+            OneSongResult::DownloadFailed(err) => {
+                last_error = Some(err);
             }
         }
     }
@@ -436,6 +384,273 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     }
     state.sync.log(summary);
     Ok((label.to_string(), last_error))
+}
+
+enum OneSongResult {
+    Confirmed(String),
+    DryRun,
+    DownloadFailed(String),
+}
+
+/// Download one planned song, write the current iBroadcast tags and cover,
+/// save its download and map rows, then wait for Downtify to list the file and
+/// save its Downtify ID in the map. Used by both a full sync and Sync next song.
+async fn sync_one_download(
+    state: &Arc<AppState>,
+    lib: &Library,
+    track: &Value,
+    item: &PlanItem,
+    quality: &str,
+    dwn_snapshot: &mut DwnSnapshot,
+) -> Result<OneSongResult> {
+    let done = match download_track(state, track, &item.target, quality).await {
+        Ok(done) => done,
+        Err(err) => {
+            let msg = err.to_string();
+            state.sync.update(|s| {
+                s.processed += 1;
+                s.failed += 1;
+            });
+            state.sync.log(format!("Failed: {} - {}: {msg}", item.artist, item.title));
+            return Ok(OneSongResult::DownloadFailed(msg));
+        }
+    };
+    state
+        .store
+        .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
+    let mut row = match build_map_row(state, lib, track, &done.relpath).await {
+        Some(row) => row,
+        None => bail!(
+            "Downloaded {} but its map entry could not be built from the file; sync stopped",
+            done.relpath
+        ),
+    };
+    row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
+    if let Err(err) = state.store.set_sync_map(&row) {
+        bail!(
+            "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
+            done.relpath
+        );
+    }
+    state.sync.update(|s| {
+        s.processed += 1;
+        s.downloaded += 1;
+    });
+    state.sync.log(format!("Downloaded: {} ({})", done.relpath, done.quality));
+    // Wait for Downtify to list the new file and save its track ID in the map
+    // before the next song starts.
+    let title = val_str(track, "title");
+    let artist = lib.track_artist(track);
+    let duration = val_f64(track, "length");
+    let dwn_id = match confirm_download_in_downtify(
+        state,
+        dwn_snapshot,
+        &done.relpath,
+        &title,
+        &artist,
+        duration,
+    )
+    .await?
+    {
+        ConfirmWait::Found(id) => id,
+        ConfirmWait::DryRun => return Ok(OneSongResult::DryRun),
+    };
+    row.downtify_id = dwn_id.clone();
+    row.updated_at = now_iso();
+    if let Err(err) = state.store.set_sync_map(&row) {
+        bail!(
+            "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
+            done.relpath
+        );
+    }
+    state.sync.log(format!("Downtify confirmed: {} -> {}", done.relpath, dwn_id));
+    Ok(OneSongResult::Confirmed(dwn_id))
+}
+
+// -- Sync next song (one-song test button) ---------------------------------
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct NextSongReport {
+    /// completed, completed with errors, nothing to download, dry-run or failed
+    pub result: String,
+    pub dry_run: bool,
+    pub downloaded: bool,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub target: String,
+    pub quality: String,
+    pub downtify_id: String,
+    pub error: Option<String>,
+    pub message: String,
+}
+
+/// Sync next song needs checklist steps 1 to 4, but not Enable download sync:
+/// it is a one-song test before opening the full sync.
+pub fn next_song_ready(state: &AppState) -> Result<(), String> {
+    crate::setup::ready_to_enable(state)?;
+    if dry_run_enabled(state) {
+        return Err("What-if mode is on. Turn What-if off to download the next song for real.".to_string());
+    }
+    Ok(())
+}
+
+/// Download and confirm only the next song that a normal sync would download.
+/// No repair/tag uploads, no playlist folder sync and no extra songs. Returns
+/// Err only when the button cannot start (checklist or another sync is busy).
+/// A download or Downtify error is reported in the returned report and logs.
+pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, String> {
+    next_song_ready(state)?;
+    let _busy = acquire_busy(state).map_err(|e| e.to_string())?;
+    state.sync.update(|s| {
+        s.running = true;
+        s.queued = false;
+        s.phase = "starting".to_string();
+        s.processed = 0;
+        s.total = 0;
+        s.downloaded = 0;
+        s.skipped = 0;
+        s.failed = 0;
+        s.metadata_updated = 0;
+        s.audio_replaced = 0;
+        s.artwork_updated = 0;
+        s.update_failed = 0;
+        s.last_error = None;
+        s.dry_run = false;
+    });
+    state.sync.log("Sync next song started");
+    let mut report = NextSongReport { quality: effective_quality(state), ..Default::default() };
+    let outcome = next_song_inner(state, &mut report).await;
+    match outcome {
+        Ok(result) => {
+            report.result = result;
+            if report.message.is_empty() {
+                report.message = report.result.clone();
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            report.result = "failed".to_string();
+            report.error = Some(msg.clone());
+            report.message = msg.clone();
+            state.sync.log(format!("Sync next song failed: {msg}"));
+        }
+    }
+    state.sync.update(|s| {
+        s.running = false;
+        s.phase = "idle".to_string();
+        s.last_run = Some(now_iso_ms());
+        s.last_result = Some(report.result.clone());
+        s.last_error = report.error.clone();
+    });
+    drop(_busy);
+    if state.sync.pending.swap(false, Ordering::SeqCst) {
+        state.sync.notify.notify_one();
+    }
+    Ok(report)
+}
+
+async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> Result<String> {
+    if !state.ib.connected() {
+        bail!("iBroadcast account is not connected");
+    }
+    crate::setup::ready_to_enable(state).map_err(|msg| anyhow!(msg))?;
+    if dry_run_enabled(state) {
+        bail!("What-if mode is on. Turn What-if off to download the next song for real.");
+    }
+    state.sync.update(|s| s.phase = "refreshing library".to_string());
+    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.sync.update(|s| s.phase = "reading Downtify library".to_string());
+    let mut dwn_snapshot = crate::downtify::refresh_snapshot(state)
+        .await
+        .context("Downtify library could not be read; sync stopped")?;
+    folder_guard(state, &dwn_snapshot, "Sync next song", false).await?;
+    let cleanup_dir = state.cfg.music_dir.clone();
+    let removed = tokio::task::spawn_blocking(move || cleanup_part_files(&cleanup_dir)).await.unwrap_or(0);
+    if removed > 0 {
+        state.sync.log(format!("Removed {removed} leftover partial download(s)"));
+    }
+    let lib = state.library.snapshot();
+    backfill_sync_map(state, &lib).await;
+    let applied = apply_downtify_map(state, &dwn_snapshot);
+    if applied.moved > 0 {
+        state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", applied.moved));
+    }
+    link_pass(state, &lib, &dwn_snapshot, true).await;
+    let plan = compute_plan(state, &lib).await;
+    state.sync.update(|s| {
+        s.total = plan.to_download.min(1);
+        s.skipped = plan.already_present;
+    });
+    state.sync.log(format!(
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder ({} duplicate(s) skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.duplicates_skipped
+    ));
+    register_existing_mappings(state, &lib, &plan, true).await;
+    apply_downtify_map(state, &dwn_snapshot);
+    let Some(item) = plan.items.iter().find(|i| i.action == "download") else {
+        state
+            .sync
+            .log("Sync next song: nothing to download; all iBroadcast songs are already in the folder");
+        report.message = "No songs to download. Every iBroadcast song is already in the music folder.".to_string();
+        return Ok("nothing to download".to_string());
+    };
+    // What-if can be turned on while the library and plan are being prepared:
+    // check again right before the download, like a full sync does per song.
+    if dry_run_enabled(state) {
+        state.sync.update(|s| s.dry_run = true);
+        state.sync.log("What-if mode turned on while sync was running: stopped downloading");
+        report.message = "What-if mode was turned on before the download; nothing was downloaded.".to_string();
+        return Ok("dry-run".to_string());
+    }
+    report.track_id = item.track_id.clone();
+    report.title = item.title.clone();
+    report.artist = item.artist.clone();
+    report.album = item.album.clone();
+    report.target = item.target.clone();
+    state.sync.update(|s| s.phase = format!("downloading {} - {}", item.artist, item.title));
+    state.sync.log(format!(
+        "Next song: {} - {} -> {} ({})",
+        item.artist, item.title, item.target, report.quality
+    ));
+    let Some(track) = lib.track(&item.track_id) else {
+        bail!("iBroadcast song {} is not in the library snapshot", item.track_id);
+    };
+    match sync_one_download(state, &lib, track, item, &report.quality, &mut dwn_snapshot).await? {
+        OneSongResult::Confirmed(id) => {
+            report.downloaded = true;
+            report.downtify_id = id.clone();
+            report.message = format!(
+                "Downloaded {} - {} and confirmed it in Downtify ({id}).",
+                item.artist, item.title
+            );
+            state.sync.log(format!(
+                "Sync next song finished: {} - {} downloaded and confirmed in Downtify",
+                item.artist, item.title
+            ));
+            Ok("completed".to_string())
+        }
+        OneSongResult::DryRun => {
+            report.downloaded = true;
+            report.dry_run = true;
+            state.sync.update(|s| s.dry_run = true);
+            state
+                .sync
+                .log("What-if mode turned on while sync was running: stopped downloading");
+            report.message = "What-if mode was turned on during the download; Downtify confirmation stopped.".to_string();
+            Ok("dry-run".to_string())
+        }
+        OneSongResult::DownloadFailed(err) => {
+            report.error = Some(err.clone());
+            report.message = format!("Download failed for {} - {}: {err}", item.artist, item.title);
+            state.sync.log(format!(
+                "Sync next song finished: 0 downloaded, 1 failed ({} - {})",
+                item.artist, item.title
+            ));
+            Ok("completed with errors".to_string())
+        }
+    }
 }
 
 // -- Download plan (also used by the What-if preview) ---------------------
@@ -749,6 +964,151 @@ fn mtime_of(meta: &std::fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The current iBroadcast metadata written into every downloaded file.
+/// iBroadcast's original download is byte-for-byte the uploaded file, so its
+/// embedded tags can be older than edits made in iBroadcast. The 128 kbps
+/// stream has no usable tags either. Writing these fields and the cover from
+/// the current library makes the local file match iBroadcast now.
+#[derive(Clone, Default)]
+struct DownloadTags {
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    genre: String,
+    year: u32,
+    track: u32,
+    cover: Option<(Vec<u8>, String)>,
+}
+
+async fn fetch_cover_art(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
+    let mut artwork_id = val_i64(track, "artwork_id");
+    if artwork_id <= 0 {
+        artwork_id = lib.album_artwork_id(&val_id(track, "album_id"));
+    }
+    if artwork_id <= 0 {
+        return None;
+    }
+    let label = format!("{} - {}", lib.track_artist(track), val_str(track, "title"));
+    let url = state.ib.artwork_url(artwork_id, 1000);
+    match state.http.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let mime = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) if bytes.is_empty() => {
+                    state.sync.log(format!("Downloaded metadata: cover for {label} was empty; original cover kept"));
+                    None
+                }
+                Ok(bytes) if bytes.len() > MAX_COVER_BYTES => {
+                    state.sync.log(format!("Downloaded metadata: cover for {label} is larger than 15 MB; original cover kept"));
+                    None
+                }
+                Ok(bytes) => Some((bytes.to_vec(), mime)),
+                Err(err) => {
+                    state.sync.log(format!("Downloaded metadata: could not read cover for {label}: {err}; original cover kept"));
+                    None
+                }
+            }
+        }
+        Ok(resp) => {
+            state.sync.log(format!(
+                "Downloaded metadata: cover for {label} returned HTTP {}; original cover kept",
+                resp.status()
+            ));
+            None
+        }
+        Err(err) => {
+            state.sync.log(format!("Downloaded metadata: could not fetch cover for {label}: {err}; original cover kept"));
+            None
+        }
+    }
+}
+
+fn picture_mime(content_type: &str) -> MimeType {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("png") {
+        MimeType::Png
+    } else if ct.contains("gif") {
+        MimeType::Gif
+    } else if ct.contains("bmp") {
+        MimeType::Bmp
+    } else if ct.contains("tiff") {
+        MimeType::Tiff
+    } else {
+        MimeType::Jpeg
+    }
+}
+
+fn write_download_tags(path: &Path, tags: &DownloadTags) -> Result<()> {
+    let mut tagged = read_tagged(path).ok_or_else(|| anyhow!("file is not valid audio"))?;
+    // Always write to a primary tag (for example ID3v2 on MP3), not an old
+    // ID3v1-only tag that cannot hold a cover or long fields.
+    if tagged.primary_tag().is_none() {
+        let tag_type = tagged.file_type().primary_tag_type();
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    {
+        let use_primary = tagged.primary_tag_mut().is_some();
+        let tag = if use_primary { tagged.primary_tag_mut() } else { tagged.first_tag_mut() };
+        let Some(tag) = tag else {
+            bail!("file format has no tag that can be written");
+        };
+        if !tags.title.is_empty() {
+            tag.set_title(tags.title.clone());
+        } else {
+            tag.remove_title();
+        }
+        if !tags.artist.is_empty() {
+            tag.set_artist(tags.artist.clone());
+        } else {
+            tag.remove_artist();
+        }
+        if !tags.album.is_empty() {
+            tag.set_album(tags.album.clone());
+        } else {
+            tag.remove_album();
+        }
+        if !tags.album_artist.is_empty() {
+            tag.insert_text(ItemKey::AlbumArtist, tags.album_artist.clone());
+        } else {
+            let _ = tag.remove_key(&ItemKey::AlbumArtist);
+        }
+        if !tags.genre.is_empty() {
+            tag.set_genre(tags.genre.clone());
+        } else {
+            tag.remove_genre();
+        }
+        if tags.year > 0 {
+            tag.set_year(tags.year);
+        } else {
+            tag.remove_year();
+        }
+        if tags.track > 0 {
+            tag.set_track(tags.track);
+        } else {
+            tag.remove_track();
+        }
+        if let Some((data, mime)) = &tags.cover {
+            while !tag.pictures().is_empty() {
+                let _ = tag.remove_picture(0);
+            }
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront,
+                Some(picture_mime(mime)),
+                None,
+                data.clone(),
+            ));
+        }
+    }
+    tagged.save_to_path(path, WriteOptions::default()).context("write tags")?;
+    Ok(())
+}
+
 async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, quality: &str) -> Result<DownloadDone> {
     let mut candidates: Vec<(&str, String)> = Vec::new();
     if quality == "128" {
@@ -757,28 +1117,48 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
         candidates.push(("orig", target.to_string()));
         candidates.push(("128", swap_to_mp3(target)));
     }
+    let lib = state.library.snapshot();
+    let remote = remote_meta_for(&lib, track);
+    let mut tags = DownloadTags {
+        title: remote.meta.title.clone(),
+        artist: remote.meta.artist.clone(),
+        album: remote.meta.album.clone(),
+        album_artist: remote.meta.album_artist.clone(),
+        genre: remote.meta.genre.clone(),
+        year: remote.meta.year.max(0) as u32,
+        track: remote.meta.track.max(0) as u32,
+        cover: None,
+    };
     let mut last_err: Option<anyhow::Error> = None;
     for (q, relpath) in candidates {
         let abs = state.cfg.music_dir.join(&relpath);
         match download_attempt(state, track, &abs, q).await {
-            Ok(size) => {
-                if q == "128" {
-                    let abs_clone = abs.clone();
-                    let title = val_str(track, "title");
-                    let artist = {
-                        let lib = state.library.snapshot();
-                        lib.track_artist(track)
-                    };
-                    let album = {
-                        let lib = state.library.snapshot();
-                        lib.track_album(track)
-                    };
-                    let _ = tokio::task::spawn_blocking(move || {
-                        write_basic_tags(&abs_clone, &title, &artist, &album);
-                    })
-                    .await;
+            Ok(_) => {
+                tags.cover = fetch_cover_art(state, &lib, track).await;
+                let abs_clone = abs.clone();
+                let tags_for_write = tags.clone();
+                let rel_for_log = relpath.clone();
+                let cover_note = if tags.cover.is_some() {
+                    "and cover"
+                } else {
+                    "(no new cover fetched; existing cover kept)"
+                };
+                match tokio::task::spawn_blocking(move || write_download_tags(&abs_clone, &tags_for_write)).await {
+                    Ok(Ok(())) => state.sync.log(format!(
+                        "Downloaded metadata: wrote current iBroadcast tags {cover_note} to {rel_for_log}"
+                    )),
+                    Ok(Err(err)) => state.sync.log(format!(
+                        "Warning: downloaded {rel_for_log} but could not write the iBroadcast metadata: {err}"
+                    )),
+                    Err(err) => state.sync.log(format!(
+                        "Warning: downloaded {rel_for_log} but the metadata tag writer stopped: {err}"
+                    )),
                 }
-                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime: file_mtime(&abs) });
+                let (size, mtime) = match std::fs::metadata(&abs) {
+                    Ok(md) => (md.len(), mtime_of(&md)),
+                    Err(_) => (0, file_mtime(&abs)),
+                };
+                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime });
             }
             Err(err) => {
                 last_err = Some(err);
@@ -828,24 +1208,6 @@ async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, qual
     }
     tokio::fs::rename(&tmp, abs).await.with_context(|| "move download into place")?;
     Ok(total)
-}
-
-fn write_basic_tags(path: &Path, title: &str, artist: &str, album: &str) {
-    let Some(mut tagged) = read_tagged(path) else { return };
-    if tagged.primary_tag().is_none() && tagged.first_tag().is_none() {
-        tagged.insert_tag(Tag::new(TagType::Id3v2));
-    }
-    let tag = if let Some(tag) = tagged.primary_tag_mut() { tag } else if let Some(tag) = tagged.first_tag_mut() { tag } else { return };
-    if !title.is_empty() {
-        tag.set_title(title.to_string());
-    }
-    if !artist.is_empty() {
-        tag.set_artist(artist.to_string());
-    }
-    if !album.is_empty() {
-        tag.set_album(album.to_string());
-    }
-    let _ = tagged.save_to_path(path, WriteOptions::default());
 }
 
 // -- Repair and tag sync (mapped songs sent back to iBroadcast) -------------

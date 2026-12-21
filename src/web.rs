@@ -74,6 +74,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/library/recheck", post(api_library_recheck))
         .route("/api/library/status", get(api_library_status))
         .route("/api/sync/now", post(api_sync_now))
+        .route("/api/sync/next", post(api_sync_next))
         .route("/api/settings", post(api_settings))
         .route("/api/preview", get(api_preview))
         .route("/api/mirror/folders", post(api_mirror_folders))
@@ -586,6 +587,20 @@ async fn api_sync_now(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     }
     trigger_sync(&state);
     Ok(Json(json!({"ok": true, "started": true, "running": state.sync.status().running})))
+}
+
+/// Download and confirm only the next new iBroadcast song, for testing before
+/// the full sync is turned on or used. Works after checklist steps 1 to 4,
+/// even when Enable download sync is still off. What-if must be off.
+async fn api_sync_next(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    match sync::sync_next_song(&state).await {
+        Ok(report) => {
+            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+            Ok(Json(json!({ "ok": ok, "report": report })))
+        }
+        Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
+    }
 }
 
 async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
