@@ -17,6 +17,21 @@ pub fn now_iso_ms() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Change time of a file. Unlike mtime, user tools cannot set it, so it catches
+/// rewrites that kept the same size and modification time.
+pub fn file_ctime(meta: &std::fs::Metadata) -> f64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime() as f64 + meta.ctime_nsec() as f64 / 1_000_000_000.0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0.0
+    }
+}
+
 pub fn ts_iso(ts: i64) -> String {
     Utc.timestamp_opt(ts, 0)
         .single()

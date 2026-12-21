@@ -40,6 +40,7 @@ pub struct SyncStatus {
     pub metadata_updated: usize,
     pub audio_replaced: usize,
     pub artwork_updated: usize,
+    pub local_updated: usize,
     pub update_failed: usize,
     pub uploaded_to_ibroadcast: usize,
     pub upload_failed: usize,
@@ -206,6 +207,7 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         s.metadata_updated = 0;
         s.audio_replaced = 0;
         s.artwork_updated = 0;
+        s.local_updated = 0;
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
@@ -401,6 +403,8 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         counts.metadata += outcome.counts.metadata;
         counts.artwork += outcome.counts.artwork;
         counts.audio += outcome.counts.audio;
+        counts.local_files += outcome.counts.local_files;
+        counts.local_artwork += outcome.counts.local_artwork;
         counts.failed += outcome.counts.failed;
         update_last_error = outcome.last_error;
     }
@@ -408,6 +412,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         s.metadata_updated = counts.metadata;
         s.audio_replaced = counts.audio;
         s.artwork_updated = counts.artwork;
+        s.local_updated = counts.local_files;
         s.update_failed = counts.failed;
     });
     if let Some(err) = update_last_error {
@@ -436,6 +441,9 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     }
     if status.artwork_updated > 0 {
         summary.push_str(&format!(", {} cover updated", status.artwork_updated));
+    }
+    if status.local_updated > 0 {
+        summary.push_str(&format!(", {} local file(s) updated from iBroadcast", status.local_updated));
     }
     if status.update_failed > 0 {
         summary.push_str(&format!(", {} change(s) failed", status.update_failed));
@@ -489,6 +497,11 @@ async fn sync_one_download(
             done.relpath
         ),
     };
+    if !done.cover_fetched {
+        // The download kept the old or no cover: repair/tag sync fetches the
+        // current iBroadcast cover into the file on the next check.
+        row.remote.artwork_pending = true;
+    }
     row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
     if let Err(err) = state.store.set_sync_map(&row) {
         bail!(
@@ -579,6 +592,7 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
         s.metadata_updated = 0;
         s.audio_replaced = 0;
         s.artwork_updated = 0;
+        s.local_updated = 0;
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
@@ -1055,6 +1069,7 @@ struct DownloadDone {
     quality: String,
     size: u64,
     mtime: f64,
+    cover_fetched: bool,
 }
 
 fn swap_to_mp3(target: &str) -> String {
@@ -1097,11 +1112,51 @@ struct DownloadTags {
     cover: Option<(Vec<u8>, String)>,
 }
 
-async fn fetch_cover_art(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
-    let mut artwork_id = val_i64(track, "artwork_id");
-    if artwork_id <= 0 {
-        artwork_id = lib.album_artwork_id(&val_id(track, "album_id"));
+fn cover_fingerprint(mime: &str, data: &[u8]) -> String {
+    let mut h = Md5::new();
+    h.update(mime.as_bytes());
+    h.update(b"\0");
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+/// iBroadcast artwork for a track: its own artwork, else its album artwork.
+fn track_artwork_id(lib: &Library, track: &Value) -> i64 {
+    let own = val_i64(track, "artwork_id");
+    if own > 0 {
+        own
+    } else {
+        lib.album_artwork_id(&val_id(track, "album_id"))
     }
+}
+
+/// Fetch the current iBroadcast cover without log lines. Used to compare an
+/// older map row that has no saved iBroadcast artwork ID yet.
+async fn fetch_remote_cover(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
+    let artwork_id = track_artwork_id(lib, track);
+    if artwork_id <= 0 {
+        return None;
+    }
+    let url = state.ib.artwork_url(artwork_id, 1000);
+    let resp = state.http.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    Some((bytes.to_vec(), mime))
+}
+
+async fn fetch_cover_art(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
+    let artwork_id = track_artwork_id(lib, track);
     if artwork_id <= 0 {
         return None;
     }
@@ -1251,6 +1306,7 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
         match download_attempt(state, track, &abs, q).await {
             Ok(_) => {
                 tags.cover = fetch_cover_art(state, &lib, track).await;
+                let cover_fetched = tags.cover.is_some();
                 let abs_clone = abs.clone();
                 let tags_for_write = tags.clone();
                 let rel_for_log = relpath.clone();
@@ -1274,7 +1330,7 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
                     Ok(md) => (md.len(), mtime_of(&md)),
                     Err(_) => (0, file_mtime(&abs)),
                 };
-                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime });
+                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime, cover_fetched });
             }
             Err(err) => {
                 last_err = Some(err);
@@ -1331,6 +1387,89 @@ async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, qual
 const META_FIELDS: [&str; 7] = ["title", "artist", "album", "album_artist", "genre", "year", "track"];
 const MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
 
+fn is_pull_action(action: &str) -> bool {
+    action == "pull_metadata" || action == "pull_artwork"
+}
+
+fn set_meta_field(meta: &mut TrackMeta, field: &str, value: &str) {
+    match field {
+        "title" => meta.title = value.to_string(),
+        "artist" => meta.artist = value.to_string(),
+        "album" => meta.album = value.to_string(),
+        "album_artist" => meta.album_artist = value.to_string(),
+        "genre" => meta.genre = value.to_string(),
+        "year" => meta.year = value.trim().parse::<i64>().unwrap_or(0),
+        "track" => meta.track = value.trim().parse::<i64>().unwrap_or(0),
+        _ => {}
+    }
+}
+
+/// One iBroadcast metadata value in the same text form as `TrackMeta::field`.
+/// The year falls back to the album year when the track has no year of its own.
+fn remote_field(remote: &RemoteMeta, field: &str) -> String {
+    if field == "year" {
+        if remote.meta.year > 0 {
+            remote.meta.year.to_string()
+        } else if remote.album_year > 0 {
+            remote.album_year.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        remote.meta.field(field)
+    }
+}
+
+/// Fields edited in iBroadcast that the local file has not changed itself.
+fn remote_pull_fields(row: &SyncMapRow, local_meta: &TrackMeta, remote: &RemoteMeta) -> Vec<String> {
+    let mut fields = Vec::new();
+    for field in META_FIELDS {
+        let cur_local = local_meta.field(field);
+        let base_local = row.local_meta.field(field);
+        let cur_remote = remote_field(remote, field);
+        let base_remote = remote_field(&row.remote, field);
+        if cur_remote == base_remote {
+            continue;
+        }
+        // A local edit wins over an iBroadcast edit on the same field.
+        if cur_local != base_local {
+            continue;
+        }
+        // Do not clear a local tag when iBroadcast reports a blank value.
+        if cur_remote.is_empty() || cur_remote == cur_local {
+            continue;
+        }
+        fields.push(field.to_string());
+    }
+    fields
+}
+
+/// When both sides agree on a field, move its baseline to the agreed value.
+/// This keeps later changes in either direction detectable after a convergence
+/// (for example when both sides were edited to the same value).
+fn merge_agreed_baseline(row: &mut SyncMapRow, local_meta: &TrackMeta, remote: &RemoteMeta) -> bool {
+    let before_local = row.local_meta.clone();
+    let before_remote = row.remote.clone();
+    for field in META_FIELDS {
+        let cur_local = local_meta.field(field);
+        let cur_remote = remote_field(remote, field);
+        if cur_local != cur_remote {
+            continue;
+        }
+        set_meta_field(&mut row.local_meta, field, &cur_local);
+        if field == "year" {
+            row.remote.meta.year = remote.meta.year;
+            row.remote.album_year = remote.album_year;
+        } else {
+            set_meta_field(&mut row.remote.meta, field, &cur_remote);
+            if field == "album" {
+                row.remote.album_id = remote.album_id.clone();
+            }
+        }
+    }
+    before_local != row.local_meta || before_remote != row.remote
+}
+
 /// Repair and tag sync is on by default; the web UI can turn it off.
 pub fn two_way_enabled(state: &AppState) -> bool {
     state.store.get_setting("two_way_sync").as_deref() != Some("false")
@@ -1342,8 +1481,12 @@ pub struct UpdateItem {
     pub title: String,
     pub artist: String,
     pub relpath: String,
-    /// "metadata", "artwork" or "replace_audio"
+    /// "metadata", "artwork", "replace_audio", "pull_metadata" or "pull_artwork"
     pub action: String,
+    /// "to_ibroadcast" for changes sent to iBroadcast, "from_ibroadcast" for
+    /// changes applied to the local file.
+    #[serde(default)]
+    pub direction: String,
     pub fields: Vec<String>,
     pub artwork: bool,
     pub detail: String,
@@ -1366,6 +1509,7 @@ struct LocalSnapshot {
     md5: String,
     size: i64,
     mtime: f64,
+    ctime: f64,
     cover: Option<(Vec<u8>, String)>,
 }
 
@@ -1431,11 +1575,7 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
             let mime = pic.mime_type().map(|m| m.to_string()).unwrap_or_else(|| "image/jpeg".to_string());
             let data = pic.data();
             has_cover = true;
-            let mut h = Md5::new();
-            h.update(mime.as_bytes());
-            h.update(b"\0");
-            h.update(data);
-            cover_hash = hex::encode(h.finalize());
+            cover_hash = cover_fingerprint(&mime, data);
             if data.len() <= MAX_COVER_BYTES {
                 cover = Some((data.to_vec(), mime));
             }
@@ -1451,7 +1591,15 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
         cover_hash,
         has_cover,
     };
-    Some(LocalSnapshot { meta, props, md5, size: fs.len() as i64, mtime: mtime_of(&fs), cover })
+    Some(LocalSnapshot {
+        meta,
+        props,
+        md5,
+        size: fs.len() as i64,
+        mtime: mtime_of(&fs),
+        ctime: crate::util::file_ctime(&fs),
+        cover,
+    })
 }
 
 fn remote_meta_for(lib: &Library, track: &Value) -> RemoteMeta {
@@ -1469,6 +1617,8 @@ fn remote_meta_for(lib: &Library, track: &Value) -> RemoteMeta {
         },
         album_id,
         album_year: album.map(|a| val_i64(a, "year")).unwrap_or(0),
+        artwork_id: track_artwork_id(lib, track),
+        artwork_pending: false,
     }
 }
 
@@ -1483,6 +1633,7 @@ async fn build_map_row(state: &Arc<AppState>, lib: &Library, track: &Value, relp
         audio_md5: local.md5,
         file_size: local.size,
         file_mtime: local.mtime,
+        file_ctime: local.ctime,
         props: local.props,
         local_meta: local.meta,
         remote: remote_meta_for(lib, track),
@@ -1613,13 +1764,20 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
         }
         if !file.is_empty() && file != row.relpath && state.cfg.music_dir.join(&file).is_file() {
             let abs = state.cfg.music_dir.join(&file);
-            let size = std::fs::metadata(&abs).map(|m| m.len() as i64).unwrap_or(row.file_size);
-            let mtime = file_mtime(&abs);
+            let meta = std::fs::metadata(&abs).ok();
+            let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(row.file_size);
+            let mtime = meta.as_ref().map(mtime_of).unwrap_or(row.file_mtime);
+            // A rename changes ctime on some file systems; keep the saved file
+            // facts in step so the moved file still counts as synced.
+            let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
             let quality = downloads
                 .get(&row.track_id)
                 .map(|d| d.quality.clone())
                 .unwrap_or_else(|| "existing".to_string());
             row.relpath = file;
+            row.file_size = size;
+            row.file_mtime = mtime;
+            row.file_ctime = ctime;
             changed = true;
             moved += 1;
             let _ = state.store.set_download(&row.track_id, &row.relpath, size, mtime, &quality);
@@ -1760,6 +1918,7 @@ async fn link_pass(state: &Arc<AppState>, lib: &Arc<Library>, snap: &DwnSnapshot
                 audio_md5: String::new(),
                 file_size: 0,
                 file_mtime: 0.0,
+                file_ctime: 0.0,
                 props: AudioProps::default(),
                 local_meta: TrackMeta {
                     title: d.title.clone(),
@@ -2105,123 +2264,249 @@ pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, pers
             }
             continue;
         };
+        let mut relpath_changed = false;
         if relpath != row.relpath {
             row.relpath = relpath.clone();
+            relpath_changed = true;
             if persist {
                 let _ = state.store.set_sync_map(&row);
             }
         }
         let size = fs.len() as i64;
         let mtime = mtime_of(&fs);
+        let ctime = crate::util::file_ctime(&fs);
         let remote = remote_meta_for(lib, track);
-        // Fast path: nothing touched the file since the last snapshot.
-        if !row.audio_md5.is_empty() && size == row.file_size && (mtime - row.file_mtime).abs() <= 0.001 {
-            plan.unchanged += 1;
-            continue;
-        }
-        let task_abs = abs.clone();
-        let task_rel = relpath.clone();
-        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
-            plan.missing += 1;
-            continue;
-        };
-        if row.audio_md5.is_empty() {
-            row.relpath = relpath.clone();
-            row.audio_md5 = local.md5.clone();
-            row.file_size = local.size;
-            row.file_mtime = local.mtime;
-            row.props = local.props.clone();
-            row.local_meta = local.meta.clone();
-            row.remote = remote;
-            if persist {
-                let _ = state.store.set_sync_map(&row);
-            }
-            plan.unchanged += 1;
-            continue;
-        }
-        let file_changed = local.md5 != row.audio_md5;
-        let mut fields: Vec<String> = Vec::new();
-        if file_changed {
-            for f in META_FIELDS {
-                let now = local.meta.field(f);
-                if !now.is_empty() && now != row.local_meta.field(f) && now != remote.meta.field(f) {
-                    fields.push(f.to_string());
+        // Fast path: nothing touched the file since the last snapshot. The file
+        // keeps its saved local values, but iBroadcast edits are still checked.
+        let untouched = !row.audio_md5.is_empty()
+            && size == row.file_size
+            && (mtime - row.file_mtime).abs() <= 0.001
+            && row.file_ctime > 0.0
+            && (ctime - row.file_ctime).abs() <= 0.001;
+        let local_opt: Option<LocalSnapshot> = if untouched {
+            None
+        } else {
+            let task_abs = abs.clone();
+            let task_rel = relpath.clone();
+            match tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) {
+                Some(local) => Some(local),
+                None => {
+                    plan.missing += 1;
+                    continue;
                 }
             }
+        };
+        if let Some(local) = local_opt.as_ref() {
+            if row.audio_md5.is_empty() {
+                row.relpath = relpath.clone();
+                row.audio_md5 = local.md5.clone();
+                row.file_size = local.size;
+                row.file_mtime = local.mtime;
+                row.file_ctime = local.ctime;
+                row.props = local.props.clone();
+                row.local_meta = local.meta.clone();
+                row.remote = remote;
+                if persist {
+                    let _ = state.store.set_sync_map(&row);
+                }
+                plan.unchanged += 1;
+                continue;
+            }
         }
-        let cover_changed = local.props.has_cover && (!row.props.has_cover || local.props.cover_hash != row.props.cover_hash);
-        let audio_changed = local.props.format != row.props.format
-            || local.props.bitrate.abs_diff(row.props.bitrate) > 16
-            || local.props.sample_rate != row.props.sample_rate
-            || local.props.channels != row.props.channels
-            || (local.props.duration_ms - row.props.duration_ms).abs() > 1500;
-        let title = if local.meta.title.is_empty() { remote.meta.title.clone() } else { local.meta.title.clone() };
-        let artist = if local.meta.artist.is_empty() { remote.meta.artist.clone() } else { local.meta.artist.clone() };
-        let (action, item_fields, artwork, detail) = if file_changed && audio_changed {
-            let all: Vec<String> = META_FIELDS
-                .iter()
-                .filter(|f| {
-                    let want = local.meta.field(f);
-                    !want.is_empty() && want != remote.meta.field(f)
-                })
-                .map(|f| f.to_string())
-                .collect();
-            let detail = format!(
-                "{} {} kbps -> {} {} kbps",
-                if row.props.format.is_empty() { "?" } else { row.props.format.as_str() },
-                row.props.bitrate,
-                if local.props.format.is_empty() { "?" } else { local.props.format.as_str() },
-                local.props.bitrate
-            );
-            ("replace_audio", all, cover_changed, detail)
-        } else if !fields.is_empty() || cover_changed {
-            let mut detail_parts = fields.clone();
-            if cover_changed {
+        let (local_meta_owned, local_props_owned) = match local_opt.as_ref() {
+            Some(local) => (local.meta.clone(), local.props.clone()),
+            None => (row.local_meta.clone(), row.props.clone()),
+        };
+        let local_meta = &local_meta_owned;
+        let local_props = &local_props_owned;
+        // Local -> iBroadcast: tag edits, cover changes and audio repairs or upgrades.
+        let mut fields: Vec<String> = Vec::new();
+        let mut cover_changed = false;
+        let mut audio_changed = false;
+        let mut file_changed = false;
+        if let Some(local) = local_opt.as_ref() {
+            file_changed = local.md5 != row.audio_md5;
+            if file_changed {
+                for f in META_FIELDS {
+                    let now = local.meta.field(f);
+                    if !now.is_empty() && now != row.local_meta.field(f) && now != remote.meta.field(f) {
+                        fields.push(f.to_string());
+                    }
+                }
+            }
+            cover_changed = local.props.has_cover && (!row.props.has_cover || local.props.cover_hash != row.props.cover_hash);
+            audio_changed = local.props.format != row.props.format
+                || local.props.bitrate.abs_diff(row.props.bitrate) > 16
+                || local.props.sample_rate != row.props.sample_rate
+                || local.props.channels != row.props.channels
+                || (local.props.duration_ms - row.props.duration_ms).abs() > 1500;
+        }
+        let local_cover_touched = local_props.has_cover != row.props.has_cover || local_props.cover_hash != row.props.cover_hash;
+        // iBroadcast -> local: fields edited in iBroadcast that the local file has not changed.
+        let mut pull_fields = remote_pull_fields(&row, local_meta, &remote);
+        let mut pull_artwork = false;
+        let legacy_artwork_baseline = row.remote.artwork_id < 0;
+        if remote.artwork_id > 0 {
+            if row.remote.artwork_pending && !local_cover_touched {
+                // A download could not fetch the cover; fill it from iBroadcast.
+                pull_artwork = true;
+            } else if legacy_artwork_baseline {
+                // Older map row without an artwork ID: do not guess which side
+                // changed. Save the current iBroadcast artwork ID as the baseline;
+                // only later artwork ID changes are pulled.
+            } else if !local_cover_touched && row.remote.artwork_id != remote.artwork_id {
+                pull_artwork = true;
+            }
+        }
+        let mut push_item: Option<UpdateItem> = None;
+        if let Some(local) = local_opt.as_ref() {
+            let title = if local.meta.title.is_empty() { remote.meta.title.clone() } else { local.meta.title.clone() };
+            let artist = if local.meta.artist.is_empty() { remote.meta.artist.clone() } else { local.meta.artist.clone() };
+            let built = if file_changed && audio_changed {
+                let all: Vec<String> = META_FIELDS
+                    .iter()
+                    .filter(|f| {
+                        let want = local.meta.field(f);
+                        !want.is_empty() && want != remote.meta.field(f)
+                    })
+                    .map(|f| f.to_string())
+                    .collect();
+                let detail = format!(
+                    "{} {} kbps -> {} {} kbps",
+                    if row.props.format.is_empty() { "?" } else { row.props.format.as_str() },
+                    row.props.bitrate,
+                    if local.props.format.is_empty() { "?" } else { local.props.format.as_str() },
+                    local.props.bitrate
+                );
+                Some(("replace_audio", all, cover_changed, detail))
+            } else if !fields.is_empty() || cover_changed {
+                let mut detail_parts = fields.clone();
+                if cover_changed {
+                    detail_parts.push("cover".to_string());
+                }
+                let action = if fields.is_empty() { "artwork" } else { "metadata" };
+                Some((action, fields.clone(), cover_changed, detail_parts.join(", ")))
+            } else {
+                None
+            };
+            if let Some((action, item_fields, artwork, detail)) = built {
+                push_item = Some(UpdateItem {
+                    track_id: row.track_id.clone(),
+                    title,
+                    artist,
+                    relpath: relpath.clone(),
+                    action: action.to_string(),
+                    direction: "to_ibroadcast".to_string(),
+                    fields: item_fields,
+                    artwork,
+                    detail,
+                });
+            }
+        }
+        // An audio replacement uploads the file with its own tags and cover.
+        if push_item.as_ref().map(|i| i.action == "replace_audio").unwrap_or(false) {
+            pull_fields.clear();
+            pull_artwork = false;
+        }
+        let has_push = push_item.is_some();
+        let has_pull = !pull_fields.is_empty() || pull_artwork;
+        if persist && !has_push && !has_pull {
+            // Nothing to send in either direction: move the saved snapshot up to
+            // date. This clears a false "changed" state after a harmless rewrite.
+            let old_md5 = row.audio_md5.clone();
+            let old_size = row.file_size;
+            let old_mtime = row.file_mtime;
+            let old_ctime = row.file_ctime;
+            let old_props = row.props.clone();
+            let old_artwork = row.remote.artwork_id;
+            let old_pending = row.remote.artwork_pending;
+            if let Some(local) = local_opt.as_ref() {
+                row.audio_md5 = local.md5.clone();
+                row.file_size = local.size;
+                row.file_mtime = local.mtime;
+                row.file_ctime = local.ctime;
+                row.props = local.props.clone();
+            }
+            let agreed = merge_agreed_baseline(&mut row, local_meta, &remote);
+            if legacy_artwork_baseline
+                || (old_pending && (remote.artwork_id <= 0 || local_cover_touched))
+            {
+                row.remote.artwork_id = remote.artwork_id;
+                row.remote.artwork_pending = false;
+            }
+            let identity_changed = old_md5 != row.audio_md5
+                || old_size != row.file_size
+                || old_mtime != row.file_mtime
+                || old_ctime != row.file_ctime
+                || old_props != row.props;
+            if relpath_changed
+                || agreed
+                || old_artwork != row.remote.artwork_id
+                || old_pending != row.remote.artwork_pending
+                || identity_changed
+            {
+                row.updated_at = now_iso();
+                let _ = state.store.set_sync_map(&row);
+            }
+        }
+        if let Some(item) = push_item {
+            plan.items.push(item);
+        }
+        if has_pull {
+            let title = if remote.meta.title.is_empty() { local_meta.title.clone() } else { remote.meta.title.clone() };
+            let artist = if remote.meta.artist.is_empty() { local_meta.artist.clone() } else { remote.meta.artist.clone() };
+            let mut detail_parts = pull_fields.clone();
+            if pull_artwork {
                 detail_parts.push("cover".to_string());
             }
-            let action = if fields.is_empty() { "artwork" } else { "metadata" };
-            (action, fields, cover_changed, detail_parts.join(", "))
-        } else {
+            let action = if pull_fields.is_empty() { "pull_artwork" } else { "pull_metadata" };
+            plan.items.push(UpdateItem {
+                track_id: row.track_id.clone(),
+                title,
+                artist,
+                relpath,
+                action: action.to_string(),
+                direction: "from_ibroadcast".to_string(),
+                fields: pull_fields,
+                artwork: pull_artwork,
+                detail: detail_parts.join(", "),
+            });
+        }
+        if !has_push && !has_pull {
             plan.unchanged += 1;
-            continue;
-        };
-        plan.items.push(UpdateItem {
-            track_id: row.track_id.clone(),
-            title,
-            artist,
-            relpath,
-            action: action.to_string(),
-            fields: item_fields,
-            artwork,
-            detail,
-        });
+        }
     }
     plan
 }
 
-fn update_counts(plan: &UpdatePlan) -> (usize, usize, usize) {
+fn update_counts(plan: &UpdatePlan) -> (usize, usize, usize, usize, usize) {
     let meta = plan.items.iter().filter(|i| i.action == "metadata").count();
     let audio = plan.items.iter().filter(|i| i.action == "replace_audio").count();
-    let art = plan.items.iter().filter(|i| i.action != "metadata" && i.action != "replace_audio").count()
-        + plan.items.iter().filter(|i| i.action == "metadata" && i.artwork).count();
-    (meta, audio, art)
+    let art = plan.items.iter().filter(|i| i.action == "artwork" || (i.action == "metadata" && i.artwork)).count();
+    let local_files = plan.items.iter().filter(|i| is_pull_action(&i.action)).count();
+    let local_art = plan.items.iter().filter(|i| is_pull_action(&i.action) && i.artwork).count();
+    (meta, audio, art, local_files, local_art)
 }
 
 fn log_update_summary(state: &Arc<AppState>, plan: &UpdatePlan) {
     if !plan.enabled {
         return;
     }
-    let (meta, audio, art) = update_counts(plan);
+    let (meta, audio, art, local_files, local_art) = update_counts(plan);
     if plan.items.is_empty() {
         state.sync.log(format!(
-            "Repair/tag sync: {} mapped song(s) checked, no changes to send to iBroadcast",
+            "Repair/tag sync: {} mapped song(s) checked, no changes to send to iBroadcast or apply from iBroadcast",
             plan.scanned
         ));
     } else {
-        state.sync.log(format!(
+        let mut line = format!(
             "Repair/tag sync: {} mapped song(s) checked, {} metadata update(s), {} audio replacement(s), {} cover update(s) to send to iBroadcast",
             plan.scanned, meta, audio, art
-        ));
+        );
+        if local_files > 0 {
+            line.push_str(&format!(", {} local file update(s) ({} cover(s)) from iBroadcast", local_files, local_art));
+        }
+        state.sync.log(line);
     }
 }
 
@@ -2238,6 +2523,10 @@ fn log_update_preview(state: &Arc<AppState>, plan: &UpdatePlan) {
                 if item.fields.is_empty() { String::new() } else { format!("; tags: {}", item.fields.join(", ")) }
             )),
             "artwork" => state.sync.log(format!("Would update cover art in iBroadcast: {}", item.relpath)),
+            "pull_metadata" | "pull_artwork" => state.sync.log(format!(
+                "Would update local file from iBroadcast: {} - {} ({})",
+                item.artist, item.title, item.detail
+            )),
             _ => state.sync.log(format!(
                 "Would update metadata in iBroadcast: {} - {} ({}){}",
                 item.artist,
@@ -2257,6 +2546,8 @@ struct UpdateCounts {
     metadata: usize,
     artwork: usize,
     audio: usize,
+    local_files: usize,
+    local_artwork: usize,
     failed: usize,
 }
 
@@ -2364,7 +2655,7 @@ async fn apply_metadata_patch(
     Ok(applied)
 }
 
-async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapshot, cache: &mut HashMap<String, i64>) -> Result<()> {
+async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapshot, cache: &mut HashMap<String, i64>) -> Result<i64> {
     let Some((data, mime)) = local.cover.clone() else {
         bail!("local file has no cover image to upload");
     };
@@ -2383,7 +2674,7 @@ async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapsho
         id
     };
     state.ib.set_artwork(&[track_id], artwork_id).await?;
-    Ok(())
+    Ok(artwork_id)
 }
 
 struct Touched {
@@ -2416,6 +2707,7 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
         if let Ok(md) = std::fs::metadata(state.cfg.music_dir.join(&t.relpath)) {
             row.file_size = md.len() as i64;
             row.file_mtime = mtime_of(&md);
+            row.file_ctime = crate::util::file_ctime(&md);
         }
         let mut unconfirmed: Vec<String> = Vec::new();
         if let Some(track) = fresh_lib.track(&t.track_id) {
@@ -2633,8 +2925,10 @@ async fn finish_replacement(
     let fresh = state.library.snapshot();
     let remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
     let abs = state.cfg.music_dir.join(relpath);
-    let size = std::fs::metadata(&abs).map(|m| m.len() as i64).unwrap_or(local.size);
-    let mtime = file_mtime(&abs);
+    let meta_now = std::fs::metadata(&abs).ok();
+    let size = meta_now.as_ref().map(|m| m.len() as i64).unwrap_or(local.size);
+    let mtime = meta_now.as_ref().map(mtime_of).unwrap_or(local.mtime);
+    let ctime = meta_now.as_ref().map(crate::util::file_ctime).unwrap_or(local.ctime);
     let old_quality = state
         .store
         .all_downloads()
@@ -2652,6 +2946,7 @@ async fn finish_replacement(
         audio_md5: local.md5.clone(),
         file_size: size,
         file_mtime: mtime,
+        file_ctime: ctime,
         props: local.props.clone(),
         local_meta: local.meta.clone(),
         remote,
@@ -2965,14 +3260,33 @@ async fn finish_new_upload(
         bail!("uploaded track {new_id} is not in the iBroadcast library yet; the next upload run finishes it without uploading again");
     };
     let desired = desired_upload_meta(local, d);
-    let remote = remote_meta_for(&fresh, &new_track);
+    let mut remote = remote_meta_for(&fresh, &new_track);
     let all_fields: Vec<String> = META_FIELDS.iter().map(|f| f.to_string()).collect();
     apply_metadata_patch(state, resolver, new_id, &remote, &desired, &all_fields)
         .await
         .with_context(|| format!("could not set tags on uploaded track {new_id}; the next upload run finishes it without uploading again"))?;
+    let mut pushed_artwork: Option<i64> = None;
     if local.props.has_cover {
-        if let Err(err) = push_artwork(state, new_id, local, artwork_cache).await {
-            state.sync.log(format!("Uploaded {file} as track {new_id}, but could not set its cover: {err}"));
+        match push_artwork(state, new_id, local, artwork_cache).await {
+            Ok(id) => pushed_artwork = Some(id),
+            Err(err) => state.sync.log(format!("Uploaded {file} as track {new_id}, but could not set its cover: {err}")),
+        }
+    }
+    // Save what iBroadcast now has as the baseline for later two-way checks.
+    if state.library.refresh(&state.ib, true, 0).await.is_ok() {
+        let refreshed = state.library.snapshot();
+        if let Some(t) = refreshed.track(&new_key) {
+            remote = remote_meta_for(&refreshed, t);
+        }
+    } else {
+        for f in META_FIELDS {
+            let want = desired.field(f);
+            if !want.is_empty() {
+                set_meta_field(&mut remote.meta, f, &want);
+            }
+        }
+        if let Some(id) = pushed_artwork {
+            remote.artwork_id = id;
         }
     }
     let quality = if crate::downtify::is_outside_shared_folder(file) && !state.cfg.music_dir.join(file).is_file() {
@@ -2988,6 +3302,7 @@ async fn finish_new_upload(
         audio_md5: local.md5.clone(),
         file_size: local.size,
         file_mtime: local.mtime,
+        file_ctime: local.ctime,
         props: local.props.clone(),
         local_meta: local.meta.clone(),
         remote,
@@ -3607,6 +3922,7 @@ pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<Uploa
         s.metadata_updated = 0;
         s.audio_replaced = 0;
         s.artwork_updated = 0;
+        s.local_updated = 0;
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
@@ -3679,13 +3995,152 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
     Ok(report)
 }
 
+/// Apply iBroadcast tag and cover edits to a mapped local file. Only the listed
+/// fields change; the audio, other tags and any local edits stay as they are.
+async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem) -> Result<()> {
+    let Some(mut row) = state.store.get_sync_map(&item.track_id) else {
+        bail!("mapped song not found in the map");
+    };
+    let Some(track) = lib.track(&item.track_id) else {
+        bail!("iBroadcast song is gone");
+    };
+    let remote = remote_meta_for(lib, track);
+    let abs = state.cfg.music_dir.join(&row.relpath);
+    let task_abs = abs.clone();
+    let task_rel = row.relpath.clone();
+    let Some(before) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+        bail!("file is no longer readable: {}", row.relpath);
+    };
+    let mut tags = DownloadTags {
+        title: before.meta.title.clone(),
+        artist: before.meta.artist.clone(),
+        album: before.meta.album.clone(),
+        album_artist: before.meta.album_artist.clone(),
+        genre: before.meta.genre.clone(),
+        year: before.meta.year.max(0) as u32,
+        track: before.meta.track.max(0) as u32,
+        cover: None,
+    };
+    for f in &item.fields {
+        match f.as_str() {
+            "title" => tags.title = remote.meta.title.clone(),
+            "artist" => tags.artist = remote.meta.artist.clone(),
+            "album" => tags.album = remote.meta.album.clone(),
+            "album_artist" => tags.album_artist = remote.meta.album_artist.clone(),
+            "genre" => tags.genre = remote.meta.genre.clone(),
+            "year" => tags.year = remote_field(&remote, "year").parse::<u32>().unwrap_or(0),
+            "track" => tags.track = remote.meta.track.max(0) as u32,
+            _ => {}
+        }
+    }
+    if item.artwork {
+        let (data, mime) = fetch_remote_cover(state, lib, track)
+            .await
+            .ok_or_else(|| anyhow!("could not fetch the iBroadcast cover"))?;
+        tags.cover = Some((data, mime));
+    }
+    let write_abs = abs.clone();
+    tokio::task::spawn_blocking(move || write_download_tags(&write_abs, &tags))
+        .await
+        .map_err(|err| anyhow!("tag writer stopped: {err}"))?
+        .with_context(|| format!("write local file {}", row.relpath))?;
+    let task_abs = abs.clone();
+    let task_rel = row.relpath.clone();
+    let Some(after) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+        bail!("file is no longer readable after updating: {}", row.relpath);
+    };
+    // Keep the old file identity baseline here. The re-plan after pulls reads
+    // the changed file once, so local edits that were already in it are still
+    // found and sent to iBroadcast. With no local edits left, the re-plan moves
+    // the baseline up to date by itself.
+    let old_cover_hash = row.props.cover_hash.clone();
+    let old_has_cover = row.props.has_cover;
+    row.props = after.props.clone();
+    if !item.artwork {
+        // Only a pulled cover moves the saved cover baseline; a local cover
+        // change on the same file must still be found after the tag pull.
+        row.props.cover_hash = old_cover_hash;
+        row.props.has_cover = old_has_cover;
+    }
+    for f in &item.fields {
+        let value = remote_field(&remote, f);
+        set_meta_field(&mut row.local_meta, f, &value);
+        if f == "year" {
+            row.remote.meta.year = remote.meta.year;
+            row.remote.album_year = remote.album_year;
+        } else {
+            set_meta_field(&mut row.remote.meta, f, &remote.meta.field(f));
+        }
+    }
+    if item.artwork {
+        row.remote.artwork_id = remote.artwork_id;
+        row.remote.artwork_pending = false;
+    }
+    row.updated_at = now_iso();
+    state.store.set_sync_map(&row)?;
+    let quality = state.store.all_downloads().get(&row.track_id).map(|d| d.quality.clone());
+    if let Some(quality) = quality {
+        let _ = state.store.set_download(&row.track_id, &row.relpath, after.size, after.mtime, &quality);
+    }
+    Ok(())
+}
+
 async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOutcome {
     let mut outcome = UpdateOutcome { counts: UpdateCounts::default(), stopped_for_dry: false, last_error: None };
+    let mut failed_pull_tracks: HashSet<String> = HashSet::new();
+    let mut had_pull_items = false;
+    // First bring iBroadcast edits into the local files.
+    {
+        let pull_lib = state.library.snapshot();
+        for item in plan.items.iter().filter(|i| is_pull_action(&i.action)) {
+            had_pull_items = true;
+            if dry_run_enabled(state) {
+                outcome.stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while sync was running: stopped applying iBroadcast changes to local files");
+                break;
+            }
+            match apply_pull_item(state, &pull_lib, item).await {
+                Ok(()) => {
+                    outcome.counts.local_files += 1;
+                    if item.artwork {
+                        outcome.counts.local_artwork += 1;
+                    }
+                    state.sync.log(format!(
+                        "Updated local file from iBroadcast: {} - {} ({})",
+                        item.artist, item.title, item.detail
+                    ));
+                }
+                Err(err) => {
+                    outcome.counts.failed += 1;
+                    failed_pull_tracks.insert(item.track_id.clone());
+                    let msg = format!("could not update local file from iBroadcast for {} - {}: {err}", item.artist, item.title);
+                    state.sync.log(format!("Failed: {msg}"));
+                    outcome.last_error = Some(msg);
+                }
+            }
+        }
+    }
+    if outcome.stopped_for_dry {
+        return outcome;
+    }
     let lib = state.library.snapshot();
+    // After local files were updated from iBroadcast, plan the remaining local
+    // edits again so both directions can settle in the same sync.
+    let push_items: Vec<UpdateItem> = if had_pull_items {
+        compute_update_plan(state, &lib, true)
+            .await
+            .items
+            .into_iter()
+            .filter(|i| !is_pull_action(&i.action) && !failed_pull_tracks.contains(&i.track_id))
+            .collect()
+    } else {
+        plan.items.iter().filter(|i| !is_pull_action(&i.action)).cloned().collect()
+    };
     let mut resolver = ArtistResolver::new(&lib);
     let mut artwork_cache: HashMap<String, i64> = HashMap::new();
     let mut touched: Vec<Touched> = Vec::new();
-    for item in &plan.items {
+    for item in &push_items {
         if dry_run_enabled(state) {
             outcome.stopped_for_dry = true;
             state.sync.update(|s| s.dry_run = true);
@@ -3731,7 +4186,7 @@ async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOu
         }
         if errors.is_empty() && (item.artwork || item.action == "artwork") {
             match push_artwork(state, track_id, &local, &mut artwork_cache).await {
-                Ok(()) => did_artwork = true,
+                Ok(_) => did_artwork = true,
                 Err(err) => errors.push(format!("cover: {err}")),
             }
         }

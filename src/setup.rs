@@ -585,7 +585,12 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
                     Ok(meta) => {
                         let size = meta.len() as i64;
                         let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                        if row.audio_md5.is_empty() || size != row.file_size || (mtime - row.file_mtime).abs() > 0.001 {
+                        let ctime = crate::util::file_ctime(&meta);
+                        if row.audio_md5.is_empty()
+                            || size != row.file_size
+                            || (mtime - row.file_mtime).abs() > 0.001
+                            || (row.file_ctime > 0.0 && (ctime - row.file_ctime).abs() > 0.001)
+                        {
                             ("changed", false)
                         } else {
                             ("synced", true)

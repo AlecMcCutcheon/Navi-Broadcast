@@ -113,6 +113,8 @@ struct Fake {
     upload_wrong_id: bool,
     library_down: bool,
     fail_library_after_upload: bool,
+    fail_artwork: bool,
+    fail_artwork_id: Option<i64>,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -485,9 +487,22 @@ async fn fake_stream(State(fake): State<FakeRef>, AxPath(rest): AxPath<String>, 
     }
 }
 
-async fn fake_artwork(State(_fake): State<FakeRef>, AxPath(rest): AxPath<String>) -> Response {
-    let _ = rest;
-    (StatusCode::OK, [("content-type", "image/jpeg")], b"FAKEJPEG".to_vec()).into_response()
+async fn fake_artwork(State(fake): State<FakeRef>, AxPath(rest): AxPath<String>) -> Response {
+    // Artwork IDs 7000 and up serve distinct bytes so tests can check cover pulls.
+    let id: i64 = rest.split(['-', '/']).find_map(|s| s.parse().ok()).unwrap_or(0);
+    let fail = {
+        let f = fake.lock().unwrap();
+        f.fail_artwork || f.fail_artwork_id == Some(id)
+    };
+    if fail {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "artwork error").into_response();
+    }
+    let body = if id >= 7000 {
+        format!("FAKEJPEG-{id}").into_bytes()
+    } else {
+        b"FAKEJPEG".to_vec()
+    };
+    (StatusCode::OK, [("content-type", "image/jpeg")], body).into_response()
 }
 
 fn md5_bytes(data: &[u8]) -> String {
@@ -2000,6 +2015,351 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     assert_eq!(st["sync"]["metadata_updated"], json!(0));
     assert_eq!(ctx.fake.lock().unwrap().api_calls.len(), calls_before, "two-way off must not call iBroadcast write modes");
     assert_eq!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 2002).unwrap().title, "Orig Song");
+}
+
+#[tokio::test]
+async fn two_way_sync_pulls_ibroadcast_edits_and_handles_conflicts() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    assert!(path102.is_file());
+    let row102 = ctx.state.store.get_sync_map("102").expect("track 102 mapped");
+    assert_eq!(row102.remote.artwork_id, 8, "artwork ID baseline saved");
+    assert!(row102.file_ctime > 0.0, "ctime baseline saved");
+
+    // Older map rows without an artwork ID: the first real sync saves the current
+    // iBroadcast artwork ID as the baseline and never overwrites the local cover.
+    {
+        let mut old = row102.clone();
+        old.remote.artwork_id = -1;
+        old.file_ctime = 0.0;
+        ctx.state.store.set_sync_map(&old).unwrap();
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().artwork_id = 7004;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert!(
+        !preview["updates"]["items"].as_array().unwrap().iter().any(|i| i["track_id"] == json!("102")),
+        "old row with a different cover must not be pulled: {preview}"
+    );
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(0), "sync: {st}");
+    let row102 = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row102.remote.artwork_id, 7004, "baseline artwork ID stored, local cover kept");
+    assert!(row102.file_ctime > 0.0, "ctime baseline stored");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().expect("local cover").data(), b"FAKEJPEG", "old row kept its local cover");
+
+    // A later iBroadcast artwork ID change is detected against the saved baseline.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().artwork_id = 7005;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    assert_eq!(items[0]["direction"], json!("from_ibroadcast"), "{:?}", items[0]);
+    assert_eq!(items[0]["action"], json!("pull_artwork"), "{:?}", items[0]);
+    assert_eq!(items[0]["artwork"], json!(true), "{:?}", items[0]);
+    assert!(items[0]["fields"].as_array().unwrap().is_empty(), "{:?}", items[0]);
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["artwork_updated"], json!(0), "sync: {st}");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().unwrap().data(), b"FAKEJPEG-7005");
+    assert_eq!(ctx.state.store.get_sync_map("102").unwrap().remote.artwork_id, 7005);
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+
+    // iBroadcast tag and cover edits show in What-if and are applied to the local file.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = "Remote Title".into();
+        t.genre = "Remote Jazz".into();
+        t.year = 2026;
+        t.artwork_id = 7001;
+        f.albums.get_mut(&2).unwrap().name = "Remote Album".into();
+        f.albums.get_mut(&2).unwrap().year = 2026;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    let item = items[0];
+    assert_eq!(item["direction"], json!("from_ibroadcast"), "{item}");
+    assert_eq!(item["action"], json!("pull_metadata"), "{item}");
+    assert_eq!(item["artwork"], json!(true), "{item}");
+    let fields: Vec<&str> = item["fields"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for want in ["title", "genre", "year", "album"] {
+        assert!(fields.contains(&want), "fields: {fields:?}");
+    }
+    let before_tag = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(before_tag.primary_tag().unwrap().title().as_deref(), Some("Orig Song"), "preview must not change the local file");
+    let api_before = ctx.fake.lock().unwrap().api_calls.len();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    assert_eq!(st["sync"]["artwork_updated"], json!(0), "sync: {st}");
+    assert!(
+        ctx.fake.lock().unwrap().api_calls[api_before..].iter().all(|m| m != "update_track" && m != "update_album" && m != "set_artwork"),
+        "pulling iBroadcast edits must not write to iBroadcast"
+    );
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    let tag = tagged.primary_tag().expect("tags");
+    assert_eq!(tag.title().as_deref(), Some("Remote Title"));
+    assert_eq!(tag.genre().as_deref(), Some("Remote Jazz"));
+    assert_eq!(tag.year(), Some(2026));
+    assert_eq!(tag.album().as_deref(), Some("Remote Album"));
+    assert_eq!(tag.pictures().first().expect("pulled cover").data(), b"FAKEJPEG-7001");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+
+    // Local and iBroadcast edits on different fields settle in the same sync.
+    edit_tags(&path102, |tag| tag.set_genre("Local Genre".to_string()));
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = "Remote Title 2".into();
+        t.artwork_id = 7002;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).cloned().collect();
+    assert_eq!(items.len(), 2, "preview: {preview}");
+    assert!(
+        items.iter().any(|i| i["direction"] == json!("to_ibroadcast") && i["action"] == json!("metadata") && i["fields"] == json!(["genre"])),
+        "{items:?}"
+    );
+    assert!(
+        items.iter().any(|i| i["direction"] == json!("from_ibroadcast") && i["action"] == json!("pull_metadata") && i["artwork"] == json!(true)),
+        "{items:?}"
+    );
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter().find(|t| t.id == 102).unwrap();
+        assert_eq!(t.title, "Remote Title 2", "iBroadcast title edit kept");
+        assert_eq!(t.genre, "Local Genre", "local genre edit pushed");
+        assert_eq!(t.artwork_id, 7002, "iBroadcast artwork kept (local cover did not change)");
+    }
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    let tag = tagged.primary_tag().unwrap();
+    assert_eq!(tag.title().as_deref(), Some("Remote Title 2"));
+    assert_eq!(tag.genre().as_deref(), Some("Local Genre"));
+    assert_eq!(tag.pictures().first().unwrap().data(), b"FAKEJPEG-7002");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+
+    // When both sides changed the cover, the local cover wins; a remote tag edit still comes down.
+    edit_tags(&path102, |tag| {
+        while !tag.pictures().is_empty() {
+            let _ = tag.remove_picture(0);
+        }
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"LOCALCOVERWIN".to_vec(),
+        ));
+    });
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.artwork_id = 7003;
+        t.genre = "Remote Genre Final".into();
+        f.next_artwork_id = 950;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).cloned().collect();
+    assert_eq!(items.len(), 2, "preview: {preview}");
+    assert!(
+        items.iter().any(|i| i["direction"] == json!("to_ibroadcast") && i["artwork"] == json!(true) && i["fields"].as_array().unwrap().is_empty()),
+        "local cover push: {items:?}"
+    );
+    let pull = items.iter().find(|i| i["direction"] == json!("from_ibroadcast")).expect("remote genre pull");
+    assert_eq!(pull["artwork"], json!(false), "cover conflict goes to local: {pull}");
+    assert_eq!(pull["fields"], json!(["genre"]), "{pull}");
+    let uploads_before = ctx.fake.lock().unwrap().artwork_upload_calls;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["artwork_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.artwork_upload_calls, uploads_before + 1, "local cover uploaded once");
+        let t = f.tracks.iter().find(|t| t.id == 102).unwrap();
+        assert_eq!(t.artwork_id, 951, "iBroadcast got the uploaded local cover");
+        assert_eq!(t.genre, "Remote Genre Final");
+    }
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    let tag = tagged.primary_tag().unwrap();
+    assert_eq!(tag.genre().as_deref(), Some("Remote Genre Final"));
+    assert_eq!(tag.pictures().first().unwrap().data(), b"LOCALCOVERWIN", "local cover kept");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+
+    // Same-field conflict: the local edit wins and is pushed; the iBroadcast value is not pulled back.
+    edit_tags(&path102, |tag| tag.set_title("Local Wins Title".to_string()));
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = "Remote Loses Title".into();
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).cloned().collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    assert_eq!(items[0]["direction"], json!("to_ibroadcast"), "{items:?}");
+    assert_eq!(items[0]["action"], json!("metadata"), "{items:?}");
+    assert_eq!(items[0]["fields"], json!(["title"]), "{items:?}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["local_updated"], json!(0), "sync: {st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter().find(|t| t.id == 102).unwrap();
+        assert_eq!(t.title, "Local Wins Title", "local title pushed");
+    }
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().title().as_deref(), Some("Local Wins Title"));
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+
+    // A failed iBroadcast cover fetch leaves the local file and baseline untouched; the next sync retries.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.fail_artwork_id = Some(7006);
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().artwork_id = 7006;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).cloned().collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    assert_eq!(items[0]["action"], json!("pull_artwork"), "{items:?}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    assert_eq!(st["sync"]["update_failed"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["local_updated"], json!(0), "sync: {st}");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().unwrap().data(), b"LOCALCOVERWIN", "failed pull kept the local cover");
+    assert_eq!(ctx.state.store.get_sync_map("102").unwrap().remote.artwork_id, 951, "failed pull kept the artwork baseline");
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.fail_artwork_id = None;
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().artwork_id = 7007;
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).cloned().collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    assert_eq!(items[0]["action"], json!("pull_artwork"), "{items:?}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().unwrap().data(), b"FAKEJPEG-7007");
+    assert_eq!(ctx.state.store.get_sync_map("102").unwrap().remote.artwork_id, 7007);
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn failed_download_cover_fetch_is_repaired_on_next_sync() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().fail_artwork = true;
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    let path103 = ctx.music_dir.join("Low Artist").join("Low Album").join("Low Artist - Low Only Song.mp3");
+    for id in ["102", "103"] {
+        let row = ctx.state.store.get_sync_map(id).unwrap();
+        assert!(row.remote.artwork_pending, "track {id} cover fetch failed and is pending");
+    }
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert!(tagged.primary_tag().unwrap().pictures().is_empty(), "track 102 has no cover yet");
+
+    ctx.fake.lock().unwrap().fail_artwork = false;
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["action"] == json!("pull_artwork")).cloned().collect();
+    let ids: Vec<&str> = items.iter().filter_map(|i| i["track_id"].as_str()).collect();
+    assert_eq!(items.len(), 2, "both failed download covers are pending: {preview}");
+    assert!(ids.contains(&"102") && ids.contains(&"103"), "{ids:?}");
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(2), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    for id in ["102", "103"] {
+        let row = ctx.state.store.get_sync_map(id).unwrap();
+        assert!(!row.remote.artwork_pending, "track {id} cover repair saved");
+    }
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().expect("repaired cover").data(), b"FAKEJPEG");
+    let tagged103 = lofty::probe::Probe::open(&path103)
+        .expect("open low download")
+        .guess_file_type()
+        .expect("guess low type")
+        .read()
+        .expect("read low download");
+    let tag103 = tagged103.primary_tag().or_else(|| tagged103.first_tag()).expect("low tag");
+    assert_eq!(tag103.pictures().first().expect("repaired low cover").data(), b"FAKEJPEG");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn local_cover_edit_with_same_size_and_mtime_is_still_detected() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    // Track 102's downloaded file has the current iBroadcast cover (8 bytes).
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    let before_meta = std::fs::metadata(&path102).unwrap();
+    let before_size = before_meta.len();
+    let before_mtime = before_meta.modified().unwrap();
+    edit_tags(&path102, |tag| {
+        while !tag.pictures().is_empty() {
+            let _ = tag.remove_picture(0);
+        }
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"NEWCOVER".to_vec(),
+        ));
+    });
+    let after_meta = std::fs::metadata(&path102).unwrap();
+    assert_eq!(after_meta.len(), before_size, "cover swap keeps the file size the same");
+    std::fs::OpenOptions::new().write(true).open(&path102).unwrap().set_modified(before_mtime).unwrap();
+    let restored = std::fs::metadata(&path102).unwrap();
+    assert_eq!(restored.modified().unwrap(), before_mtime, "modification time restored");
+    assert_eq!(restored.len(), before_size, "file size still the same");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "same size and mtime must not hide the cover edit: {preview}");
+    assert_eq!(items[0]["action"], json!("artwork"), "{:?}", items[0]);
+    assert_eq!(items[0]["artwork"], json!(true));
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["artwork_updated"], json!(1), "sync: {st}");
+    let after = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(after.primary_tag().unwrap().pictures().first().unwrap().data(), b"NEWCOVER");
 }
 
 #[tokio::test]

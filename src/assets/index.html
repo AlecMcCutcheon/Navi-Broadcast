@@ -182,8 +182,8 @@
 
         <article class="card" id="repair-card">
           <h2>Repair &amp; tag sync</h2>
-          <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
-          <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Send repairs, tag edits, covers and new Downtify songs to iBroadcast</span></label>
+          <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Edits made in iBroadcast to a mapped song's tags or cover are written into its local file. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
+          <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Sync repairs, tag edits, covers and new Downtify songs both ways</span></label>
           <p id="two-way-note" class="muted small"></p>
           <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
         </article>
@@ -193,7 +193,7 @@
         <div class="card-head">
           <div>
             <h2>What-if preview</h2>
-            <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, and what Downtify sends to mirror, without changing iBroadcast or downloading files while What-if mode is on.</p>
+            <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, what iBroadcast edits it would apply to local files, and what Downtify sends to mirror, without changing iBroadcast or local files while What-if mode is on. <strong>Refresh preview</strong> reloads the iBroadcast library first; the automatic refresh uses the cached library.</p>
           </div>
           <label class="switch"><input id="dry-run-toggle" type="checkbox"><span class="slider"></span><span>What-if mode (dry run)</span></label>
         </div>
@@ -209,7 +209,7 @@
             <div id="plan-skip-list" class="list"></div>
           </div>
         </div>
-        <div class="subhead"><h3>Changes to send to iBroadcast</h3><span id="update-count" class="badge ok">0 changes</span></div>
+        <div class="subhead"><h3>Changes to sync</h3><span id="update-count" class="badge ok">0 changes</span></div>
         <div id="update-list" class="list"></div>
         <div class="subhead"><h3>Would upload to iBroadcast</h3><span id="upload-count" class="badge ok">0 uploads</span></div>
         <div id="upload-list" class="list"></div>

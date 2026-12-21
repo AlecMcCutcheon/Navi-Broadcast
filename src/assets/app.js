@@ -263,7 +263,8 @@
     if (sync.failed) bits.push(`${sync.failed} failed`);
     if (sync.metadata_updated) bits.push(`${sync.metadata_updated} metadata updated`);
     if (sync.audio_replaced) bits.push(`${sync.audio_replaced} audio replaced`);
-    if (sync.artwork_updated) bits.push(`${sync.artwork_updated} cover updated`);
+    if (sync.artwork_updated) bits.push(`${sync.artwork_updated} cover updated in iBroadcast`);
+    if (sync.local_updated) bits.push(`${sync.local_updated} local file(s) updated from iBroadcast`);
     if (sync.update_failed) bits.push(`${sync.update_failed} change(s) failed`);
     if (sync.uploaded_to_ibroadcast) bits.push(`${sync.uploaded_to_ibroadcast} uploaded to iBroadcast`);
     if (sync.upload_failed) bits.push(`${sync.upload_failed} upload(s) failed`);
@@ -280,14 +281,14 @@
     const dry = !!sync.dry_run;
     if (!state.dryBusy) $("dry-run-toggle").checked = dry;
     $("dry-run-note").textContent = dry
-      ? "What-if mode is ON: Sync now only lists what it would download, which repair, tag or cover changes and new Downtify songs it would send to iBroadcast. Downtify stream requests and uploads are blocked, pending uploads are not retried automatically, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
-      : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes and new Downtify uploads to iBroadcast, and Downtify playlist syncs change iBroadcast playlists for real. The previews below are read-only in both modes.";
+      ? "What-if mode is ON: Sync now only lists what it would download, which repair, tag or cover changes would go to iBroadcast, which iBroadcast edits would be applied to local files, and which new Downtify songs it would upload. Downtify stream requests and uploads are blocked, pending uploads are not retried automatically, and Downtify playlist syncs are previews that do not change iBroadcast. Turning it on also stops a sync that is already running."
+      : "What-if mode is OFF: Sync now downloads new songs for real, sends repair, tag and cover changes and new Downtify uploads to iBroadcast, applies iBroadcast edits to mapped local files, and Downtify playlist syncs change iBroadcast playlists for real. The previews below do not change iBroadcast or local files in either mode.";
     // Repair/tag sync toggle
     const twoWay = sync.two_way_sync !== false;
     if (!state.twoWayBusy) $("two-way-toggle").checked = twoWay;
     $("two-way-note").textContent = twoWay
-      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, and new Downtify songs are uploaded. Pending uploads are retried automatically by the timer when download sync is on and What-if is off. What-if mode lists them without sending."
-      : "Repair & tag sync is OFF: local repairs and tag edits stay local, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works and finishes pending uploads when pressed.";
+      ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, edits made in iBroadcast on mapped songs are applied to the local files, and new Downtify songs are uploaded. Pending uploads are retried automatically by the timer when download sync is on and What-if is off. What-if mode lists them without changing anything."
+      : "Repair & tag sync is OFF: local repairs and tag edits stay local, iBroadcast edits are not applied to local files, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works and finishes pending uploads when pressed.";
     // Setup checklist and status view gating
     $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
     $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
@@ -631,9 +632,9 @@
     }
   });
 
-  $("preview-refresh").addEventListener("click", () => { refreshPreview().catch(() => {}); });
+  $("preview-refresh").addEventListener("click", () => { refreshPreview(true).catch(() => {}); });
 
-  async function refreshPreview() {
+  async function refreshPreview(force) {
     if (!state.status || !state.status.ibroadcast.connected) {
       renderPreview({
         dry_run: state.status ? state.status.sync.dry_run : false,
@@ -646,7 +647,7 @@
       return;
     }
     try {
-      const data = await api("/api/preview");
+      const data = await api(force ? "/api/preview?refresh=1" : "/api/preview");
       renderPreview(data);
     } catch (err) {
       if (err.status === 401) return;
@@ -713,12 +714,19 @@
     $("update-count").textContent = `${updateItems.length} change${updateItems.length === 1 ? "" : "s"}`;
     const ul = $("update-list");
     if (!updates.enabled) {
-      ul.innerHTML = `<div class="empty">Repair &amp; tag sync is off. Turn it on to send local repairs and tag edits to iBroadcast.</div>`;
+      ul.innerHTML = `<div class="empty">Repair &amp; tag sync is off. Turn it on to send local repairs and tag edits to iBroadcast and apply iBroadcast edits to local files.</div>`;
     } else if (!updateItems.length) {
-      ul.innerHTML = `<div class="empty">No repairs or tag changes to send. ${updates.scanned ? esc(updates.scanned) + " mapped song(s) checked." : "Songs get mapped when they are downloaded or matched to files already in the folder (a real sync registers new matches)."}</div>`;
+      ul.innerHTML = `<div class="empty">No repairs, tag changes or iBroadcast edits to sync. ${updates.scanned ? esc(updates.scanned) + " mapped song(s) checked." : "Songs get mapped when they are downloaded or matched to files already in the folder (a real sync registers new matches)."}</div>`;
     } else {
       ul.innerHTML = updateItems.slice(0, 200).map((item) => {
-        const tag = item.action === "replace_audio" ? "replace audio" : (item.action === "artwork" ? "cover" : "tags");
+        const fromIb = item.direction === "from_ibroadcast" || item.action === "pull_metadata" || item.action === "pull_artwork";
+        const pullHasTags = !!(item.fields && item.fields.length);
+        let tag;
+        if (fromIb) {
+          tag = pullHasTags && item.artwork ? "tags + cover from iBroadcast" : (item.artwork ? "cover from iBroadcast" : "tags from iBroadcast");
+        } else {
+          tag = item.action === "replace_audio" ? "replace audio" : (item.action === "artwork" ? "cover" : (item.artwork ? "tags + cover" : "tags"));
+        }
         const sub = item.action === "replace_audio"
           ? `${item.detail}${item.fields && item.fields.length ? " · tags: " + item.fields.join(", ") : ""} · ${item.relpath}`
           : `${item.detail} · ${item.relpath}`;
@@ -728,7 +736,7 @@
             <div class="item-title">${esc(item.artist)} — ${esc(item.title)}</div>
             <div class="item-sub">${esc(sub)}</div>
           </div>
-          <span class="item-tag new">${esc(tag)}</span>
+          <span class="item-tag ${fromIb ? "skip" : "new"}">${esc(tag)}</span>
         </div>`;
       }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
     }

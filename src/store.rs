@@ -93,8 +93,12 @@ pub struct AudioProps {
     pub has_cover: bool,
 }
 
+fn unknown_artwork_id() -> i64 {
+    -1
+}
+
 /// What iBroadcast had for the song at the last check or sync.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteMeta {
     #[serde(default)]
     pub meta: TrackMeta,
@@ -102,6 +106,26 @@ pub struct RemoteMeta {
     pub album_id: String,
     #[serde(default)]
     pub album_year: i64,
+    /// iBroadcast's artwork ID at the last sync; -1 when an older map row did
+    /// not save it yet. 0 means iBroadcast had no cover.
+    #[serde(default = "unknown_artwork_id")]
+    pub artwork_id: i64,
+    /// True when a download could not fetch the cover, so the current
+    /// iBroadcast artwork still has to be written into the local file.
+    #[serde(default)]
+    pub artwork_pending: bool,
+}
+
+impl Default for RemoteMeta {
+    fn default() -> Self {
+        Self {
+            meta: TrackMeta::default(),
+            album_id: String::new(),
+            album_year: 0,
+            artwork_id: unknown_artwork_id(),
+            artwork_pending: false,
+        }
+    }
 }
 
 /// One mapped song: iBroadcast track id <-> local file in the shared folder.
@@ -113,6 +137,7 @@ pub struct SyncMapRow {
     pub audio_md5: String,
     pub file_size: i64,
     pub file_mtime: f64,
+    pub file_ctime: f64,
     pub props: AudioProps,
     pub local_meta: TrackMeta,
     pub remote: RemoteMeta,
@@ -168,6 +193,7 @@ impl Store {
                 audio_md5 TEXT NOT NULL DEFAULT '',
                 file_size INTEGER NOT NULL DEFAULT 0,
                 file_mtime REAL NOT NULL DEFAULT 0,
+                file_ctime REAL NOT NULL DEFAULT 0,
                 props TEXT NOT NULL DEFAULT '{}',
                 local_meta TEXT NOT NULL DEFAULT '{}',
                 remote_meta TEXT NOT NULL DEFAULT '{}',
@@ -204,6 +230,18 @@ impl Store {
             .unwrap_or(true);
         if !has_downtify_id {
             conn.execute_batch("ALTER TABLE sync_map ADD COLUMN downtify_id TEXT NOT NULL DEFAULT ''")?;
+        }
+        let has_file_ctime = conn
+            .prepare("PRAGMA table_info(sync_map)")
+            .ok()
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(1))
+                    .ok()
+                    .map(|rows| rows.flatten().any(|n| n == "file_ctime"))
+            })
+            .unwrap_or(true);
+        if !has_file_ctime {
+            conn.execute_batch("ALTER TABLE sync_map ADD COLUMN file_ctime REAL NOT NULL DEFAULT 0")?;
         }
         drop(conn);
         #[cfg(unix)]
@@ -398,9 +436,9 @@ impl Store {
 
     // -- track map (iBroadcast id <-> local file) --------------------------
     fn map_row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<SyncMapRow> {
-        let props: String = r.get(6)?;
-        let local_meta: String = r.get(7)?;
-        let remote_meta: String = r.get(8)?;
+        let props: String = r.get(7)?;
+        let local_meta: String = r.get(8)?;
+        let remote_meta: String = r.get(9)?;
         Ok(SyncMapRow {
             track_id: r.get(0)?,
             relpath: r.get(1)?,
@@ -408,10 +446,11 @@ impl Store {
             audio_md5: r.get(3)?,
             file_size: r.get(4)?,
             file_mtime: r.get(5)?,
+            file_ctime: r.get(6)?,
             props: serde_json::from_str(&props).unwrap_or_default(),
             local_meta: serde_json::from_str(&local_meta).unwrap_or_default(),
             remote: serde_json::from_str(&remote_meta).unwrap_or_default(),
-            updated_at: r.get(9)?,
+            updated_at: r.get(10)?,
         })
     }
 
@@ -419,7 +458,7 @@ impl Store {
         let mut out = HashMap::new();
         let db = self.db();
         if let Ok(mut stmt) = db.prepare(
-            "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at FROM sync_map",
+            "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, file_ctime, props, local_meta, remote_meta, updated_at FROM sync_map",
         ) {
             if let Ok(rows) = stmt.query_map([], Self::map_row_from) {
                 for row in rows.flatten() {
@@ -433,7 +472,7 @@ impl Store {
     pub fn get_sync_map(&self, track_id: &str) -> Option<SyncMapRow> {
         self.db()
             .query_row(
-                "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at FROM sync_map WHERE track_id = ?1",
+                "SELECT track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, file_ctime, props, local_meta, remote_meta, updated_at FROM sync_map WHERE track_id = ?1",
                 params![track_id],
                 Self::map_row_from,
             )
@@ -447,12 +486,12 @@ impl Store {
         let local_meta = serde_json::to_string(&row.local_meta)?;
         let remote_meta = serde_json::to_string(&row.remote)?;
         self.db().execute(
-            "INSERT INTO sync_map(track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, props, local_meta, remote_meta, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO sync_map(track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, file_ctime, props, local_meta, remote_meta, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(track_id) DO UPDATE SET relpath = excluded.relpath, downtify_id = excluded.downtify_id,
              audio_md5 = excluded.audio_md5, file_size = excluded.file_size, file_mtime = excluded.file_mtime,
-             props = excluded.props, local_meta = excluded.local_meta, remote_meta = excluded.remote_meta,
-             updated_at = excluded.updated_at",
+             file_ctime = excluded.file_ctime, props = excluded.props, local_meta = excluded.local_meta,
+             remote_meta = excluded.remote_meta, updated_at = excluded.updated_at",
             params![
                 row.track_id,
                 row.relpath,
@@ -460,6 +499,7 @@ impl Store {
                 row.audio_md5,
                 row.file_size,
                 row.file_mtime,
+                row.file_ctime,
                 props,
                 local_meta,
                 remote_meta,

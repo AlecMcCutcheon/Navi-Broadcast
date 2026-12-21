@@ -422,6 +422,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "metadata_updated": sync_status.metadata_updated,
             "audio_replaced": sync_status.audio_replaced,
             "artwork_updated": sync_status.artwork_updated,
+            "local_updated": sync_status.local_updated,
             "update_failed": sync_status.update_failed,
             "uploaded_to_ibroadcast": sync_status.uploaded_to_ibroadcast,
             "upload_failed": sync_status.upload_failed,
@@ -689,9 +690,23 @@ async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Js
     })))
 }
 
-async fn api_preview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn api_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    let lib = state.current_library().await;
+    // The explicit Refresh preview button (?refresh=1) reloads the iBroadcast
+    // library so edits made there show up right away; if the read fails, the
+    // last saved library is still used. The automatic preview poll uses the
+    // cached library so it does not refetch the whole account every few seconds.
+    let force_refresh = matches!(query.get("refresh").map(String::as_str), Some("1") | Some("true") | Some("yes"));
+    let lib = if force_refresh && state.ib.connected() {
+        let _ = state.library.refresh(&state.ib, true, 0).await;
+        state.library.snapshot()
+    } else {
+        state.current_library().await
+    };
     let plan = compute_plan(&state, &lib).await;
     if state.ib.connected() {
         sync::prepare_mappings(&state, &lib, &plan).await;
