@@ -379,6 +379,7 @@
     const sync = data.sync || {};
     const pl = data.playlists || {};
     const workers = Math.max(1, Number(sync.download_workers) || 1);
+    const syncWorkers = Math.max(1, Number(sync.sync_workers) || 1);
     const active = Math.max(0, Math.min(workers, Number(sync.active_downloads) || 0));
     const running = !!sync.running;
     const total = Number(sync.total) || 0;
@@ -397,6 +398,7 @@
     }
     const chips = [
       ["Download workers", workers],
+      ["Sync and upload workers", syncWorkers],
       ["Active downloads", running ? active : 0],
       ["Queue waiting", running ? pending : 0],
       ["Processed", `${processed}/${total}`],
@@ -489,6 +491,8 @@
     }).join("") : `<div class="empty">No playlists are linked yet. Run Sync playlists now or wait for automatic sync.</div>`;
     const workers = $("settings-workers");
     if (workers) workers.textContent = String(Math.max(1, Number((data.sync || {}).download_workers) || 1));
+    const syncWorkers = $("settings-sync-workers");
+    if (syncWorkers) syncWorkers.textContent = String(Math.max(1, Number((data.sync || {}).sync_workers) || 1));
     const timer = $("settings-playlist-interval");
     if (timer) timer.textContent = interval > 0 ? `${interval} seconds` : "off";
   }

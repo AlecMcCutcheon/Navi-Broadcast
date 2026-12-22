@@ -48,6 +48,8 @@ pub struct SyncStatus {
     pub upload_failed: usize,
     /// Parallel download workers configured for the run and how many are downloading now.
     pub download_workers: usize,
+    /// Parallel workers for syncing changes and uploading files.
+    pub sync_workers: usize,
     pub active_downloads: usize,
     pub last_run: Option<String>,
     pub last_result: Option<String>,
@@ -324,6 +326,7 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
         s.download_workers = state.cfg.download_workers.clamp(1, 8);
+        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
         s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = dry;
@@ -546,7 +549,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         }),
     );
     if !dry {
-        if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib).await {
+        if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib, None).await {
             state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
         }
     }
@@ -1184,6 +1187,7 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
         s.download_workers = 1;
+        s.sync_workers = 1;
         s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = false;
@@ -1266,7 +1270,7 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
         state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", applied.moved));
     }
     link_pass(state, &lib, &dwn_snapshot, true, true).await;
-    if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib).await {
+    if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib, None).await {
         state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
     }
     let plan = compute_plan_traced(state, &lib).await;
@@ -1852,21 +1856,47 @@ fn cleanup_part_files(music_dir: &Path) -> usize {
 /// are FLAC audio marked "audio/mpeg", so they were saved as ".mp3". Downtify
 /// and other scanners then ignore their tags and cover. Rename downloaded
 /// files whose extension does not match the real audio format.
-async fn repair_downloaded_extensions(state: &Arc<AppState>) -> Result<Vec<(String, String)>> {
+/// Wrong-extension files to repair. With `missing_cover_ids` none, only files
+/// Navi-Broadcast downloaded are repaired. With a set of Downtify track IDs,
+/// only linked rows for those tracks are repaired (the cover repair job).
+async fn repair_downloaded_extensions(
+    state: &Arc<AppState>,
+    missing_cover_ids: Option<&HashSet<String>>,
+) -> Result<Vec<(String, String)>> {
     let downloads = state.store.all_downloads();
     let mut map = state.store.all_sync_map();
-    let mut track_ids: Vec<String> = downloads.keys().cloned().collect();
-    track_ids.sort();
+    let mut targets: Vec<(String, Option<DownloadRow>)> = Vec::new();
+    if let Some(dwn_ids) = missing_cover_ids {
+        let mut track_ids: Vec<String> = map
+            .iter()
+            .filter(|(_, row)| !row.downtify_id.is_empty() && dwn_ids.contains(&row.downtify_id))
+            .map(|(track_id, _)| track_id.clone())
+            .collect();
+        track_ids.sort();
+        for track_id in track_ids {
+            targets.push((track_id, None));
+        }
+    } else {
+        let mut track_ids: Vec<String> = downloads.keys().cloned().collect();
+        track_ids.sort();
+        for track_id in track_ids {
+            let Some(dl) = downloads.get(&track_id) else { continue };
+            // Files Navi-Broadcast did not download are left where the user put them.
+            if dl.quality == "existing" || dl.quality == "downtify" {
+                continue;
+            }
+            targets.push((track_id, Some(dl.clone())));
+        }
+    }
     let mut renamed: Vec<(String, String)> = Vec::new();
-    for track_id in track_ids {
-        let Some(dl) = downloads.get(&track_id) else { continue };
-        // Files Navi-Broadcast did not download are left where the user put them.
-        if dl.quality == "existing" || dl.quality == "downtify" {
-            continue;
+    for (track_id, dl) in targets {
+        // Cover repair runs with What-if off, but the user can turn it on mid-run.
+        if missing_cover_ids.is_some() && dry_run_enabled(state) {
+            break;
         }
         let Some(row) = map.get_mut(&track_id) else { continue };
         let ext = Path::new(&row.relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !row.props.format.is_empty() && extension_matches_format(&row.props.format, ext) {
+        if missing_cover_ids.is_none() && !row.props.format.is_empty() && extension_matches_format(&row.props.format, ext) {
             continue;
         }
         let old_abs = state.cfg.music_dir.join(&row.relpath);
@@ -1893,8 +1923,8 @@ async fn repair_downloaded_extensions(state: &Arc<AppState>) -> Result<Vec<(Stri
         match tokio::fs::rename(&old_abs, &new_abs).await {
             Ok(()) => {
                 let meta = std::fs::metadata(&new_abs).ok();
-                let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(dl.size);
-                let mtime = meta.as_ref().map(mtime_of).unwrap_or(dl.mtime);
+                let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or_else(|| dl.as_ref().map(|d| d.size).unwrap_or(row.file_size));
+                let mtime = meta.as_ref().map(mtime_of).unwrap_or_else(|| dl.as_ref().map(|d| d.mtime).unwrap_or(row.file_mtime));
                 let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
                 row.relpath = new_rel.clone();
                 row.file_size = size;
@@ -1909,7 +1939,9 @@ async fn repair_downloaded_extensions(state: &Arc<AppState>) -> Result<Vec<(Stri
                     ));
                     continue;
                 }
-                let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
+                if let Some(dl) = &dl {
+                    let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
+                }
                 state.sync.log(format!(
                     "Renamed downloaded file to match its audio format: {old_rel} -> {new_rel}"
                 ));
@@ -1927,8 +1959,9 @@ async fn repair_extensions_and_refresh(
     state: &Arc<AppState>,
     dwn_snapshot: &mut DwnSnapshot,
     lib: &Arc<Library>,
+    missing_cover_ids: Option<&HashSet<String>>,
 ) -> Result<usize> {
-    let renamed = repair_downloaded_extensions(state).await?;
+    let renamed = repair_downloaded_extensions(state, missing_cover_ids).await?;
     if renamed.is_empty() {
         return Ok(0);
     }
@@ -2259,6 +2292,13 @@ fn extension_matches_format(format: &str, ext: &str) -> bool {
     }
 }
 
+fn file_extension_mismatch(path: &Path, relpath: &str) -> bool {
+    let Some(tagged) = read_tagged(path) else { return false };
+    let format = format!("{:?}", tagged.file_type());
+    let ext = Path::new(relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
+    !extension_matches_format(&format, ext)
+}
+
 /// Avoid overwriting another song when the correct extension makes a new path.
 fn free_download_relpath(state: &AppState, relpath: &str, track_id: &str) -> String {
     if !state.cfg.music_dir.join(relpath).exists() {
@@ -2442,7 +2482,7 @@ fn file_has_cover(path: &Path) -> Option<bool> {
         tagged
             .primary_tag()
             .or_else(|| tagged.first_tag())
-            .map(|tag| !tag.pictures().is_empty())
+            .map(|tag| tag.pictures().iter().any(|p| !p.data().is_empty()))
             .unwrap_or(false),
     )
 }
@@ -4648,8 +4688,13 @@ struct UpdateOutcome {
     last_error: Option<String>,
 }
 
+type ArtworkCache = Arc<tokio::sync::Mutex<HashMap<String, i64>>>;
+
+/// Shared by parallel sync workers so two songs with the same new artist name
+/// do not create two iBroadcast artists.
+#[derive(Clone)]
 struct ArtistResolver {
-    name_to_id: HashMap<String, i64>,
+    name_to_id: Arc<tokio::sync::Mutex<HashMap<String, i64>>>,
 }
 
 impl ArtistResolver {
@@ -4662,20 +4707,21 @@ impl ArtistResolver {
                 name_to_id.entry(key).or_insert(numeric);
             }
         }
-        Self { name_to_id }
+        Self { name_to_id: Arc::new(tokio::sync::Mutex::new(name_to_id)) }
     }
 
-    async fn resolve(&mut self, state: &Arc<AppState>, name: &str) -> Result<i64> {
+    async fn resolve(&self, state: &Arc<AppState>, name: &str) -> Result<i64> {
         let name = name.trim();
         if name.is_empty() {
             bail!("empty artist name");
         }
+        let mut map = self.name_to_id.lock().await;
         let key = name.to_lowercase();
-        if let Some(id) = self.name_to_id.get(&key).copied().filter(|id| *id > 0) {
+        if let Some(id) = map.get(&key).copied().filter(|id| *id > 0) {
             return Ok(id);
         }
         let id = state.ib.create_artist(name).await?;
-        self.name_to_id.insert(key, id);
+        map.insert(key, id);
         Ok(id)
     }
 }
@@ -4683,7 +4729,7 @@ impl ArtistResolver {
 /// Send the metadata differences in `allowed` to iBroadcast for one song.
 async fn apply_metadata_patch(
     state: &Arc<AppState>,
-    resolver: &mut ArtistResolver,
+    resolver: &ArtistResolver,
     track_id: i64,
     remote: &RemoteMeta,
     local: &TrackMeta,
@@ -4746,23 +4792,26 @@ async fn apply_metadata_patch(
     Ok(applied)
 }
 
-async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapshot, cache: &mut HashMap<String, i64>) -> Result<i64> {
+async fn push_artwork(state: &Arc<AppState>, track_id: i64, local: &LocalSnapshot, cache: &ArtworkCache) -> Result<i64> {
     let Some((data, mime)) = local.cover.clone() else {
         bail!("local file has no cover image to upload");
     };
-    let artwork_id = if let Some(id) = cache.get(&local.props.cover_hash).copied() {
-        id
-    } else {
-        let ext = if mime.contains("png") {
-            "png"
-        } else if mime.contains("webp") {
-            "webp"
+    let artwork_id = {
+        let mut cache = cache.lock().await;
+        if let Some(id) = cache.get(&local.props.cover_hash).copied() {
+            id
         } else {
-            "jpg"
-        };
-        let id = state.ib.upload_artwork(data, &format!("cover.{ext}"), &mime).await?;
-        cache.insert(local.props.cover_hash.clone(), id);
-        id
+            let ext = if mime.contains("png") {
+                "png"
+            } else if mime.contains("webp") {
+                "webp"
+            } else {
+                "jpg"
+            };
+            let id = state.ib.upload_artwork(data, &format!("cover.{ext}"), &mime).await?;
+            cache.insert(local.props.cover_hash.clone(), id);
+            id
+        }
     };
     state.ib.set_artwork(&[track_id], artwork_id).await?;
     Ok(artwork_id)
@@ -4905,9 +4954,9 @@ async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
             continue;
         };
         let live = state.library.snapshot();
-        let mut resolver = ArtistResolver::new(&live);
-        let mut artwork_cache: HashMap<String, i64> = HashMap::new();
-        match finish_replacement(state, &old_key, old_id, p.new_id, &p.relpath, &local, &mut resolver, &mut artwork_cache).await {
+        let resolver = ArtistResolver::new(&live);
+        let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        match finish_replacement(state, &old_key, old_id, p.new_id, &p.relpath, &local, &resolver, &artwork_cache).await {
             Ok(()) => resumed += 1,
             Err(err) => state.sync.log(format!("Could not finish earlier replacement for {}: {err}", p.relpath)),
         }
@@ -4927,8 +4976,8 @@ async fn replace_audio_track(
     old_id: i64,
     relpath: &str,
     local: &LocalSnapshot,
-    resolver: &mut ArtistResolver,
-    artwork_cache: &mut HashMap<String, i64>,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
 ) -> Result<()> {
     let pending = load_pending(state);
     if let Some(p) = pending.get(track_id) {
@@ -4952,9 +5001,12 @@ async fn replace_audio_track(
             bail!("{msg}. The file may still arrive; the next sync checks iBroadcast before replacing the audio again.");
         }
     };
-    let mut pending = load_pending(state);
-    pending.insert(track_id.to_string(), PendingReplacement { new_id, relpath: relpath.to_string() });
-    save_pending(state, &pending);
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut pending = load_pending(state);
+        pending.insert(track_id.to_string(), PendingReplacement { new_id, relpath: relpath.to_string() });
+        save_pending(state, &pending);
+    }
     finish_replacement(state, track_id, old_id, new_id, relpath, local, resolver, artwork_cache).await
 }
 
@@ -4967,8 +5019,8 @@ async fn finish_replacement(
     new_id: i64,
     relpath: &str,
     local: &LocalSnapshot,
-    resolver: &mut ArtistResolver,
-    artwork_cache: &mut HashMap<String, i64>,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
 ) -> Result<()> {
     let live = state.library.snapshot();
     let playlists = playlists_with_track(&live, old_id);
@@ -5086,9 +5138,12 @@ async fn finish_replacement(
     if let Some(err) = playlist_error {
         bail!("audio was replaced, but the playlist update failed ({err}); the next sync will retry the playlist update");
     }
-    let mut pending = load_pending(state);
-    pending.remove(old_key);
-    save_pending(state, &pending);
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut pending = load_pending(state);
+        pending.remove(old_key);
+        save_pending(state, &pending);
+    }
     state.sync.log(format!(
         "Replaced audio in iBroadcast: {relpath} (new track {new_id}; old track {old_id} moved to trash{})",
         if playlists.is_empty() { String::new() } else { format!("; {} playlist(s) updated", playlists.len()) }
@@ -5293,6 +5348,11 @@ fn log_upload_preview(state: &Arc<AppState>, plan: &UploadPlan) {
     }
 }
 
+fn sync_state_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn load_pending_uploads(state: &AppState) -> HashMap<String, PendingUpload> {
     state.store.get_json(K_PENDING_UPLOADS).unwrap_or_default()
 }
@@ -5384,8 +5444,8 @@ async fn finish_new_upload(
     new_id: i64,
     file: &str,
     local: &LocalSnapshot,
-    resolver: &mut ArtistResolver,
-    artwork_cache: &mut HashMap<String, i64>,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
 ) -> Result<()> {
     let fresh = state.library.snapshot();
     let new_key = new_id.to_string();
@@ -5449,9 +5509,12 @@ async fn finish_new_upload(
         remote: remote.clone(),
         updated_at: now_iso(),
     })?;
-    let mut pending = load_pending_uploads(state);
-    if pending.remove(&d.id).is_some() {
-        save_pending_uploads(state, &pending);
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut pending = load_pending_uploads(state);
+        if pending.remove(&d.id).is_some() {
+            save_pending_uploads(state, &pending);
+        }
     }
     state.sync.log(format!(
         "Uploaded to iBroadcast: {} - {} -> track {new_id} ({file})",
@@ -5879,18 +5942,21 @@ async fn finish_confirmed_upload(
     found_id: i64,
     entry: &PendingUpload,
     local: &LocalSnapshot,
-    resolver: &mut ArtistResolver,
-    artwork_cache: &mut HashMap<String, i64>,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
 ) -> Result<UploadOne, String> {
     let others: Vec<i64> = entry.candidate_ids().into_iter().filter(|id| *id != found_id).collect();
     // Point the pending entry at the confirmed track before anything else, so
     // a failed tag or map step retries with this ID and never uploads again.
-    let mut all = load_pending_uploads(state);
-    let mut updated = entry.clone();
-    updated.new_id = found_id;
-    updated.old_ids.retain(|id| *id != found_id);
-    all.insert(d.id.clone(), updated);
-    save_pending_uploads(state, &all);
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut all = load_pending_uploads(state);
+        let mut updated = entry.clone();
+        updated.new_id = found_id;
+        updated.old_ids.retain(|id| *id != found_id);
+        all.insert(d.id.clone(), updated);
+        save_pending_uploads(state, &all);
+    }
     // An earlier link pass may have linked another copy of this song to the
     // same Downtify track. Unlink it; the confirmed upload is the right row.
     for mut row in state.store.all_sync_map().into_values() {
@@ -5934,6 +6000,7 @@ async fn finish_confirmed_upload(
             }
         }
         if !late.is_empty() {
+            let _edit = sync_state_lock().lock().await;
             let mut list = load_upload_leftovers(state);
             for item in late {
                 if !list.iter().any(|l| l.id == item.id) {
@@ -5955,9 +6022,9 @@ async fn upload_one_downtify(
     state: &Arc<AppState>,
     d: &DwnTrack,
     item: &UploadItem,
-    remote_md5s: &mut Option<HashSet<String>>,
-    resolver: &mut ArtistResolver,
-    artwork_cache: &mut HashMap<String, i64>,
+    remote_md5s: Option<&HashSet<String>>,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
 ) -> Result<UploadOne, String> {
     let existing = load_pending_uploads(state).get(&d.id).cloned();
     let file = existing.as_ref().map(|p| p.file.clone()).unwrap_or_else(|| item.file.clone());
@@ -6011,13 +6078,7 @@ async fn upload_one_downtify(
             entry
         }
         None => {
-            if remote_md5s.is_none() {
-                match state.ib.remote_md5s().await {
-                    Ok(set) => *remote_md5s = Some(set),
-                    Err(err) => state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}")),
-                }
-            }
-            if let Some(set) = remote_md5s.as_ref() {
+            if let Some(set) = remote_md5s {
                 if set.contains(&local.md5.to_lowercase()) {
                     state.sync.log(format!(
                         "Already in iBroadcast with the same audio checksum, not uploaded again: {} - {} ({})",
@@ -6113,9 +6174,12 @@ async fn upload_one_downtify(
                 return Err(format!("{err:#}"));
             }
         }
-        let mut all = load_pending_uploads(state);
-        all.insert(d.id.clone(), entry.clone());
-        save_pending_uploads(state, &all);
+        {
+            let _edit = sync_state_lock().lock().await;
+            let mut all = load_pending_uploads(state);
+            all.insert(d.id.clone(), entry.clone());
+            save_pending_uploads(state, &all);
+        }
         waits += 1;
         match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, interval_ms).await? {
             UploadWait::Found(id) => {
@@ -6169,6 +6233,66 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
     m
 }
 
+enum UploadTaskResult {
+    Done(Result<UploadOne, String>),
+    Stopped(Option<String>),
+    StoppedForDry,
+}
+
+async fn load_remote_md5s(state: &Arc<AppState>) -> Option<Arc<HashSet<String>>> {
+    match state.ib.remote_md5s().await {
+        Ok(set) => Some(Arc::new(set)),
+        Err(err) => {
+            state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}"));
+            None
+        }
+    }
+}
+
+/// Run uploads on a bounded worker pool. Each worker handles one song: copy or
+/// read the audio, upload it, wait for iBroadcast to list it, then set its tags,
+/// cover and map. Shared state (pending list, artist IDs, cover uploads) is
+/// locked so workers cannot lose each other's changes.
+async fn run_upload_tasks(
+    state: &Arc<AppState>,
+    tasks: Vec<(bool, UploadItem, DwnTrack)>,
+    remote_md5s: Option<Arc<HashSet<String>>>,
+    resolver: ArtistResolver,
+    artwork_cache: ArtworkCache,
+    workers: usize,
+) -> Vec<(bool, UploadItem, UploadTaskResult)> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = workers.clamp(1, 8).min(tasks.len());
+    stream::iter(tasks.into_iter().map(move |(resume, item, d)| {
+        let state = state.clone();
+        let resolver = resolver.clone();
+        let artwork_cache = artwork_cache.clone();
+        let remote_md5s = remote_md5s.clone();
+        async move {
+            if state.sync.stop_requested() {
+                return (resume, item, UploadTaskResult::Stopped(None));
+            }
+            if dry_run_enabled(&state) {
+                return (resume, item, UploadTaskResult::StoppedForDry);
+            }
+            state.sync.update(|s| s.phase = format!("uploading {} - {} to iBroadcast", item.artist, item.title));
+            let result = upload_one_downtify(&state, &d, &item, remote_md5s.as_deref(), &resolver, &artwork_cache).await;
+            if result.is_err() && state.sync.stop_requested() {
+                return (resume, item, UploadTaskResult::Stopped(result.err()));
+            }
+            if result.is_err() && dry_run_enabled(&state) {
+                return (resume, item, UploadTaskResult::StoppedForDry);
+            }
+            (resume, item, UploadTaskResult::Done(result))
+        }
+    }))
+    .buffer_unordered(worker_count)
+    .collect()
+    .await
+}
+
 /// Upload Downtify tracks that are not in iBroadcast yet. With `dry` true this
 /// only computes the plan (no files fetched, no uploads). Does not require the
 /// Repair & tag sync switch; callers use `plan.enabled` to decide for automatic
@@ -6176,21 +6300,73 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
 pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool) -> UploadReport {
     let mut report = UploadReport { dry_run: dry, ..Default::default() };
     let mut attempted: HashSet<String> = HashSet::new();
+    let workers = state.cfg.sync_workers.clamp(1, 8);
+    let mut stopped_for_dry = false;
+    let mut remote_md5s: Option<Arc<HashSet<String>>> = None;
+    let handle_result = |(resume, item, result): (bool, UploadItem, UploadTaskResult), report: &mut UploadReport, stopped_for_dry: &mut bool, resumed: &mut usize| {
+        match result {
+            UploadTaskResult::Done(Ok(UploadOne::Uploaded)) => {
+                report.uploaded += 1;
+                if resume {
+                    *resumed += 1;
+                }
+            }
+            UploadTaskResult::Done(Ok(UploadOne::AlreadyInIbroadcast)) => {
+                report.already_in_ibroadcast += 1;
+                if resume {
+                    *resumed += 1;
+                }
+            }
+            UploadTaskResult::Done(Err(err)) => {
+                report.failed += 1;
+                if resume {
+                    state.sync.log(format!("Could not finish earlier upload to iBroadcast for {}: {err}", item.file));
+                } else {
+                    state.sync.log(format!("Failed to upload to iBroadcast: {} - {}: {err}", item.artist, item.title));
+                    state.trace.record(
+                        "error",
+                        format!("Failed to upload \"{} - {}\" to iBroadcast", item.artist, item.title),
+                        Some(&err),
+                        json!({
+                            "downtify_id": item.downtify_id,
+                            "title": item.title,
+                            "artist": item.artist,
+                            "file": item.file,
+                        }),
+                    );
+                }
+                if report.errors.len() < 20 {
+                    report.errors.push(err);
+                }
+            }
+            UploadTaskResult::Stopped(err) => {
+                if !report.stopped {
+                    report.stopped = true;
+                    let msg = if resume { &item.file } else { &item.title };
+                    match err {
+                        Some(err) if resume => state.sync.log(format!("Upload stopped by user while working on {}: {err}", msg)),
+                        Some(err) => state.sync.log(format!("Upload stopped by user while working on {} - {}: {err}", item.artist, item.title)),
+                        None => state.sync.log("Upload stopped by user: no more songs will be uploaded"),
+                    }
+                }
+            }
+            UploadTaskResult::StoppedForDry => {
+                if !*stopped_for_dry {
+                    *stopped_for_dry = true;
+                    state.sync.update(|s| s.dry_run = true);
+                    state.sync.log("What-if mode turned on while upload was running: stopped uploading");
+                }
+            }
+        }
+    };
     if !dry {
         let pending = load_pending_uploads(state);
         if !pending.is_empty() {
-            let mut resolver = ArtistResolver::new(&state.library.snapshot());
-            let mut artwork_cache: HashMap<String, i64> = HashMap::new();
-            let mut remote_md5s: Option<HashSet<String>> = None;
             let mut resumed = 0usize;
             let mut dropped: Vec<String> = Vec::new();
+            let mut tasks: Vec<(bool, UploadItem, DwnTrack)> = Vec::new();
             for (dwn_id, p) in pending {
-                if state.sync.stop_requested() {
-                    report.stopped = true;
-                    state.sync.log("Upload stopped by user while finishing pending uploads");
-                    break;
-                }
-                let Some(d) = snap.tracks.iter().find(|t| t.id == dwn_id) else {
+                let Some(d) = snap.tracks.iter().find(|t| t.id == dwn_id).cloned() else {
                     state.sync.log(format!(
                         "Pending upload track {} for Downtify {dwn_id} is no longer in Downtify; dropping the pending entry",
                         p.new_id
@@ -6212,31 +6388,35 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
                     source: source.to_string(),
                 };
                 attempted.insert(dwn_id.clone());
-                match upload_one_downtify(state, d, &item, &mut remote_md5s, &mut resolver, &mut artwork_cache).await {
-                    Ok(_) => {
-                        resumed += 1;
-                        report.uploaded += 1;
-                    }
-                    Err(err) => {
-                        if state.sync.stop_requested() {
-                            report.stopped = true;
-                            state.sync.log(format!("Upload stopped by user while working on {}: {err}", p.file));
-                            break;
-                        }
-                        report.failed += 1;
-                        state.sync.log(format!("Could not finish earlier upload to iBroadcast for {}: {err}", p.file));
-                        if report.errors.len() < 20 {
-                            report.errors.push(err);
-                        }
-                    }
-                }
+                tasks.push((true, item, d));
             }
             if !dropped.is_empty() {
+                let _edit = sync_state_lock().lock().await;
                 let mut current = load_pending_uploads(state);
                 for id in &dropped {
                     current.remove(id);
                 }
                 save_pending_uploads(state, &current);
+            }
+            if !tasks.is_empty() && !state.sync.stop_requested() && !dry_run_enabled(state) {
+                if remote_md5s.is_none() {
+                    remote_md5s = load_remote_md5s(state).await;
+                }
+                let resolver = ArtistResolver::new(&state.library.snapshot());
+                let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+                let results = run_upload_tasks(state, tasks, remote_md5s.clone(), resolver, artwork_cache, workers).await;
+                for result in results {
+                    handle_result(result, &mut report, &mut stopped_for_dry, &mut resumed);
+                }
+            } else if !tasks.is_empty() {
+                if state.sync.stop_requested() {
+                    report.stopped = true;
+                    state.sync.log("Upload stopped by user while finishing pending uploads");
+                } else {
+                    stopped_for_dry = true;
+                    state.sync.update(|s| s.dry_run = true);
+                    state.sync.log("What-if mode turned on while upload was running: stopped uploading");
+                }
             }
             if resumed > 0 {
                 state.sync.log(format!("Finished {resumed} earlier upload(s) to iBroadcast without uploading again"));
@@ -6282,7 +6462,9 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
         return report;
     }
     if plan.items.is_empty() {
-        report.result = if report.stopped {
+        report.result = if stopped_for_dry {
+            "dry-run".to_string()
+        } else if report.stopped {
             "stopped".to_string()
         } else if report.failed > 0 {
             "completed with errors".to_string()
@@ -6295,57 +6477,33 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
         report.message = upload_summary_message(&report, false);
         return report;
     }
-    let lib = state.library.snapshot();
-    let mut resolver = ArtistResolver::new(&lib);
-    let mut artwork_cache: HashMap<String, i64> = HashMap::new();
-    let mut remote_md5s: Option<HashSet<String>> = None;
-    let mut stopped_for_dry = false;
-    for item in &plan.items {
-        if attempted.contains(&item.downtify_id) {
-            continue;
-        }
-        if state.sync.stop_requested() {
-            report.stopped = true;
-            state.sync.log("Upload stopped by user: no more songs will be uploaded");
-            break;
-        }
-        if dry_run_enabled(state) {
-            stopped_for_dry = true;
-            state.sync.update(|s| s.dry_run = true);
-            state.sync.log("What-if mode turned on while upload was running: stopped uploading");
-            break;
-        }
-        state.sync.update(|s| s.phase = format!("uploading {} - {} to iBroadcast", item.artist, item.title));
-        let Some(d) = snap.tracks.iter().find(|t| t.id == item.downtify_id) else {
-            continue;
-        };
-        match upload_one_downtify(state, d, item, &mut remote_md5s, &mut resolver, &mut artwork_cache).await {
-            Ok(UploadOne::Uploaded) => report.uploaded += 1,
-            Ok(UploadOne::AlreadyInIbroadcast) => report.already_in_ibroadcast += 1,
-            Err(err) => {
-                if state.sync.stop_requested() {
-                    report.stopped = true;
-                    state.sync.log(format!("Upload stopped by user while working on {} - {}: {err}", item.artist, item.title));
-                    break;
-                }
-                report.failed += 1;
-                state.sync.log(format!("Failed to upload to iBroadcast: {} - {}: {err}", item.artist, item.title));
-                state.trace.record(
-                    "error",
-                    format!("Failed to upload \"{} - {}\" to iBroadcast", item.artist, item.title),
-                    Some(&err),
-                    json!({
-                        "downtify_id": item.downtify_id,
-                        "title": item.title,
-                        "artist": item.artist,
-                        "file": item.file,
-                    }),
-                );
-                if report.errors.len() < 20 {
-                    report.errors.push(err);
-                }
+    let mut resumed = 0usize;
+    if !report.stopped && !stopped_for_dry {
+        let lib = state.library.snapshot();
+        let resolver = ArtistResolver::new(&lib);
+        let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let tasks: Vec<(bool, UploadItem, DwnTrack)> = plan
+            .items
+            .iter()
+            .filter(|item| !attempted.contains(&item.downtify_id))
+            .filter_map(|item| {
+                snap.tracks
+                    .iter()
+                    .find(|t| t.id == item.downtify_id)
+                    .map(|d| (false, item.clone(), d.clone()))
+            })
+            .collect();
+        if !tasks.is_empty() {
+            if remote_md5s.is_none() {
+                remote_md5s = load_remote_md5s(state).await;
+            }
+            let results = run_upload_tasks(state, tasks, remote_md5s.clone(), resolver, artwork_cache, workers).await;
+            for result in results {
+                handle_result(result, &mut report, &mut stopped_for_dry, &mut resumed);
             }
         }
+    } else if report.stopped && !plan.items.is_empty() && !stopped_for_dry {
+        // The stop was already logged by a worker.
     }
     if report.uploaded > 0 {
         if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
@@ -6404,6 +6562,7 @@ pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<Uploa
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
+        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
         s.last_error = None;
         s.dry_run = dry;
     });
@@ -6594,6 +6753,29 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
     Ok(())
 }
 
+#[derive(Default)]
+struct PullEffect {
+    local_files: usize,
+    local_artwork: usize,
+    failed: usize,
+    failed_track: Option<String>,
+    last_error: Option<String>,
+    stopped: bool,
+    stopped_for_dry: bool,
+}
+
+#[derive(Default)]
+struct PushEffect {
+    metadata: usize,
+    artwork: usize,
+    audio: usize,
+    failed: usize,
+    last_error: Option<String>,
+    touched: Option<Touched>,
+    stopped: bool,
+    stopped_for_dry: bool,
+}
+
 async fn apply_update_plan(
     state: &Arc<AppState>,
     plan: &UpdatePlan,
@@ -6605,66 +6787,98 @@ async fn apply_update_plan(
         stopped_by_user: false,
         last_error: None,
     };
+    let workers = state.cfg.sync_workers.clamp(1, 8);
     let mut failed_pull_tracks: HashSet<String> = HashSet::new();
     let mut had_pull_items = false;
-    // First bring iBroadcast edits into the local files.
+    // First bring iBroadcast edits into the local files. Sync workers write
+    // different files at the same time and save each map row separately.
     {
-        let pull_lib = state.library.snapshot();
-        for item in plan.items.iter().filter(|i| is_pull_action(&i.action)) {
+        let pull_items: Vec<UpdateItem> = plan.items.iter().filter(|i| is_pull_action(&i.action)).cloned().collect();
+        if !pull_items.is_empty() {
             had_pull_items = true;
-            if state.sync.stop_requested() {
-                outcome.stopped_by_user = true;
-                state.sync.log("Sync stopped by user: no more iBroadcast edits will be written to local files");
-                break;
-            }
-            if dry_run_enabled(state) {
-                outcome.stopped_for_dry = true;
-                state.sync.update(|s| s.dry_run = true);
-                state.sync.log("What-if mode turned on while sync was running: stopped applying iBroadcast changes to local files");
-                break;
-            }
-            match apply_pull_item(state, &pull_lib, item).await {
-                Ok(()) => {
-                    outcome.counts.local_files += 1;
-                    if item.artwork {
-                        outcome.counts.local_artwork += 1;
+            let pull_count = pull_items.len();
+            let pull_lib = state.library.snapshot();
+            let effects = stream::iter(pull_items.into_iter().map(|item| {
+                let state = state.clone();
+                let lib = pull_lib.clone();
+                async move {
+                    if state.sync.stop_requested() {
+                        return PullEffect { stopped: true, ..Default::default() };
                     }
-                    state.sync.log(format!(
-                        "Updated local file from iBroadcast: {} - {} ({})",
-                        item.artist, item.title, item.detail
-                    ));
-                    state.trace.record(
-                        "apply",
-                        format!("Wrote iBroadcast {} into local file: \"{} - {}\"", item.detail, item.artist, item.title),
-                        Some("The local file was updated from iBroadcast and the map baseline was saved."),
-                        json!({
-                            "track_id": item.track_id,
-                            "relpath": item.relpath,
-                            "direction": "from_ibroadcast",
-                            "action": item.action,
-                            "fields": item.fields,
-                            "artwork": item.artwork,
-                            "detail": item.detail,
-                        }),
-                    );
+                    if dry_run_enabled(&state) {
+                        return PullEffect { stopped_for_dry: true, ..Default::default() };
+                    }
+                    match apply_pull_item(&state, &lib, &item).await {
+                        Ok(()) => {
+                            state.sync.log(format!(
+                                "Updated local file from iBroadcast: {} - {} ({})",
+                                item.artist, item.title, item.detail
+                            ));
+                            state.trace.record(
+                                "apply",
+                                format!("Wrote iBroadcast {} into local file: \"{} - {}\"", item.detail, item.artist, item.title),
+                                Some("The local file was updated from iBroadcast and the map baseline was saved."),
+                                json!({
+                                    "track_id": item.track_id,
+                                    "relpath": item.relpath,
+                                    "direction": "from_ibroadcast",
+                                    "action": item.action,
+                                    "fields": item.fields,
+                                    "artwork": item.artwork,
+                                    "detail": item.detail,
+                                }),
+                            );
+                            PullEffect {
+                                local_files: 1,
+                                local_artwork: usize::from(item.artwork),
+                                ..Default::default()
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("could not update local file from iBroadcast for {} - {}: {err}", item.artist, item.title);
+                            state.sync.log(format!("Failed: {msg}"));
+                            state.trace.record(
+                                "error",
+                                format!("Could not update local file from iBroadcast: \"{} - {}\"", item.artist, item.title),
+                                Some(&msg),
+                                json!({
+                                    "track_id": item.track_id,
+                                    "relpath": item.relpath,
+                                    "fields": item.fields,
+                                    "artwork": item.artwork,
+                                }),
+                            );
+                            PullEffect {
+                                failed: 1,
+                                failed_track: Some(item.track_id.clone()),
+                                last_error: Some(msg),
+                                ..Default::default()
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    outcome.counts.failed += 1;
-                    failed_pull_tracks.insert(item.track_id.clone());
-                    let msg = format!("could not update local file from iBroadcast for {} - {}: {err}", item.artist, item.title);
-                    state.sync.log(format!("Failed: {msg}"));
-                    state.trace.record(
-                        "error",
-                        format!("Could not update local file from iBroadcast: \"{} - {}\"", item.artist, item.title),
-                        Some(&msg),
-                        json!({
-                            "track_id": item.track_id,
-                            "relpath": item.relpath,
-                            "fields": item.fields,
-                            "artwork": item.artwork,
-                        }),
-                    );
+            }))
+            .buffer_unordered(workers.min(pull_count))
+            .collect::<Vec<_>>()
+            .await;
+            for effect in effects {
+                outcome.counts.local_files += effect.local_files;
+                outcome.counts.local_artwork += effect.local_artwork;
+                outcome.counts.failed += effect.failed;
+                if let Some(tid) = effect.failed_track {
+                    failed_pull_tracks.insert(tid);
+                }
+                if let Some(msg) = effect.last_error {
                     outcome.last_error = Some(msg);
+                }
+                if effect.stopped && !outcome.stopped_by_user {
+                    outcome.stopped_by_user = true;
+                    state.sync.log("Sync stopped by user: no more iBroadcast edits will be written to local files");
+                }
+                if effect.stopped_for_dry && !outcome.stopped_for_dry {
+                    outcome.stopped_for_dry = true;
+                    state.sync.update(|s| s.dry_run = true);
+                    state.sync.log("What-if mode turned on while sync was running: stopped applying iBroadcast changes to local files");
                 }
             }
         }
@@ -6685,136 +6899,175 @@ async fn apply_update_plan(
     } else {
         plan.items.iter().filter(|i| !is_pull_action(&i.action)).cloned().collect()
     };
-    let mut resolver = ArtistResolver::new(&lib);
-    let mut artwork_cache: HashMap<String, i64> = HashMap::new();
+    let resolver = ArtistResolver::new(&lib);
+    let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // Playlist edits replace the full track list, so audio replacements run
+    // one at a time while metadata and cover pushes use all sync workers.
+    let audio_replace_lock = Arc::new(tokio::sync::Mutex::new(()));
     let mut touched: Vec<Touched> = Vec::new();
-    for item in &push_items {
-        if state.sync.stop_requested() {
-            outcome.stopped_by_user = true;
-            state.sync.log("Sync stopped by user: no more changes will be sent to iBroadcast");
-            break;
-        }
-        if dry_run_enabled(state) {
-            outcome.stopped_for_dry = true;
-            state.sync.update(|s| s.dry_run = true);
-            state.sync.log("What-if mode turned on while sync was running: stopped sending changes to iBroadcast");
-            break;
-        }
-        let abs = state.cfg.music_dir.join(&item.relpath);
-        let task_abs = abs.clone();
-        let task_rel = item.relpath.clone();
-        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
-            outcome.counts.failed += 1;
-            let msg = format!("file is no longer readable: {}", item.relpath);
-            state.sync.log(format!("Failed to sync {} - {}: {msg}", item.artist, item.title));
-            outcome.last_error = Some(msg);
-            continue;
-        };
-        let Some(track) = lib.track(&item.track_id) else { continue };
-        let remote = remote_meta_for(&lib, track);
-        let Some(track_id) = item.track_id.parse::<i64>().ok().filter(|id| *id > 0) else {
-            outcome.counts.failed += 1;
-            outcome.last_error = Some(format!("bad iBroadcast track id {}", item.track_id));
-            continue;
-        };
-        if item.action == "replace_audio" {
-            match replace_audio_track(state, &item.track_id, track_id, &item.relpath, &local, &mut resolver, &mut artwork_cache).await {
-                Ok(()) => outcome.counts.audio += 1,
-                Err(err) => {
-                    outcome.counts.failed += 1;
-                    state.sync.log(format!("Could not replace audio for {}: {err}", item.relpath));
-                    outcome.last_error = Some(err.to_string());
+    if !push_items.is_empty() {
+        let push_count = push_items.len();
+        let effects = stream::iter(push_items.into_iter().map(|item| {
+            let state = state.clone();
+            let lib = lib.clone();
+            let resolver = resolver.clone();
+            let artwork_cache = artwork_cache.clone();
+            let audio_replace_lock = audio_replace_lock.clone();
+            async move {
+                if state.sync.stop_requested() {
+                    return PushEffect { stopped: true, ..Default::default() };
+                }
+                if dry_run_enabled(&state) {
+                    return PushEffect { stopped_for_dry: true, ..Default::default() };
+                }
+                let abs = state.cfg.music_dir.join(&item.relpath);
+                let task_abs = abs.clone();
+                let task_rel = item.relpath.clone();
+                let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+                    let msg = format!("file is no longer readable: {}", item.relpath);
+                    state.sync.log(format!("Failed to sync {} - {}: {msg}", item.artist, item.title));
+                    return PushEffect { failed: 1, last_error: Some(msg), ..Default::default() };
+                };
+                let Some(track) = lib.track(&item.track_id) else { return PushEffect::default() };
+                let remote = remote_meta_for(&lib, track);
+                let Some(track_id) = item.track_id.parse::<i64>().ok().filter(|id| *id > 0) else {
+                    return PushEffect {
+                        failed: 1,
+                        last_error: Some(format!("bad iBroadcast track id {}", item.track_id)),
+                        ..Default::default()
+                    };
+                };
+                if item.action == "replace_audio" {
+                    let _serial = audio_replace_lock.lock().await;
+                    if state.sync.stop_requested() || dry_run_enabled(&state) {
+                        return PushEffect {
+                            stopped: state.sync.stop_requested(),
+                            stopped_for_dry: dry_run_enabled(&state),
+                            ..Default::default()
+                        };
+                    }
+                    return match replace_audio_track(&state, &item.track_id, track_id, &item.relpath, &local, &resolver, &artwork_cache).await {
+                        Ok(()) => PushEffect { audio: 1, ..Default::default() },
+                        Err(err) => {
+                            state.sync.log(format!("Could not replace audio for {}: {err}", item.relpath));
+                            PushEffect { failed: 1, last_error: Some(err.to_string()), ..Default::default() }
+                        }
+                    };
+                }
+                let mut pushed: Vec<String> = Vec::new();
+                let mut did_artwork = false;
+                let mut errors: Vec<String> = Vec::new();
+                if item.action == "metadata" && !item.fields.is_empty() {
+                    let standard_fields: Vec<String> = item
+                        .fields
+                        .iter()
+                        .filter(|f| f.as_str() != "isrc")
+                        .cloned()
+                        .collect();
+                    if !standard_fields.is_empty() {
+                        match apply_metadata_patch(&state, &resolver, track_id, &remote, &local.meta, &standard_fields).await {
+                            Ok(fields) => pushed = fields,
+                            Err(err) => errors.push(format!("metadata: {err}")),
+                        }
+                    }
+                    if errors.is_empty() && item.fields.iter().any(|f| f == "isrc") && !local.meta.isrc.trim().is_empty() {
+                        match push_custom_isrc(&state, track_id, &local.meta.isrc).await {
+                            Ok(()) => pushed.push("isrc".to_string()),
+                            Err(err) => errors.push(format!("isrc: {err}")),
+                        }
+                    }
+                }
+                if errors.is_empty() && (item.artwork || item.action == "artwork") {
+                    match push_artwork(&state, track_id, &local, &artwork_cache).await {
+                        Ok(_) => did_artwork = true,
+                        Err(err) => errors.push(format!("cover: {err}")),
+                    }
+                }
+                if !errors.is_empty() {
+                    let msg = errors.join("; ");
+                    state.sync.log(format!("Failed to update iBroadcast for {} - {}: {msg}", item.artist, item.title));
+                    state.trace.record(
+                        "error",
+                        format!("Could not update iBroadcast for \"{} - {}\"", item.artist, item.title),
+                        Some(&msg),
+                        json!({
+                            "track_id": item.track_id,
+                            "relpath": item.relpath,
+                            "action": item.action,
+                            "fields": item.fields,
+                            "artwork": item.artwork,
+                        }),
+                    );
+                    return PushEffect { failed: 1, last_error: Some(msg), ..Default::default() };
+                }
+                if !pushed.is_empty() {
+                    state.sync.log(format!("Updated metadata in iBroadcast: {} - {} ({})", item.artist, item.title, pushed.join(", ")));
+                    state.trace.record(
+                        "apply",
+                        format!("Updated iBroadcast {} for \"{} - {}\"", pushed.join(", "), item.artist, item.title),
+                        Some("The local file values were sent to iBroadcast; iBroadcast is checked again next to confirm them."),
+                        json!({
+                            "track_id": item.track_id,
+                            "relpath": item.relpath,
+                            "direction": "to_ibroadcast",
+                            "fields_sent": pushed,
+                            "artwork_sent": did_artwork,
+                        }),
+                    );
+                }
+                if did_artwork {
+                    state.sync.log(format!("Updated cover art in iBroadcast: {}", item.relpath));
+                    state.trace.record(
+                        "apply",
+                        format!("Uploaded new cover to iBroadcast for \"{} - {}\"", item.artist, item.title),
+                        Some("The local embedded cover was uploaded and set on the iBroadcast track."),
+                        json!({
+                            "track_id": item.track_id,
+                            "relpath": item.relpath,
+                            "direction": "to_ibroadcast",
+                            "cover_hash": local.props.cover_hash,
+                        }),
+                    );
+                }
+                PushEffect {
+                    metadata: usize::from(!pushed.is_empty()),
+                    artwork: usize::from(did_artwork),
+                    touched: Some(Touched {
+                        track_id: item.track_id.clone(),
+                        relpath: item.relpath.clone(),
+                        local,
+                        pushed,
+                        artist: item.artist.clone(),
+                        title: item.title.clone(),
+                    }),
+                    ..Default::default()
                 }
             }
-            continue;
-        }
-        let mut pushed: Vec<String> = Vec::new();
-        let mut did_artwork = false;
-        let mut errors: Vec<String> = Vec::new();
-        if item.action == "metadata" && !item.fields.is_empty() {
-            let standard_fields: Vec<String> = item
-                .fields
-                .iter()
-                .filter(|f| f.as_str() != "isrc")
-                .cloned()
-                .collect();
-            if !standard_fields.is_empty() {
-                match apply_metadata_patch(state, &mut resolver, track_id, &remote, &local.meta, &standard_fields).await {
-                    Ok(fields) => pushed = fields,
-                    Err(err) => errors.push(format!("metadata: {err}")),
-                }
+        }))
+        .buffer_unordered(workers.min(push_count))
+        .collect::<Vec<_>>()
+        .await;
+        for effect in effects {
+            outcome.counts.metadata += effect.metadata;
+            outcome.counts.artwork += effect.artwork;
+            outcome.counts.audio += effect.audio;
+            outcome.counts.failed += effect.failed;
+            if let Some(msg) = effect.last_error {
+                outcome.last_error = Some(msg);
             }
-            if errors.is_empty() && item.fields.iter().any(|f| f == "isrc") && !local.meta.isrc.trim().is_empty() {
-                match push_custom_isrc(state, track_id, &local.meta.isrc).await {
-                    Ok(()) => pushed.push("isrc".to_string()),
-                    Err(err) => errors.push(format!("isrc: {err}")),
-                }
+            if let Some(t) = effect.touched {
+                touched.push(t);
             }
-        }
-        if errors.is_empty() && (item.artwork || item.action == "artwork") {
-            match push_artwork(state, track_id, &local, &mut artwork_cache).await {
-                Ok(_) => did_artwork = true,
-                Err(err) => errors.push(format!("cover: {err}")),
+            if effect.stopped && !outcome.stopped_by_user {
+                outcome.stopped_by_user = true;
+                state.sync.log("Sync stopped by user: no more changes will be sent to iBroadcast");
+            }
+            if effect.stopped_for_dry && !outcome.stopped_for_dry {
+                outcome.stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while sync was running: stopped sending changes to iBroadcast");
             }
         }
-        if !errors.is_empty() {
-            outcome.counts.failed += 1;
-            let msg = errors.join("; ");
-            state.sync.log(format!("Failed to update iBroadcast for {} - {}: {msg}", item.artist, item.title));
-            state.trace.record(
-                "error",
-                format!("Could not update iBroadcast for \"{} - {}\"", item.artist, item.title),
-                Some(&msg),
-                json!({
-                    "track_id": item.track_id,
-                    "relpath": item.relpath,
-                    "action": item.action,
-                    "fields": item.fields,
-                    "artwork": item.artwork,
-                }),
-            );
-            outcome.last_error = Some(msg);
-            continue;
-        }
-        if !pushed.is_empty() {
-            outcome.counts.metadata += 1;
-            state.sync.log(format!("Updated metadata in iBroadcast: {} - {} ({})", item.artist, item.title, pushed.join(", ")));
-            state.trace.record(
-                "apply",
-                format!("Updated iBroadcast {} for \"{} - {}\"", pushed.join(", "), item.artist, item.title),
-                Some("The local file values were sent to iBroadcast; iBroadcast is checked again next to confirm them."),
-                json!({
-                    "track_id": item.track_id,
-                    "relpath": item.relpath,
-                    "direction": "to_ibroadcast",
-                    "fields_sent": pushed,
-                    "artwork_sent": did_artwork,
-                }),
-            );
-        }
-        if did_artwork {
-            outcome.counts.artwork += 1;
-            state.sync.log(format!("Updated cover art in iBroadcast: {}", item.relpath));
-            state.trace.record(
-                "apply",
-                format!("Uploaded new cover to iBroadcast for \"{} - {}\"", item.artist, item.title),
-                Some("The local embedded cover was uploaded and set on the iBroadcast track."),
-                json!({
-                    "track_id": item.track_id,
-                    "relpath": item.relpath,
-                    "direction": "to_ibroadcast",
-                    "cover_hash": local.props.cover_hash,
-                }),
-            );
-        }
-        touched.push(Touched {
-            track_id: item.track_id.clone(),
-            relpath: item.relpath.clone(),
-            local,
-            pushed,
-            artist: item.artist.clone(),
-            title: item.title.clone(),
-        });
     }
     if let Some(err) = finalize_touched(state, touched, &mut outcome.counts).await {
         outcome.last_error = Some(err);
@@ -6843,11 +7096,17 @@ pub struct CoverFixReport {
     pub fixable: usize,
     /// Covers written into local files in this run (0 in What-if mode).
     pub fixed: usize,
+    /// Wrong download extensions renamed so Downtify can read the embedded cover.
+    pub extensions_fixed: usize,
+    /// What-if only: files whose cover is hidden only by a wrong extension.
+    pub extensions_to_fix: usize,
     pub no_ibroadcast_artwork: usize,
     pub not_linked: usize,
     pub ibroadcast_missing: usize,
     pub missing_file: usize,
     pub downtify_folder: usize,
+    /// Files in Downtify's slskd/ext folder that Downtify reports without a cover.
+    pub downtify_folder_missing_cover: usize,
     pub failed: usize,
     pub errors: Vec<String>,
     pub message: String,
@@ -6862,6 +7121,9 @@ struct CoverFixCandidate {
     artist: String,
     track: Value,
     artwork_id: i64,
+    /// Downtify itself says this file has no cover, even if its tags have one
+    /// that Downtify cannot use (for example a wrong download extension).
+    downtify_missing_cover: bool,
 }
 
 enum CoverFixOutcome {
@@ -6902,6 +7164,7 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
+        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
         s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = dry;
@@ -6921,7 +7184,7 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
                 "dry-run"
             } else if report.failed > 0 {
                 "completed with errors"
-            } else if report.fixed == 0 {
+            } else if report.fixed == 0 && report.extensions_fixed == 0 && report.downtify_folder_missing_cover == 0 {
                 "nothing to fix"
             } else {
                 "completed"
@@ -6969,11 +7232,14 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
             "missing_cover": report.missing_cover,
             "fixable": report.fixable,
             "fixed": report.fixed,
+            "extensions_fixed": report.extensions_fixed,
+            "extensions_to_fix": report.extensions_to_fix,
             "no_ibroadcast_artwork": report.no_ibroadcast_artwork,
             "not_linked": report.not_linked,
             "ibroadcast_missing": report.ibroadcast_missing,
             "missing_file": report.missing_file,
             "downtify_folder": report.downtify_folder,
+            "downtify_folder_missing_cover": report.downtify_folder_missing_cover,
             "failed": report.failed,
             "stopped": report.stopped,
             "message": report.message,
@@ -6989,15 +7255,30 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
 
 fn cover_fix_message(r: &CoverFixReport, dry: bool) -> String {
     let mut msg = if r.stopped {
-        format!("Stopped after fixing {} cover(s).", r.fixed)
+        if r.extensions_fixed > 0 {
+            format!(
+                "Stopped after fixing {} cover(s) and {} file extension(s).",
+                r.fixed, r.extensions_fixed
+            )
+        } else {
+            format!("Stopped after fixing {} cover(s).", r.fixed)
+        }
     } else if dry {
         if r.missing_cover == 0 {
             "What-if: no Downtify songs with a shared file are missing cover art.".to_string()
         } else {
-            format!(
-                "What-if: found {} Downtify song(s) missing cover art; {} can get an iBroadcast cover.",
+            let mut text = format!(
+                "What-if: found {} Downtify song(s) missing cover art; {} can get an iBroadcast cover",
                 r.missing_cover, r.fixable
-            )
+            );
+            if r.extensions_to_fix > 0 {
+                text.push_str(&format!(
+                    "; {} only need a wrong-extension fix",
+                    r.extensions_to_fix
+                ));
+            }
+            text.push('.');
+            text
         }
     } else if r.missing_cover == 0 {
         if r.already_have_cover > 0 {
@@ -7019,6 +7300,12 @@ fn cover_fix_message(r: &CoverFixReport, dry: bool) -> String {
             r.fixed, r.missing_cover
         )
     };
+    if !dry && r.extensions_fixed > 0 {
+        msg.push_str(&format!(
+            " Fixed the file extension on {} downloaded song(s) so Downtify can read their cover art.",
+            r.extensions_fixed
+        ));
+    }
     if r.failed > 0 {
         msg.push_str(&format!(" {} failed.", r.failed));
     }
@@ -7027,9 +7314,16 @@ fn cover_fix_message(r: &CoverFixReport, dry: bool) -> String {
     }
     if r.downtify_folder > 0 {
         msg.push_str(&format!(
-            " {} file(s) are in Downtify's slskd/ext folder and cannot be edited.",
+            " {} file(s) are in Downtify's slskd/ext folder and cannot be edited",
             r.downtify_folder
         ));
+        if r.downtify_folder_missing_cover > 0 {
+            msg.push_str(&format!(
+                " ({} missing cover art in Downtify)",
+                r.downtify_folder_missing_cover
+            ));
+        }
+        msg.push('.');
     }
     if r.missing_file > 0 {
         msg.push_str(&format!(
@@ -7054,8 +7348,8 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
         .await
         .context("Could not refresh the iBroadcast library")?;
     let lib = state.library.snapshot();
-    let snap = if crate::downtify::is_connected(state) {
-        match crate::downtify::refresh_snapshot(state).await {
+    let mut snap = if crate::downtify::is_connected(state) {
+        match crate::downtify::rescan_snapshot(state).await {
             Ok(snap) => snap,
             Err(err) => match crate::downtify::stored_snapshot(state) {
                 Some(snap) => {
@@ -7072,6 +7366,27 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
     } else {
         bail!("No Downtify library has been read yet. Connect Downtify and run Scan & link first.");
     };
+    // A mismatched download extension hides an embedded cover from Downtify.
+    // Rename those files first and refresh Downtify so the scan sees the same
+    // cover state as Downtify does. What-if never changes files.
+    if !dry && crate::downtify::is_connected(state) {
+        let missing_cover_ids: HashSet<String> = snap
+            .tracks
+            .iter()
+            .filter(|d| d.has_cover == Some(false))
+            .map(|d| d.id.clone())
+            .collect();
+        if !missing_cover_ids.is_empty() {
+            state.sync.update(|s| s.phase = "repairing file extensions".to_string());
+            match repair_extensions_and_refresh(state, &mut snap, &lib, Some(&missing_cover_ids)).await {
+                Ok(n) if n > 0 => report.extensions_fixed = n,
+                Ok(_) => {}
+                Err(err) => state.sync.log(format!(
+                    "Could not repair download file extensions before fixing covers: {err:#}"
+                )),
+            }
+        }
+    }
     state.sync.update(|s| s.phase = "scanning local files".to_string());
     let checks: Vec<CoverFixCandidate> = {
         let map = state.store.all_sync_map();
@@ -7107,6 +7422,9 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
             if !abs.is_file() {
                 if crate::downtify::is_outside_shared_folder(&relpath) || crate::downtify::is_outside_shared_folder(&d_file) {
                     report.downtify_folder += 1;
+                    if d.has_cover == Some(false) {
+                        report.downtify_folder_missing_cover += 1;
+                    }
                 } else {
                     report.missing_file += 1;
                 }
@@ -7123,6 +7441,7 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
                 artist,
                 track: track.clone(),
                 artwork_id: track_artwork_id(&lib, track),
+                downtify_missing_cover: d.has_cover == Some(false),
             });
         }
         checks
@@ -7131,6 +7450,7 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
     let scan = tokio::task::spawn_blocking(move || {
         let mut already = 0usize;
         let mut missing = 0usize;
+        let mut extension_candidates = 0usize;
         let mut no_art = 0usize;
         let mut failed = 0usize;
         let mut candidates = Vec::new();
@@ -7147,13 +7467,18 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
                 continue;
             }
             match file_has_cover(&c.abs) {
-                Some(true) => already += 1,
-                Some(false) => {
-                    missing += 1;
-                    if c.artwork_id <= 0 {
-                        no_art += 1;
+                Some(local_has_cover) => {
+                    if !local_has_cover || c.downtify_missing_cover {
+                        missing += 1;
+                        if dry && local_has_cover && c.downtify_missing_cover && file_extension_mismatch(&c.abs, &c.relpath) {
+                            extension_candidates += 1;
+                        } else if c.artwork_id <= 0 {
+                            no_art += 1;
+                        } else {
+                            candidates.push(c);
+                        }
                     } else {
-                        candidates.push(c);
+                        already += 1;
                     }
                 }
                 None => {
@@ -7162,13 +7487,14 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
                 }
             }
         }
-        (already, missing, no_art, failed, candidates, errors, stopped)
+        (already, missing, extension_candidates, no_art, failed, candidates, errors, stopped)
     })
     .await
     .map_err(|err| anyhow!("cover scan stopped: {err}"))?;
-    let (already, missing, no_art, failed, candidates, errors, stopped) = scan;
+    let (already, missing, extension_candidates, no_art, failed, candidates, errors, stopped) = scan;
     report.already_have_cover = already;
     report.missing_cover = missing;
+    report.extensions_to_fix = extension_candidates;
     report.no_ibroadcast_artwork = no_art;
     report.failed += failed;
     report.errors.extend(errors);

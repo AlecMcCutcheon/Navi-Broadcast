@@ -439,6 +439,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "uploaded_to_ibroadcast": sync_status.uploaded_to_ibroadcast,
             "upload_failed": sync_status.upload_failed,
             "download_workers": sync_status.download_workers,
+            "sync_workers": sync_status.sync_workers,
             "active_downloads": sync_status.active_downloads,
             "two_way_sync": two_way_enabled(&state),
             "download_sync_enabled": crate::setup::download_sync_enabled(&state),

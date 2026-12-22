@@ -77,6 +77,10 @@ pub struct DwnTrack {
     pub duration: f64,
     #[serde(default)]
     pub size: i64,
+    /// Downtify's own embedded-cover result for this file. None for older
+    /// saved snapshots that were written before this field was read.
+    #[serde(default)]
+    pub has_cover: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -346,13 +350,22 @@ async fn fetch_library_reply(
 }
 
 /// `GET /api/v1/library?since=0` from a Downtify server.
-async fn fetch_library(http: &reqwest::Client, base: &str, token: Option<&str>) -> Result<DwnSnapshot> {
-    let reply = fetch_library_reply(http, base, token, 0, false).await?;
+async fn fetch_library_with_scan(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    refresh: bool,
+) -> Result<DwnSnapshot> {
+    let reply = fetch_library_reply(http, base, token, 0, refresh).await?;
     Ok(DwnSnapshot {
         fetched_at: crate::util::now_iso(),
         cursor: reply.cursor,
         tracks: reply.tracks,
     })
+}
+
+async fn fetch_library(http: &reqwest::Client, base: &str, token: Option<&str>) -> Result<DwnSnapshot> {
+    fetch_library_with_scan(http, base, token, false).await
 }
 
 // Downtify sends some fields as strings (for example `year: "1994"`) and some as
@@ -399,6 +412,7 @@ fn parse_track(raw: &Value) -> Option<DwnTrack> {
         year: value_i64(raw.get("year")),
         duration: value_f64(raw.get("duration")),
         size: value_i64(raw.get("size")),
+        has_cover: raw.get("has_cover").and_then(|v| v.as_bool()),
     };
     if track.id.is_empty() || track.file.is_empty() {
         return None;
@@ -736,13 +750,13 @@ pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], 
 }
 
 /// Read the live Downtify library and store it as the current snapshot.
-pub async fn refresh_snapshot(state: &AppState) -> Result<DwnSnapshot> {
+async fn save_live_snapshot(state: &AppState, scan: bool) -> Result<DwnSnapshot> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
     }
     let base = saved_url(state);
     let token = auth_token(state);
-    match fetch_library(&state.http, &base, token.as_deref()).await {
+    match fetch_library_with_scan(&state.http, &base, token.as_deref(), scan).await {
         Ok(snap) => {
             let _ = state.store.delete_setting(K_LAST_ERROR);
             let _ = save_snapshot(state, &snap);
@@ -753,6 +767,15 @@ pub async fn refresh_snapshot(state: &AppState) -> Result<DwnSnapshot> {
             Err(err)
         }
     }
+}
+
+pub async fn refresh_snapshot(state: &AppState) -> Result<DwnSnapshot> {
+    save_live_snapshot(state, false).await
+}
+
+/// Read the Downtify library after asking Downtify to rescan its folders now.
+pub async fn rescan_snapshot(state: &AppState) -> Result<DwnSnapshot> {
+    save_live_snapshot(state, true).await
 }
 
 /// Ask Downtify to rescan its music folder now and return library changes after

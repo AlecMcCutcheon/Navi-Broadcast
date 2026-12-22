@@ -153,14 +153,14 @@
             <div class="card-head">
               <div>
                 <h2>Parallel work</h2>
-                <p class="muted small">Download workers fetch several songs at once. Every song is checked against the map before its download starts, and Downtify confirmations are saved one at a time. Playlist sync runs beside downloads.</p>
+                <p class="muted small">Download workers fetch several songs at once. Sync workers send local changes, fetch iBroadcast changes and upload songs at the same time. Every song is checked against the map before work starts, and Downtify confirmations and shared saved state are kept consistent.</p>
               </div>
               <span id="parallel-badge" class="badge">idle</span>
             </div>
             <div class="plan-summary" id="parallel-summary"></div>
             <div class="worker-grid" id="parallel-workers"></div>
             <p id="parallel-note" class="muted small"></p>
-            <p class="muted small">Set the number of download workers with <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8, default 3). Set how often playlists sync by themselves with <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (default 60, 0 turns it off).</p>
+            <p class="muted small">Set download workers with <code>NAVI_DOWNLOAD_WORKERS</code> and sync/upload workers with <code>NAVI_SYNC_WORKERS</code> (1 to 8, default 3). Set how often playlists sync by themselves with <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (default 60, 0 turns it off).</p>
           </article>
         </div>
 
@@ -338,7 +338,7 @@
               <button id="fix-covers-btn" type="button" class="btn">Find and fix missing cover art</button>
               <span id="fix-covers-msg" class="muted small"></span>
             </div>
-            <p class="muted small">Scans Downtify songs that are linked to iBroadcast and whose file is in the shared music folder. Files with no embedded cover art get the current iBroadcast cover, without changing the audio or other tags. The map is updated so the next sync does not send these files again. Needs Downtify, iBroadcast and Scan &amp; link. With What-if on it only counts the songs that need a cover. A running sync must finish or stop first.</p>
+            <p class="muted small">Scans Downtify songs that are linked to iBroadcast and whose file is in the shared music folder. It checks both Downtify's cover state and the local tags. Wrong download extensions are fixed first so Downtify can read the embedded cover. Files with no usable cover get the current iBroadcast cover, without changing the audio or other tags. The map is updated so the next sync does not send these files again. Needs Downtify, iBroadcast and Scan &amp; link. With What-if on it only counts the songs that need a cover and changes no files. A running sync must finish or stop first.</p>
             <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
           </article>
 
@@ -348,6 +348,7 @@
             <p class="muted small">Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number, and ISRC custom metadata) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map. With several workers, downloads overlap and Downtify confirmations run one at a time.</p>
             <dl class="facts">
               <dt>Download workers</dt><dd><span id="settings-workers">3</span> <span class="muted small">· <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8)</span></dd>
+              <dt>Sync and upload workers</dt><dd><span id="settings-sync-workers">3</span> <span class="muted small">· <code>NAVI_SYNC_WORKERS</code> (1 to 8)</span></dd>
               <dt>Playlist sync timer</dt><dd><span id="settings-playlist-interval">60 seconds</span> <span class="muted small">· <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (0 turns it off)</span></dd>
             </dl>
           </article>

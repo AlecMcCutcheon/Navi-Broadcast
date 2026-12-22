@@ -84,6 +84,12 @@ struct Fake {
     low: HashMap<i64, Vec<u8>>,
     userdata: HashMap<i64, Vec<Value>>,
     upload_calls: Vec<String>,
+    upload_delay_ms: u64,
+    active_uploads: usize,
+    max_active_uploads: usize,
+    update_track_delay_ms: u64,
+    active_metadata_updates: usize,
+    max_active_metadata_updates: usize,
     artwork_upload_calls: usize,
     fail_next_trash: bool,
     stream_calls: Vec<String>,
@@ -298,7 +304,63 @@ async fn fake_library_handler(State(fake): State<FakeRef>, headers: HeaderMap) -
     Json(body).into_response()
 }
 
+fn fake_apply_update_track(data: &mut Fake, body: &Value) -> Response {
+    if data.fail_next_metadata_update {
+        data.fail_next_metadata_update = false;
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "temporary update failure"}))).into_response();
+    }
+    if let Some(rows) = body.get("tracks").and_then(|v| v.as_array()) {
+        for row in rows {
+            let Some(fid) = row.get("file_id").and_then(|v| v.as_i64()) else { continue };
+            if let Some(userdata) = row.get("userdata").and_then(|v| v.as_array()) {
+                data.userdata.insert(fid, userdata.clone());
+            }
+            if let Some(t) = data.tracks.iter_mut().find(|t| t.id == fid) {
+                if let Some(v) = row.get("title").and_then(|v| v.as_str()) {
+                    t.title = v.to_string();
+                }
+                if let Some(v) = row.get("artist_id").and_then(|v| v.as_i64()) {
+                    t.artist_id = v;
+                }
+                if let Some(v) = row.get("genre").and_then(|v| v.as_str()) {
+                    t.genre = v.to_string();
+                }
+                if let Some(v) = row.get("year").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()) {
+                    t.year = v;
+                }
+                if let Some(v) = row.get("track_no").and_then(|v| v.as_i64()) {
+                    t.track = v;
+                }
+            }
+        }
+    }
+    Json(json!({"result": true})).into_response()
+}
+
 async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if mode == "update_track" {
+        let authorized = {
+            let mut data = fake.lock().unwrap();
+            let ok = data.valid_tokens.contains(&header_token(&headers));
+            if ok {
+                data.api_calls.push(mode.clone());
+                data.active_metadata_updates += 1;
+                data.max_active_metadata_updates = data.max_active_metadata_updates.max(data.active_metadata_updates);
+            }
+            ok
+        };
+        if !authorized {
+            return Json(json!({"result": false, "authenticated": false})).into_response();
+        }
+        let delay = fake.lock().unwrap().update_track_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let mut data = fake.lock().unwrap();
+        let response = fake_apply_update_track(&mut data, &body);
+        data.active_metadata_updates = data.active_metadata_updates.saturating_sub(1);
+        return response;
+    }
     let mut data = fake.lock().unwrap();
     if !data.valid_tokens.contains(&header_token(&headers)) {
         return Json(json!({"result": false, "authenticated": false})).into_response();
@@ -399,38 +461,7 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
             let userdata = data.userdata.get(&tid).cloned().unwrap_or_default();
             Json(json!({"result": true, "message": "Userdata returned successfully", "userdata": userdata})).into_response()
         }
-        "update_track" => {
-            if data.fail_next_metadata_update {
-                data.fail_next_metadata_update = false;
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "temporary update failure"}))).into_response();
-            }
-            if let Some(rows) = body.get("tracks").and_then(|v| v.as_array()) {
-                for row in rows {
-                    let Some(fid) = row.get("file_id").and_then(|v| v.as_i64()) else { continue };
-                    if let Some(userdata) = row.get("userdata").and_then(|v| v.as_array()) {
-                        data.userdata.insert(fid, userdata.clone());
-                    }
-                    if let Some(t) = data.tracks.iter_mut().find(|t| t.id == fid) {
-                        if let Some(v) = row.get("title").and_then(|v| v.as_str()) {
-                            t.title = v.to_string();
-                        }
-                        if let Some(v) = row.get("artist_id").and_then(|v| v.as_i64()) {
-                            t.artist_id = v;
-                        }
-                        if let Some(v) = row.get("genre").and_then(|v| v.as_str()) {
-                            t.genre = v.to_string();
-                        }
-                        if let Some(v) = row.get("year").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()) {
-                            t.year = v;
-                        }
-                        if let Some(v) = row.get("track_no").and_then(|v| v.as_i64()) {
-                            t.track = v;
-                        }
-                    }
-                }
-            }
-            Json(json!({"result": true})).into_response()
-        }
+        "update_track" => fake_apply_update_track(&mut data, &body),
         "update_album" => {
             if let Some(rows) = body.get("albums").and_then(|v| v.as_array()) {
                 for row in rows {
@@ -613,7 +644,17 @@ async fn fake_upload(State(fake): State<FakeRef>, headers: HeaderMap, request: a
         Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
         None => ("Unknown Artist".to_string(), stem.trim().to_string()),
     };
+    let delay = {
+        let mut data = fake.lock().unwrap();
+        data.active_uploads += 1;
+        data.max_active_uploads = data.max_active_uploads.max(data.active_uploads);
+        data.upload_delay_ms
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let mut data = fake.lock().unwrap();
+    data.active_uploads = data.active_uploads.saturating_sub(1);
     data.upload_calls.push(shown_path.clone());
     data.next_track_id += 1;
     let id = data.next_track_id;
@@ -699,11 +740,55 @@ async fn fake_dwn_me(headers: HeaderMap) -> Response {
     (StatusCode::OK, Json(json!({"user": {"id": 1, "username": "admin", "role": "admin"}}))).into_response()
 }
 
+fn file_has_embedded_cover(path: &Path) -> bool {
+    lofty::read_from_path(path)
+        .ok()
+        .and_then(|tagged| {
+            let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+            tag.map(|t| t.pictures().iter().any(|p| !p.data().is_empty()))
+        })
+        .unwrap_or(false)
+}
+
+/// Downtify cannot use an embedded cover when the file extension does not match
+/// the real audio format (for example FLAC audio saved as .mp3).
+fn downtify_has_cover(path: &Path) -> bool {
+    if !file_has_embedded_cover(path) {
+        return false;
+    }
+    let Some(tagged) = lofty::read_from_path(path).ok() else { return false };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let format = format!("{:?}", tagged.file_type()).to_ascii_lowercase();
+    match format.as_str() {
+        "flac" => ext == "flac",
+        "mpeg" => ext == "mp3",
+        "mp4" => matches!(ext.as_str(), "m4a" | "mp4" | "aac"),
+        "wav" => matches!(ext.as_str(), "wav" | "wave"),
+        "ogg" | "vorbis" => matches!(ext.as_str(), "ogg" | "oga"),
+        "opus" => matches!(ext.as_str(), "opus" | "ogg"),
+        _ => true,
+    }
+}
+
 fn fake_scan_dwn(f: &mut Fake) {
     if !f.dwn_scan {
         return;
     }
     let Some(root) = f.music_dir.clone() else { return };
+    let prefix = f.dwn_path_prefix.clone();
+    // A real Downtify scan refreshes has_cover from the files on disk.
+    for track in f.dwn_tracks.iter_mut() {
+        let Some(file) = track["file"].as_str() else { continue };
+        let stored = file.trim_start_matches('/').replace('\\', "/");
+        let rel = match &prefix {
+            Some(p) => stored.strip_prefix(p.as_str()).unwrap_or(&stored),
+            None => stored.as_str(),
+        };
+        let path = root.join(rel);
+        if path.is_file() {
+            track["has_cover"] = json!(downtify_has_cover(&path));
+        }
+    }
     let mut known: HashSet<String> = f
         .dwn_tracks
         .iter()
@@ -745,6 +830,7 @@ fn fake_scan_dwn(f: &mut Fake) {
         let mut track = dwn_track(&id, &stored_rel, &title, &artist, &album, 0.0);
         track["album_artist"] = json!(album_artist);
         track["size"] = json!(entry.metadata().map(|m| m.len() as i64).unwrap_or(0));
+        track["has_cover"] = json!(downtify_has_cover(entry.path()));
         f.dwn_tracks.push(track.clone());
         added.push(track);
     }
@@ -2978,7 +3064,9 @@ async fn fix_missing_covers_adds_ibroadcast_cover_to_linked_downtify_files() {
     let (status, dry, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "fix covers dry run: {dry}");
     assert_eq!(dry["report"]["result"], json!("dry-run"), "{dry}");
-    assert_eq!(dry["report"]["scanned"], json!(1), "{dry}");
+    // The forced Downtify rescan also lists the unrelated local song in the fixture.
+    assert_eq!(dry["report"]["scanned"], json!(2), "{dry}");
+    assert_eq!(dry["report"]["not_linked"], json!(1), "{dry}");
     assert_eq!(dry["report"]["missing_cover"], json!(1), "{dry}");
     assert_eq!(dry["report"]["fixable"], json!(1), "{dry}");
     assert_eq!(dry["report"]["fixed"], json!(0), "{dry}");
@@ -3014,6 +3102,152 @@ async fn fix_missing_covers_adds_ibroadcast_cover_to_linked_downtify_files() {
     assert_eq!(again["report"]["result"], json!("nothing to fix"), "{again}");
     assert_eq!(again["report"]["missing_cover"], json!(0), "{again}");
     assert_eq!(again["report"]["already_have_cover"], json!(1), "{again}");
+}
+
+#[tokio::test]
+async fn fix_missing_covers_uses_downtify_cover_state_when_local_tags_have_cover() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    let rel = "The Band/First Album/The Band - Server Song.wav";
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.dwn_tracks = vec![dwn_track("dwn101", rel, "Server Song", "The Band", "First Album", 2.0)];
+    }
+    let path = ctx.music_dir.join(rel);
+    edit_tags(&path, |tag| {
+        use lofty::tag::Accessor as _;
+        tag.set_title("Server Song".to_string());
+        tag.set_artist("The Band".to_string());
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"OLDJPEG".to_vec(),
+        ));
+    });
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    assert_eq!(scan["report"]["linked"], json!(1), "{scan}");
+    assert!(file_has_embedded_cover(&path));
+
+    // Downtify says this file has no cover even though Lofty finds a picture.
+    let (status, dry, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers: {dry}");
+    assert_eq!(dry["report"]["missing_cover"], json!(1), "{dry}");
+    assert_eq!(dry["report"]["fixable"], json!(1), "{dry}");
+    assert_eq!(dry["report"]["fixed"], json!(1), "{dry}");
+    let tagged = lofty::read_from_path(&path).expect("read repaired file");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("repaired tag");
+    assert_eq!(tag.pictures().first().expect("added cover").data(), b"FAKEJPEG");
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks[0]["has_cover"] = json!(true);
+    }
+    let (status, again, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "second fix covers: {again}");
+    assert_eq!(again["report"]["result"], json!("nothing to fix"), "{again}");
+    assert_eq!(again["report"]["missing_cover"], json!(0), "{again}");
+}
+
+#[tokio::test]
+async fn fix_missing_covers_renames_wrong_download_extension_before_scan() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    let wav_rel = "Low Artist/Low Album/Low Artist - Low Only Song.wav";
+    let mp3_rel = "Low Artist/Low Album/Low Artist - Low Only Song.mp3";
+    let wav_abs = ctx.music_dir.join(wav_rel);
+    let mp3_abs = ctx.music_dir.join(mp3_rel);
+    assert!(wav_abs.is_file());
+    assert!(file_has_embedded_cover(&wav_abs));
+    std::fs::rename(&wav_abs, &mp3_abs).unwrap();
+    let mut row = ctx.state.store.get_sync_map("103").unwrap();
+    row.relpath = mp3_rel.to_string();
+    row.downtify_id = "t_old_mp3".to_string();
+    ctx.state.store.set_sync_map(&row).unwrap();
+    let dl = ctx.state.store.all_downloads().get("103").unwrap().clone();
+    ctx.state.store.set_download("103", mp3_rel, dl.size, dl.mtime, &dl.quality).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.retain(|t| t["file"] != json!(wav_rel));
+        f.dwn_tracks.push(dwn_track("t_old_mp3", mp3_rel, "Low Only Song", "Low Artist", "Low Album", 1.0));
+    }
+
+    let (status, fixed, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers: {fixed}");
+    assert_eq!(fixed["report"]["extensions_fixed"], json!(1), "{fixed}");
+    assert!(wav_abs.is_file(), "file was renamed to .wav");
+    assert!(!mp3_abs.exists(), "old .mp3 name is gone");
+    let repaired = ctx.state.store.get_sync_map("103").unwrap();
+    assert_eq!(repaired.relpath, wav_rel);
+    assert_ne!(repaired.downtify_id, "t_old_mp3", "Downtify track for the new name is linked");
+    assert!(!repaired.downtify_id.is_empty());
+    let msg = fixed["report"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("Fixed the file extension on 1 downloaded song(s)"), "{fixed}");
+}
+
+#[tokio::test]
+async fn fix_missing_covers_reports_missing_cover_in_downtify_folder() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    let rel101 = "The Band/First Album/The Band - Server Song.wav";
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.dwn_tracks = vec![
+            {
+                let mut t = dwn_track("dwn101", rel101, "Server Song", "The Band", "First Album", 2.0);
+                t["has_cover"] = json!(true);
+                t
+            },
+            dwn_track(
+                "dwn_slskd",
+                "slskd/downloads/Second Artist/Second Album/Second Artist - Orig Song.wav",
+                "Orig Song",
+                "Second Artist",
+                "Second Album",
+                1.0,
+            ),
+        ];
+    }
+    let path101 = ctx.music_dir.join(rel101);
+    edit_tags(&path101, |tag| {
+        use lofty::tag::Accessor as _;
+        tag.set_title("Server Song".to_string());
+        tag.set_artist("The Band".to_string());
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(lofty::picture::MimeType::Jpeg),
+            None,
+            b"OLDJPEG".to_vec(),
+        ));
+    });
+    assert!(file_has_embedded_cover(&path101), "fixture must have a local cover");
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    assert_eq!(scan["report"]["linked"], json!(2), "{scan}");
+
+    let (status, fixed, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers: {fixed}");
+    assert_eq!(fixed["report"]["result"], json!("completed"), "{fixed}");
+    assert_eq!(fixed["report"]["missing_cover"], json!(0), "{fixed}");
+    assert_eq!(fixed["report"]["downtify_folder"], json!(1), "{fixed}");
+    assert_eq!(fixed["report"]["downtify_folder_missing_cover"], json!(1), "{fixed}");
+    let msg = fixed["report"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("1 missing cover art in Downtify"), "{fixed}");
 }
 
 #[tokio::test]
@@ -3136,30 +3370,38 @@ async fn upload_missing_songs_to_ibroadcast_from_shared_and_downtify_folder() {
     {
         let f = ctx.fake.lock().unwrap();
         assert_eq!(f.upload_calls.len(), 3, "uploads: {:?}", f.upload_calls);
-        assert_eq!(f.dwn_media_calls, vec![slskd_rel.to_string(), ext_rel.to_string()], "only slskd/ext files are read from Downtify");
-        assert_eq!(f.orig.get(&2001), Some(&shared_bytes), "shared file uploaded from the music folder");
-        assert_eq!(f.orig.get(&2002), Some(&slskd_bytes), "slskd file uploaded from Downtify media");
-        assert_eq!(f.orig.get(&2003), Some(&ext_bytes), "ext file uploaded from Downtify media");
-        let t2 = f.tracks.iter().find(|t| t.id == 2002).expect("uploaded track 2002");
-        assert_eq!(t2.title, "Slskd Song");
+        let mut media_calls = f.dwn_media_calls.clone();
+        media_calls.sort();
+        let mut expected_media = vec![slskd_rel.to_string(), ext_rel.to_string()];
+        expected_media.sort();
+        assert_eq!(media_calls, expected_media, "only slskd/ext files are read from Downtify");
+        let by_title = |title: &str| f.tracks.iter().find(|t| t.title == title).unwrap_or_else(|| panic!("missing uploaded track {title}"));
+        let shared = by_title("Shared Song");
+        assert!(shared.id > 2000);
+        assert_eq!(f.orig.get(&shared.id), Some(&shared_bytes), "shared file uploaded from the music folder");
+        let t2 = by_title("Slskd Song");
+        assert!(t2.id > 2000);
+        assert_eq!(f.orig.get(&t2.id), Some(&slskd_bytes), "slskd file uploaded from Downtify media");
         assert_eq!(f.artists.get(&t2.artist_id).map(String::as_str), Some("Outsider"));
         assert_eq!(f.albums.get(&t2.album_id).unwrap().name, "Slskd Album");
         assert_eq!(t2.genre, "Pop");
         assert_eq!(t2.year, 2020);
         assert_eq!(t2.track, 1);
-        let t3 = f.tracks.iter().find(|t| t.id == 2003).expect("uploaded track 2003");
-        assert_eq!(t3.title, "Ext Song");
+        let t3 = by_title("Ext Song");
+        assert!(t3.id > 2000);
+        assert_eq!(f.orig.get(&t3.id), Some(&ext_bytes), "ext file uploaded from Downtify media");
         assert_eq!(f.albums.get(&t3.album_id).unwrap().name, "Ext Album");
     }
-    for (tid, dwn_id, rel, quality) in [
-        ("2001", "t8", shared_rel, "existing"),
-        ("2002", "t9", slskd_rel, "downtify"),
-        ("2003", "t10", ext_rel, "downtify"),
+    let map = ctx.state.store.all_sync_map();
+    for (dwn_id, rel, quality) in [
+        ("t8", shared_rel, "existing"),
+        ("t9", slskd_rel, "downtify"),
+        ("t10", ext_rel, "downtify"),
     ] {
-        let row = ctx.state.store.get_sync_map(tid).unwrap_or_else(|| panic!("missing map row {tid}"));
-        assert_eq!(row.downtify_id, dwn_id, "map row {tid}");
+        let row = map.values().find(|r| r.downtify_id == dwn_id).unwrap_or_else(|| panic!("missing map row for {dwn_id}"));
+        let tid = row.track_id.clone();
         assert_eq!(row.relpath, rel, "map row {tid}");
-        let dl = ctx.state.store.all_downloads().get(tid).cloned().unwrap_or_else(|| panic!("missing download row {tid}"));
+        let dl = ctx.state.store.all_downloads().get(&tid).cloned().unwrap_or_else(|| panic!("missing download row {tid}"));
         assert_eq!(dl.relpath, rel, "download row {tid}");
         assert_eq!(dl.quality, quality, "download row {tid}");
     }
@@ -3526,22 +3768,24 @@ async fn upload_missing_retries_upload_after_wait_and_finishes_pending_without_n
     assert_eq!(first["report"]["uploaded"], json!(1), "{first}");
     assert_eq!(first["report"]["failed"], json!(1), "{first}");
     assert_eq!(first["report"]["remaining"], json!(1), "{first}");
-    {
+    let (visible_id, older_hidden_id, newest_hidden_id) = {
         let f = ctx.fake.lock().unwrap();
-        // Hidden song: first upload (2001) and one retry (2002). Visible song: 2003.
+        // Hidden song: first upload and one retry. Visible song: one upload.
         assert_eq!(f.upload_calls.len(), 3, "two attempts for the hidden song and one for the next song: {:?}", f.upload_calls);
-        assert!(f.tracks.iter().any(|t| t.id == 2001) && f.tracks.iter().any(|t| t.id == 2002));
-        let visible = f.tracks.iter().find(|t| t.id == 2003).expect("visible song uploaded");
-        assert_eq!(visible.title, "Visible Song");
-    }
-    let visible_row = ctx.state.store.get_sync_map("2003").expect("the next song is mapped");
+        let mut hidden: Vec<i64> = f.tracks.iter().filter(|t| t.title == "Hidden Song").map(|t| t.id).collect();
+        hidden.sort();
+        assert_eq!(hidden.len(), 2, "hidden song tried twice");
+        let visible = f.tracks.iter().find(|t| t.title == "Visible Song").expect("visible song uploaded");
+        (visible.id, hidden[0], hidden[1])
+    };
+    let visible_row = ctx.state.store.get_sync_map(&visible_id.to_string()).expect("the next song is mapped");
     assert_eq!(visible_row.downtify_id, "t41");
     assert!(ctx.state.store.get_setting("pending_uploads").is_some(), "pending entry kept for the next run");
-    assert!(ctx.state.store.get_sync_map("2001").is_none());
-    assert!(ctx.state.store.get_sync_map("2002").is_none());
+    assert!(ctx.state.store.get_sync_map(&older_hidden_id.to_string()).is_none());
+    assert!(ctx.state.store.get_sync_map(&newest_hidden_id.to_string()).is_none());
 
     // Only the newest upload shows up; the older copy is still hidden.
-    ctx.fake.lock().unwrap().hidden_uploads.remove(&2002);
+    ctx.fake.lock().unwrap().hidden_uploads.remove(&newest_hidden_id);
     let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "upload: {second}");
     assert_eq!(second["report"]["result"], json!("completed"), "{second}");
@@ -3549,18 +3793,18 @@ async fn upload_missing_retries_upload_after_wait_and_finishes_pending_without_n
     assert_eq!(second["report"]["failed"], json!(0), "{second}");
     assert_eq!(second["report"]["remaining"], json!(0), "{second}");
     assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 3, "no new upload after the wait");
-    let row = ctx.state.store.get_sync_map("2002").expect("pending upload mapped with its saved id");
+    let row = ctx.state.store.get_sync_map(&newest_hidden_id.to_string()).expect("pending upload mapped with its saved id");
     assert_eq!(row.downtify_id, "t40");
     assert_eq!(row.relpath, rel);
     assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
     assert!(ctx.state.store.get_setting("upload_leftovers").is_some(), "the hidden older copy is kept for a later trash check");
     {
         let f = ctx.fake.lock().unwrap();
-        let newest = f.tracks.iter().find(|t| t.id == 2002).expect("track 2002");
+        let newest = f.tracks.iter().find(|t| t.id == newest_hidden_id).expect("newest hidden track");
         assert_eq!(newest.title, "Hidden Song");
         assert_eq!(newest.genre, "Pop");
         assert!(!newest.trashed);
-        let older = f.tracks.iter().find(|t| t.id == 2001).expect("track 2001");
+        let older = f.tracks.iter().find(|t| t.id == older_hidden_id).expect("older hidden track");
         assert!(!older.trashed);
     }
 
@@ -3572,9 +3816,9 @@ async fn upload_missing_retries_upload_after_wait_and_finishes_pending_without_n
     {
         let f = ctx.fake.lock().unwrap();
         assert_eq!(f.upload_calls.len(), 3, "the late copy is trashed, not uploaded again");
-        let older = f.tracks.iter().find(|t| t.id == 2001).expect("track 2001");
+        let older = f.tracks.iter().find(|t| t.id == older_hidden_id).expect("older hidden track");
         assert!(older.trashed, "late extra upload copy is moved to the trash");
-        let newest = f.tracks.iter().find(|t| t.id == 2002).expect("track 2002");
+        let newest = f.tracks.iter().find(|t| t.id == newest_hidden_id).expect("newest hidden track");
         assert!(!newest.trashed);
     }
     assert_eq!(ctx.state.store.get_setting("upload_leftovers"), None, "leftover list cleared after the trash");
@@ -3965,21 +4209,25 @@ async fn downtify_checklist_map_and_library_status() {
         assert!(calls.contains(&"Downtify Only/Album A/Downtify Only - Track A.wav".to_string()), "{calls:?}");
         assert!(calls.contains(&"Downtify Only/Album B/Downtify Only - Track B.wav".to_string()), "{calls:?}");
         assert!(calls.contains(&"Local Artist/Local Album/Local Artist - Local Song.wav".to_string()), "{calls:?}");
-        let t = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded track 2001");
-        assert_eq!(t.title, "Track A");
+        let t = f.tracks.iter().find(|t| t.title == "Track A").expect("uploaded Track A");
+        assert!(t.id > 2000, "uploaded track has a new id");
         assert_eq!(f.artists.get(&t.artist_id).map(String::as_str), Some("Downtify Only"));
         assert_eq!(f.albums.get(&t.album_id).unwrap().name, "Album A");
         assert_eq!(t.genre, "Pop", "genre from Downtify applied to the upload");
         assert_eq!(t.year, 2020);
         assert_eq!(t.track, 1);
         let bytes = std::fs::read(ctx.music_dir.join("Downtify Only/Album A/Downtify Only - Track A.wav")).unwrap();
-        assert_eq!(f.orig.get(&2001), Some(&bytes), "uploaded bytes match the shared file");
+        assert_eq!(f.orig.get(&t.id), Some(&bytes), "uploaded bytes match the shared file");
     }
-    let row2001 = ctx.state.store.get_sync_map("2001").expect("uploaded track mapped");
-    assert_eq!(row2001.downtify_id, "t5");
-    assert_eq!(row2001.relpath, "Downtify Only/Album A/Downtify Only - Track A.wav");
-    assert_eq!(ctx.state.store.get_sync_map("2002").unwrap().downtify_id, "t6");
-    assert_eq!(ctx.state.store.get_sync_map("2003").unwrap().downtify_id, "t7");
+    let map = ctx.state.store.all_sync_map();
+    for (dwn_id, rel) in [
+        ("t5", "Downtify Only/Album A/Downtify Only - Track A.wav"),
+        ("t6", "Downtify Only/Album B/Downtify Only - Track B.wav"),
+        ("t7", "Local Artist/Local Album/Local Artist - Local Song.wav"),
+    ] {
+        let row = map.values().find(|r| r.downtify_id == dwn_id).unwrap_or_else(|| panic!("missing map row for {dwn_id}"));
+        assert_eq!(row.relpath, rel, "map row for {dwn_id}");
+    }
     assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "no pending upload left");
     let row102 = ctx.state.store.get_sync_map("102").unwrap();
     assert_eq!(row102.downtify_id, "t2", "downloaded row keeps the Downtify ID");
@@ -5561,6 +5809,83 @@ async fn parallel_downloads_run_multiple_streams_at_once() {
         f.max_active_streams >= 2,
         "download workers must fetch songs at the same time: max active streams {}",
         f.max_active_streams
+    );
+}
+
+#[tokio::test]
+async fn parallel_uploads_run_on_multiple_workers_at_once() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.sync_workers = 3;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let mut extra = Vec::new();
+    for (id, title) in [("u1", "First Parallel"), ("u2", "Second Parallel"), ("u3", "Third Parallel")] {
+        let rel = format!("Parallel Only/Album P/Parallel Only - {title}.wav");
+        let abs = ctx.music_dir.join(&rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, 400.0)).unwrap();
+        extra.push(dwn_track(id, &rel, title, "Parallel Only", "Album P", 1.0));
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.upload_delay_ms = 80;
+        f.dwn_tracks = base_dwn_tracks(extra);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    assert_eq!(scan["report"]["only_downtify"], json!(3), "{scan}");
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(3), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    let f = ctx.fake.lock().unwrap();
+    assert!(
+        f.max_active_uploads >= 2,
+        "upload workers must upload songs at the same time: max active uploads {}",
+        f.max_active_uploads
+    );
+    drop(f);
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["sync_workers"], json!(3), "{st}");
+}
+
+#[tokio::test]
+async fn parallel_metadata_updates_run_on_multiple_workers_at_once() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.sync_workers = 3;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let files = [
+        ("The Band/First Album/The Band - Server Song.wav", "Edited Server Song"),
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", "Edited Orig Song"),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.wav", "Edited Low Song"),
+    ];
+    for (rel, title) in files {
+        edit_tags(&ctx.music_dir.join(rel), |tag| {
+            tag.set_title(title.to_string());
+        });
+    }
+    ctx.fake.lock().unwrap().update_track_delay_ms = 80;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(3), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let f = ctx.fake.lock().unwrap();
+    assert!(
+        f.max_active_metadata_updates >= 2,
+        "sync workers must send metadata updates at the same time: max active updates {}",
+        f.max_active_metadata_updates
     );
 }
 

@@ -38,6 +38,8 @@ pub struct Config {
     pub library_ttl_seconds: u64,
     // Parallel download workers (1 to 8) and how often playlists sync by themselves.
     pub download_workers: usize,
+    /// Parallel workers for local changes, iBroadcast change pushes and uploads.
+    pub sync_workers: usize,
     pub playlist_sync_interval_seconds: u64,
 }
 
@@ -76,6 +78,7 @@ impl Default for Config {
             download_quality: "orig".to_string(),
             library_ttl_seconds: 120,
             download_workers: 3,
+            sync_workers: 3,
             playlist_sync_interval_seconds: 60,
         }
     }
@@ -132,6 +135,7 @@ impl Config {
         cfg.download_quality = if quality == "128" { "128".to_string() } else { "orig".to_string() };
         cfg.library_ttl_seconds = env_u64("NAVI_LIBRARY_TTL_SECONDS", 120);
         cfg.download_workers = env_u64("NAVI_DOWNLOAD_WORKERS", 3).clamp(1, 8) as usize;
+        cfg.sync_workers = env_u64("NAVI_SYNC_WORKERS", 3).clamp(1, 8) as usize;
         cfg.playlist_sync_interval_seconds = env_u64("NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS", 60).min(86_400);
         cfg
     }
