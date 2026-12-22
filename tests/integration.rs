@@ -127,6 +127,7 @@ struct Fake {
     // Artificial delay on iBroadcast library reads, to test Stop during a sync.
     library_delay_ms: u64,
     // Stream concurrency, to check parallel downloads overlap.
+    stream_delay_ms: u64,
     active_streams: usize,
     max_active_streams: usize,
     // Downtify playlist/likes write calls, to check reverse sync.
@@ -541,14 +542,15 @@ async fn fake_stream(State(fake): State<FakeRef>, AxPath(rest): AxPath<String>, 
     match bytes {
         Some(bytes) => {
             // Slow each stream a little so tests can change settings while a sync runs.
-            {
+            let delay = {
                 let mut data = fake.lock().unwrap();
                 data.active_streams += 1;
                 if data.active_streams > data.max_active_streams {
                     data.max_active_streams = data.active_streams;
                 }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+                data.stream_delay_ms
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             {
                 let mut data = fake.lock().unwrap();
                 data.active_streams = data.active_streams.saturating_sub(1);
@@ -1112,6 +1114,7 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
         f.valid_tokens.insert("seed-token".to_string());
         f.music_dir = Some(music_dir.clone());
         f.dwn_scan = true;
+        f.stream_delay_ms = 250;
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5791,6 +5794,374 @@ async fn playlist_sync_keeps_same_named_playlists_of_two_owners_apart() {
     assert_eq!(pairs.len(), 2, "both owners keep their own pair: {pairs:?}");
     assert!(pairs.iter().any(|p| p["owner"] == "claire" && p["ib_playlist_id"] == claire_pid.to_string()), "{pairs:?}");
     assert!(pairs.iter().any(|p| p["owner"] == "bob" && p["ib_playlist_id"] == bob_pid.to_string()), "{pairs:?}");
+}
+
+#[tokio::test]
+async fn background_sync_handles_new_song_and_edit_while_downloads_run() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.sync_workers = 3;
+        cfg.side_sync_interval_seconds = 1;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let (upload_calls_before, update_calls_before) = {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 2500;
+        f.update_track_delay_ms = 80;
+        f.upload_delay_ms = 80;
+        (
+            f.upload_calls.len(),
+            f.api_calls.iter().filter(|m| m.as_str() == "update_track").count(),
+        )
+    };
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut download_started = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            download_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(download_started, "download did not start");
+    // Edit a mapped local song that is not in the download queue.
+    let mapped_rel = "The Band/First Album/The Band - Server Song.wav";
+    edit_tags(&ctx.music_dir.join(mapped_rel), |tag| {
+        tag.set_title("Edited During Download".to_string());
+    });
+    // Add a new Downtify-only song in the shared folder.
+    let new_rel = "Side Artist/Side Album/Side Artist - Side Song.wav";
+    let abs = ctx.music_dir.join(new_rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 415.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let track = dwn_track("tside1", new_rel, "Side Song", "Side Artist", "Side Album", 1.0);
+        f.dwn_tracks.push(track.clone());
+        f.dwn_cursor += 1;
+        f.dwn_pending.push(track);
+    }
+    // The background pass must apply the edit and upload the new song while
+    // the download worker is still streaming.
+    let mut saw_both_while_running = false;
+    for _ in 0..200 {
+        let st = get_status(&ctx, &cookie).await;
+        let f = ctx.fake.lock().unwrap();
+        let uploaded = f.upload_calls.len() > upload_calls_before;
+        let updated = f.api_calls.iter().filter(|m| m.as_str() == "update_track").count() > update_calls_before;
+        if uploaded && updated {
+            saw_both_while_running = st["sync"]["running"].as_bool() == Some(true);
+            break;
+        }
+        drop(f);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_both_while_running,
+        "the edit and upload must finish while the download is still running"
+    );
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    // One upload is the existing Local Song (before downloads); the other is
+    // the new Side Song found and uploaded by the background pass.
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(2), "{st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "{st}");
+    assert_eq!(st["sync"]["upload_failed"], json!(0), "{st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "{st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.upload_calls.iter().any(|p| p.contains("Side Song")), "{:?}", f.upload_calls);
+        let uploaded = f
+            .tracks
+            .iter()
+            .find(|t| t.title == "Side Song" && !t.trashed)
+            .expect("uploaded track is listed in iBroadcast");
+        let row = ctx
+            .state
+            .store
+            .get_sync_map(&uploaded.id.to_string())
+            .expect("uploaded track must be in the map");
+        assert_eq!(row.downtify_id, "tside1");
+        assert_eq!(row.relpath, new_rel);
+        let edited = f.tracks.iter().find(|t| t.id == 101).unwrap();
+        assert_eq!(edited.title, "Edited During Download");
+    }
+}
+
+#[tokio::test]
+async fn final_background_pass_handles_new_downtify_song_after_short_downloads() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.sync_workers = 2;
+        cfg.side_sync_interval_seconds = 3600;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().stream_delay_ms = 250;
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut download_started = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            download_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(download_started, "download did not start");
+    let new_rel = "Short Artist/Short Album/Short Artist - Short Song.wav";
+    let abs = ctx.music_dir.join(new_rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 430.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let track = dwn_track("tshort1", new_rel, "Short Song", "Short Artist", "Short Album", 1.0);
+        f.dwn_tracks.push(track.clone());
+        f.dwn_cursor += 1;
+        f.dwn_pending.push(track);
+    }
+    let mut uploaded_while_running = false;
+    for _ in 0..200 {
+        let uploaded = ctx.fake.lock().unwrap().upload_calls.iter().any(|p| p.contains("Short Song"));
+        if uploaded {
+            let st = get_status(&ctx, &cookie).await;
+            uploaded_while_running = st["sync"]["running"].as_bool() == Some(true);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(uploaded_while_running, "the final pass must upload the new Downtify song before the sync ends");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(2), "{st}");
+    assert_eq!(st["sync"]["upload_failed"], json!(0), "{st}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let uploaded = f
+            .tracks
+            .iter()
+            .find(|t| t.title == "Short Song" && !t.trashed)
+            .expect("uploaded short track is listed");
+        let row = ctx
+            .state
+            .store
+            .get_sync_map(&uploaded.id.to_string())
+            .expect("short upload must be in the map");
+        assert_eq!(row.downtify_id, "tshort1");
+    }
+}
+
+#[tokio::test]
+async fn background_sync_auto_queues_new_ibroadcast_song_for_follow_up() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 2;
+        cfg.sync_workers = 2;
+        cfg.side_sync_interval_seconds = 1;
+        cfg.library_ttl_seconds = 0;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().stream_delay_ms = 1400;
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut download_started = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            download_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(download_started, "download did not start");
+    let new_bytes = make_wav(1, 510.0);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let ib_id = 104;
+        f.tracks.push(FTrack {
+            id: ib_id,
+            title: "Auto New Song".into(),
+            artist_id: 1,
+            album_id: 1,
+            track: 3,
+            length: 1,
+            genre: "Rock".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/auto/new/9004".into(),
+            uploaded_on: "2026-12-22".into(),
+            uploaded_time: "10:00:00".into(),
+            trashed: false,
+            size: new_bytes.len() as i64,
+        });
+        f.orig.insert(ib_id, new_bytes);
+    }
+    let mut queued_log = false;
+    for _ in 0..200 {
+        let st = get_status(&ctx, &cookie).await;
+        queued_log = st["logs"]
+            .as_array()
+            .map(|logs| logs.iter().any(|l| l.as_str().unwrap_or("").contains("Found 1 new iBroadcast track(s) during downloads; queued for the next sync")))
+            .unwrap_or(false);
+        if queued_log {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(queued_log, "background sync must find the new iBroadcast song by itself");
+    let mut downloaded = false;
+    for _ in 0..320 {
+        let queued_file = ctx.music_dir.join("The Band/First Album/The Band - Auto New Song.wav");
+        if queued_file.is_file() {
+            downloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(downloaded, "the queued follow-up sync must download the new iBroadcast song");
+    let calls = ctx.fake.lock().unwrap().stream_calls.clone();
+    assert!(calls.iter().any(|c| c.ends_with("/9004")), "new iBroadcast song was not streamed: {calls:?}");
+}
+
+#[tokio::test]
+async fn queued_sync_while_downloading_uploads_new_song_and_runs_follow_up() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 2;
+        cfg.sync_workers = 2;
+        cfg.side_sync_interval_seconds = 3600;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 900;
+        f.upload_delay_ms = 150;
+    }
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut download_started = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            download_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(download_started, "download did not start");
+    // A new Downtify-only song in the shared folder.
+    let new_rel = "Queued Artist/Queued Album/Queued Artist - Queued Song.wav";
+    let abs = ctx.music_dir.join(new_rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 470.0)).unwrap();
+    // A new iBroadcast song, added while the first downloads are running.
+    let new_ib_bytes = make_wav(1, 520.0);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let track = dwn_track("tqueued1", new_rel, "Queued Song", "Queued Artist", "Queued Album", 1.0);
+        f.dwn_tracks.push(track.clone());
+        f.dwn_cursor += 1;
+        f.dwn_pending.push(track);
+        let ib_id = 104;
+        f.tracks.push(FTrack {
+            id: ib_id,
+            title: "New During Download".into(),
+            artist_id: 1,
+            album_id: 1,
+            track: 3,
+            length: 1,
+            genre: "Rock".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/queued/new/9004".into(),
+            uploaded_on: "2026-12-22".into(),
+            uploaded_time: "10:00:00".into(),
+            trashed: false,
+            size: new_ib_bytes.len() as i64,
+        });
+        f.orig.insert(ib_id, new_ib_bytes);
+    }
+    // Ask for a sync now: the background pass handles the upload at once, and
+    // the sync request stays queued for a full follow-up run after downloads.
+    let (status, body, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now while running: {body}");
+    let mut uploaded_while_running = false;
+    for _ in 0..160 {
+        let f = ctx.fake.lock().unwrap();
+        let uploaded = f.upload_calls.iter().any(|p| p.contains("Queued Song"));
+        let active = f.active_streams > 0;
+        drop(f);
+        if uploaded {
+            let st = get_status(&ctx, &cookie).await;
+            uploaded_while_running = active && st["sync"]["running"].as_bool() == Some(true);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(uploaded_while_running, "queued sync must upload the new Downtify song while downloads run");
+    // Wait for the first run plus the queued follow-up full sync.
+    let mut finished_runs = 0usize;
+    for _ in 0..240 {
+        let st = get_status(&ctx, &cookie).await;
+        if st["sync"]["running"].as_bool() == Some(false) && st["sync"]["queued"].as_bool() == Some(false) {
+            finished_runs = st["logs"]
+                .as_array()
+                .map(|logs| logs.iter().filter(|l| l.as_str().unwrap_or("").contains("Sync finished")).count())
+                .unwrap_or(0);
+            if finished_runs >= 2 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(finished_runs >= 2, "the queued sync must run after the downloads finish; finished runs: {finished_runs}");
+    // The follow-up downloaded the new iBroadcast song.
+    let queued_file = ctx
+        .music_dir
+        .join("The Band/First Album/The Band - New During Download.wav");
+    assert!(
+        queued_file.is_file() || ctx.music_dir.join("The Band/First Album/The Band - New During Download.mp3").is_file(),
+        "new iBroadcast song must be downloaded by the queued follow-up sync"
+    );
+    let calls = ctx.fake.lock().unwrap().stream_calls.clone();
+    assert!(calls.iter().any(|c| c.ends_with("/9004")), "new iBroadcast song was not streamed: {calls:?}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        let uploaded = f
+            .tracks
+            .iter()
+            .find(|t| t.title == "Queued Song" && !t.trashed)
+            .expect("uploaded queued track is listed");
+        let row = ctx
+            .state
+            .store
+            .get_sync_map(&uploaded.id.to_string())
+            .expect("queued upload must be in the map");
+        assert_eq!(row.downtify_id, "tqueued1");
+    }
 }
 
 #[tokio::test]

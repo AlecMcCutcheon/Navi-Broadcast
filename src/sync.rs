@@ -64,6 +64,9 @@ pub struct SyncManager {
     pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
+    /// Stops a background upload wait when the download workers have finished;
+    /// the upload stays pending for the next sync.
+    background_stop: AtomicBool,
     last_finish_unix: Mutex<Option<i64>>,
 }
 
@@ -76,6 +79,7 @@ impl SyncManager {
             pending: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            background_stop: AtomicBool::new(false),
             last_finish_unix: Mutex::new(None),
         }
     }
@@ -106,6 +110,14 @@ impl SyncManager {
 
     pub fn clear_stop(&self) {
         self.stop_requested.store(false, Ordering::SeqCst);
+    }
+
+    pub fn background_stop(&self) -> bool {
+        self.background_stop.load(Ordering::SeqCst)
+    }
+
+    pub fn set_background_stop(&self, stop: bool) {
+        self.background_stop.store(stop, Ordering::SeqCst);
     }
 
     pub fn log(&self, message: impl AsRef<str>) {
@@ -307,6 +319,7 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         return false;
     }
     state.sync.clear_stop();
+    state.sync.set_background_stop(false);
     let dry = dry_run_enabled(state);
     state.sync.update(|s| {
         s.running = true;
@@ -391,8 +404,11 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
     }
     state.sync.update(|s| s.active_downloads = 0);
     state.sync.clear_stop();
+    state.sync.set_background_stop(false);
     state.sync.running_flag.store(false, Ordering::SeqCst);
-    if state.sync.pending.swap(false, Ordering::SeqCst) {
+    // Leave a queued request for the scheduler to pick up; consuming it here
+    // would make the scheduler see no manual run and drop the queued sync.
+    if state.sync.pending.load(Ordering::SeqCst) {
         state.sync.notify.notify_one();
     }
     true
@@ -458,7 +474,7 @@ async fn upload_step(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadStep {
     }
     state.sync.update(|s| s.phase = "uploading new Downtify songs to iBroadcast".to_string());
     let upload_dry = dry_run_enabled(state);
-    let report = run_upload_phase(state, snap, upload_dry).await;
+    let report = run_upload_phase(state, snap, upload_dry, true).await;
     if report.result == "dry-run" {
         step.stopped_for_dry = true;
         state.sync.update(|s| s.dry_run = true);
@@ -602,7 +618,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     } else {
         HashMap::new()
     };
-    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom).await;
+    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom, &HashSet::new()).await;
     if state.sync.stop_requested() {
         state.sync.log("Sync stopped by user while planning changes");
         return Ok(("stopped".to_string(), None));
@@ -640,7 +656,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     let mut update_last_error: Option<String> = None;
     if update_plan.enabled && !update_plan.items.is_empty() {
         state.sync.update(|s| s.phase = "sending changes to iBroadcast".to_string());
-        let outcome = apply_update_plan(state, &update_plan, &remote_custom).await;
+        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &HashSet::new()).await;
         if outcome.stopped_for_dry {
             stopped_for_dry = true;
         }
@@ -758,6 +774,23 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             let dwn_shared = Arc::new(tokio::sync::Mutex::new(dwn_snapshot));
             let failed_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let queue = Arc::new(queue);
+            // While the download workers run, a background sync pass handles
+            // new Downtify songs, local edits, iBroadcast edits, uploads and
+            // playlist links. It uses the same confirm and map locks, and the
+            // update plan skips track IDs that are still in the download queue.
+            let side_shared = Arc::new(DownloadSideShared {
+                confirm_lock: confirm_lock.clone(),
+                dwn_shared: dwn_shared.clone(),
+                known_dwn: known_dwn.clone(),
+                downloading_ids: queue.iter().map(|i| i.track_id.clone()).collect(),
+                stop: AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
+            });
+            let side_handle = if state.cfg.side_sync_interval_seconds > 0 {
+                Some(tokio::spawn(download_side_sync_loop(state.clone(), side_shared.clone())))
+            } else {
+                None
+            };
             let mut handles = Vec::new();
             for _ in 0..worker_count {
                 let state = state.clone();
@@ -895,6 +928,30 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                     }
                 }
             }
+            // Stop the background sync pass and wait for its current step
+            // before the main sync reads the shared snapshot again. Any upload
+            // check in progress stops waiting and stays pending for next time.
+            side_shared.stop.store(true, Ordering::SeqCst);
+            side_shared.wake.notify_one();
+            state.sync.set_background_stop(true);
+            if let Some(handle) = side_handle {
+                if let Err(err) = handle.await {
+                    state.sync.log(format!("Background sync during downloads stopped: {err}"));
+                }
+            }
+            state.sync.set_background_stop(false);
+            // A final background pass catches changes that arrived during short
+            // downloads, when the periodic loop had no time to run.
+            if state.cfg.side_sync_interval_seconds > 0
+                && fatal_err.is_none()
+                && !state.sync.stop_requested()
+                && !dry_run_enabled(state)
+            {
+                side_shared.stop.store(false, Ordering::SeqCst);
+                if let Err(err) = run_download_side_pass(state, &side_shared).await {
+                    state.sync.log(format!("Background sync at the end of downloads failed: {err:#}"));
+                }
+            }
             state.sync.update(|s| s.active_downloads = 0);
             for msg in failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 push_sync_error(&mut last_error, msg);
@@ -963,6 +1020,256 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     Ok((label.to_string(), last_error))
 }
 
+/// Shared state for the background sync pass that runs beside download
+/// workers. The confirm lock keeps Downtify snapshot edits in one order, and
+/// the app's `sync_map_lock` keeps map read-modify-write steps in one order.
+struct DownloadSideShared {
+    confirm_lock: Arc<tokio::sync::Mutex<()>>,
+    dwn_shared: Arc<tokio::sync::Mutex<DwnSnapshot>>,
+    known_dwn: Arc<std::sync::RwLock<HashSet<String>>>,
+    downloading_ids: HashSet<String>,
+    stop: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<DownloadSideShared>) {
+    let interval = state.cfg.side_sync_interval_seconds.max(1);
+    let mut first = true;
+    loop {
+        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
+            break;
+        }
+        if first && state.sync.pending.load(Ordering::SeqCst) {
+            // A sync was queued before this pass began: handle it at once.
+            first = false;
+        } else {
+            first = false;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+                _ = state.sync.notify.notified() => {}
+                _ = shared.wake.notified() => break,
+            }
+        }
+        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
+            break;
+        }
+        if let Err(err) = run_download_side_pass(&state, &shared).await {
+            state.sync.log(format!("Background sync during downloads failed: {err:#}"));
+        }
+    }
+}
+
+/// One background pass while downloads are active. New Downtify files are
+/// linked and uploaded, local and iBroadcast edits are applied, and playlist
+/// folders are refreshed when something changed. Tracks in the active download
+/// queue are skipped by the update plan so download workers own their rows.
+async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShared) -> Result<()> {
+    if !state.ib.connected() || state.sync.stop_requested() || dry_run_enabled(state) {
+        return Ok(());
+    }
+    let mut changed = false;
+    // 1. Refresh the shared Downtify snapshot and apply/link it while holding
+    // the confirm lock, so no confirmation can move the snapshot between the
+    // read and the map update.
+    let snap = {
+        let _confirm = shared.confirm_lock.lock().await;
+        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+            return Ok(());
+        }
+        let snap = {
+            let mut snap = shared.dwn_shared.lock().await;
+            match crate::downtify::poll_library_changes(state, snap.cursor).await {
+                Ok(change) => {
+                    let before = snap.tracks.len();
+                    crate::downtify::apply_library_changes(&mut snap, change);
+                    let _ = crate::downtify::save_snapshot(state, &snap);
+                    if let Ok(mut ids) = shared.known_dwn.write() {
+                        ids.clear();
+                        ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
+                    }
+                    if snap.tracks.len() != before {
+                        state.trace.record(
+                            "run",
+                            format!("Background sync during downloads: Downtify lists {} track(s)", snap.tracks.len()),
+                            None,
+                            json!({ "tracks": snap.tracks.len(), "cursor": snap.cursor }),
+                        );
+                    }
+                }
+                Err(err) => {
+                    state.sync.log(format!("Background Downtify check during downloads failed: {err}"));
+                }
+            }
+            snap.clone()
+        };
+        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+            return Ok(());
+        }
+        {
+            let _map = state.sync_map_lock.lock().await;
+            let applied = apply_downtify_map(state, &snap);
+            let lib = state.library.snapshot();
+            let link = link_pass(state, &lib, &snap, true, false).await;
+            if applied.moved > 0 {
+                state.sync.log(format!("Background sync followed {} moved or renamed Downtify file(s)", applied.moved));
+                changed = true;
+            }
+            if link.new_links > 0 {
+                state.sync.log(format!("Linked {} new Downtify track(s) while downloads continue", link.new_links));
+                changed = true;
+            }
+        }
+        snap
+    };
+    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+        return Ok(());
+    }
+
+    // 2. Refresh the iBroadcast library and queue a follow-up sync when new
+    // songs appear there. A queued Sync now request forces the read at once.
+    let before_lib = state.library.snapshot();
+    let before_ids: HashSet<String> = before_lib
+        .tracks
+        .iter()
+        .filter(|(_, t)| Library::is_playable(t))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let force_library = state.sync.pending.load(Ordering::SeqCst);
+    if let Err(err) = state
+        .library
+        .refresh(&state.ib, force_library, state.cfg.library_ttl_seconds.min(30))
+        .await
+    {
+        state.sync.log(format!("Background iBroadcast library check during downloads failed: {err}"));
+    } else {
+        let after_lib = state.library.snapshot();
+        let new_tracks = after_lib
+            .tracks
+            .iter()
+            .filter(|(id, t)| Library::is_playable(t) && !before_ids.contains(*id))
+            .count();
+        if new_tracks > 0 {
+            state.sync.pending.store(true, Ordering::SeqCst);
+            state.sync.update(|s| s.queued = s.running || s.queued);
+            state.sync.log(format!(
+                "Found {new_tracks} new iBroadcast track(s) during downloads; queued for the next sync"
+            ));
+        }
+    }
+    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+        return Ok(());
+    }
+
+    // 3. Apply local edits and iBroadcast edits, keeping active download rows
+    // out of the plan. This uses the sync worker pool for pulls and pushes.
+    let lib = state.library.snapshot();
+    let remote_custom = if two_way_enabled(state) {
+        fetch_remote_custom_meta(state, &lib, false).await
+    } else {
+        HashMap::new()
+    };
+    let update_plan = compute_update_plan_custom(
+        state,
+        &lib,
+        true,
+        false,
+        &remote_custom,
+        &shared.downloading_ids,
+    )
+    .await;
+    if update_plan.enabled
+        && !update_plan.items.is_empty()
+        && !shared.stop.load(Ordering::SeqCst)
+        && !state.sync.stop_requested()
+        && !dry_run_enabled(state)
+    {
+        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &shared.downloading_ids).await;
+        state.sync.update(|s| {
+            s.metadata_updated += outcome.counts.metadata;
+            s.audio_replaced += outcome.counts.audio;
+            s.artwork_updated += outcome.counts.artwork;
+            s.local_updated += outcome.counts.local_files;
+            s.update_failed += outcome.counts.failed;
+        });
+        if outcome.counts.metadata
+            + outcome.counts.artwork
+            + outcome.counts.audio
+            + outcome.counts.local_files
+            + outcome.counts.local_artwork
+            > 0
+        {
+            changed = true;
+        }
+        if let Some(err) = outcome.last_error {
+            state.sync.log(format!("Background sync during downloads: {err}"));
+        }
+    }
+    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+        return Ok(());
+    }
+
+    // 4. Upload new Downtify songs and finish pending uploads with the sync
+    // worker pool. The stale snapshot is not used to rewrite the whole map here;
+    // the next pass or the end of the sync applies the latest snapshot.
+    if two_way_enabled(state) {
+        let upload_plan = compute_upload_plan(state, &snap);
+        let has_pending = state.store.get_setting(K_PENDING_UPLOADS).is_some();
+        if !upload_plan.items.is_empty() || has_pending {
+            if !upload_plan.items.is_empty() {
+                log_upload_summary(state, &upload_plan);
+            }
+            let phase_before = state.sync.status().phase;
+            let report = run_upload_phase(state, &snap, false, false).await;
+            state.sync.update(|s| {
+                if s.phase.starts_with("waiting for iBroadcast") {
+                    s.phase = phase_before;
+                }
+            });
+            let cancelled = report
+                .errors
+                .iter()
+                .filter(|e| e.contains("downloads finished; the song stays pending"))
+                .count();
+            if cancelled > 0 {
+                state.sync.log(format!(
+                    "Background upload stopped because downloads finished; {} pending upload(s) will finish on the next sync",
+                    cancelled
+                ));
+            }
+            state.sync.update(|s| {
+                s.uploaded_to_ibroadcast += report.uploaded;
+                s.upload_failed += report.failed.saturating_sub(cancelled);
+            });
+            if report.uploaded > 0 || report.already_in_ibroadcast > 0 {
+                changed = true;
+            }
+            if let Some(err) = report
+                .errors
+                .iter()
+                .rev()
+                .find(|e| !e.contains("downloads finished; the song stays pending"))
+            {
+                state.sync.log(format!("Background upload during downloads failed: {err}"));
+            }
+        }
+    }
+    // 5. Playlist folders and playlists follow new links and uploads.
+    if changed && !shared.stop.load(Ordering::SeqCst) && !state.sync.stop_requested() && !dry_run_enabled(state) {
+        let _ = crate::folders::sync_folders(state, false, None).await;
+        if !shared.stop.load(Ordering::SeqCst) && !state.sync.stop_requested() && !dry_run_enabled(state) {
+            let report = crate::playlists::sync_playlists(state, "background").await;
+            if !report.errors.is_empty() {
+                state.sync.log(format!(
+                    "Background playlist sync: {} error(s); first: {}",
+                    report.errors.len(),
+                    report.errors[0]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 enum OneSongResult {
     Confirmed(String),
     DryRun,
@@ -1010,9 +1317,6 @@ async fn prepare_download(
             return Ok(PrepareOutcome::DownloadFailed(msg));
         }
     };
-    state
-        .store
-        .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
     let mut row = match build_map_row(state, lib, track, &done.relpath).await {
         Some(row) => row,
         None => bail!(
@@ -1026,12 +1330,20 @@ async fn prepare_download(
         // repair/tag sync fetches the current iBroadcast cover on the next check.
         row.remote.artwork_pending = true;
     }
-    row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
-    if let Err(err) = state.store.set_sync_map(&row) {
-        bail!(
-            "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
-            done.relpath
-        );
+    {
+        // A background sync pass can link files or follow moves beside the
+        // download workers, so map read-modify-write steps use one lock.
+        let _map = state.sync_map_lock.lock().await;
+        state
+            .store
+            .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
+        row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
+        if let Err(err) = state.store.set_sync_map(&row) {
+            bail!(
+                "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
+                done.relpath
+            );
+        }
     }
     state.sync.update(|s| {
         s.processed += 1;
@@ -1093,19 +1405,22 @@ async fn confirm_prepared(
         ConfirmWait::DryRun => return Ok(ConfirmOutcome::DryRun),
         ConfirmWait::Stopped => return Ok(ConfirmOutcome::Stopped),
     };
-    let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
-        bail!(
-            "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
-            prepared.relpath
-        );
-    };
-    row.downtify_id = dwn_id.clone();
-    row.updated_at = now_iso();
-    if let Err(err) = state.store.set_sync_map(&row) {
-        bail!(
-            "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
-            prepared.relpath
-        );
+    {
+        let _map = state.sync_map_lock.lock().await;
+        let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
+            bail!(
+                "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
+                prepared.relpath
+            );
+        };
+        row.downtify_id = dwn_id.clone();
+        row.updated_at = now_iso();
+        if let Err(err) = state.store.set_sync_map(&row) {
+            bail!(
+                "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
+                prepared.relpath
+            );
+        }
     }
     state.sync.log(format!("Downtify confirmed: {} -> {}", prepared.relpath, dwn_id));
     Ok(ConfirmOutcome::Confirmed(dwn_id))
@@ -1237,7 +1552,9 @@ pub async fn sync_next_song(state: &Arc<AppState>) -> Result<NextSongReport, Str
     state.sync.update(|s| s.active_downloads = 0);
     state.sync.clear_stop();
     drop(_busy);
-    if state.sync.pending.swap(false, Ordering::SeqCst) {
+    // Leave a queued request for the scheduler to pick up; consuming it here
+    // would make the scheduler see no manual run and drop the queued sync.
+    if state.sync.pending.load(Ordering::SeqCst) {
         state.sync.notify.notify_one();
     }
     Ok(report)
@@ -4038,7 +4355,7 @@ async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
 /// With `persist` false (preview / What-if) this changes nothing in the database.
 pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, persist: bool) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, false, &cached).await
+    compute_update_plan_custom(state, lib, persist, false, &cached, &HashSet::new()).await
 }
 
 /// Same as compute_update_plan. With `trace_decisions` true it records why each
@@ -4050,17 +4367,19 @@ pub async fn compute_update_plan_traced(
     trace_decisions: bool,
 ) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached).await
+    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached, &HashSet::new()).await
 }
 
 /// `remote_custom` maps track IDs to the current remote ISRC from the cache or
-/// fresh reads. A missing key falls back to the saved baseline.
+/// fresh reads. A missing key falls back to the saved baseline. Tracks in
+/// `skip_track_ids` are left alone (for example songs still downloading).
 async fn compute_update_plan_custom(
     state: &Arc<AppState>,
     lib: &Arc<Library>,
     persist: bool,
     trace_decisions: bool,
     remote_custom: &HashMap<String, String>,
+    skip_track_ids: &HashSet<String>,
 ) -> UpdatePlan {
     let mut plan = UpdatePlan { enabled: two_way_enabled(state), ..Default::default() };
     if !plan.enabled {
@@ -4083,6 +4402,9 @@ async fn compute_update_plan_custom(
     for mut row in rows {
         if trace_decisions && state.sync.stop_requested() {
             break;
+        }
+        if skip_track_ids.contains(&row.track_id) {
+            continue;
         }
         let Some(track) = lib.track(&row.track_id) else { continue };
         if !Library::is_playable(track) {
@@ -5795,6 +6117,9 @@ async fn wait_for_uploaded_track(
         if state.sync.stop_requested() {
             return Err("stopped by user while waiting for iBroadcast to list the uploaded song".to_string());
         }
+        if state.sync.background_stop() {
+            return Err("downloads finished; the song stays pending for the next sync".to_string());
+        }
         if dry_run_enabled(state) {
             return Err("What-if mode turned on while waiting for iBroadcast to show the uploaded song; upload stopped".to_string());
         }
@@ -5959,11 +6284,14 @@ async fn finish_confirmed_upload(
     }
     // An earlier link pass may have linked another copy of this song to the
     // same Downtify track. Unlink it; the confirmed upload is the right row.
-    for mut row in state.store.all_sync_map().into_values() {
-        if row.downtify_id == d.id && row.track_id != found_id.to_string() {
-            row.downtify_id.clear();
-            row.updated_at = now_iso();
-            let _ = state.store.set_sync_map(&row);
+    {
+        let _map = state.sync_map_lock.lock().await;
+        for mut row in state.store.all_sync_map().into_values() {
+            if row.downtify_id == d.id && row.track_id != found_id.to_string() {
+                row.downtify_id.clear();
+                row.updated_at = now_iso();
+                let _ = state.store.set_sync_map(&row);
+            }
         }
     }
     finish_new_upload(state, d, found_id, &entry.file, local, resolver, artwork_cache)
@@ -6297,7 +6625,7 @@ async fn run_upload_tasks(
 /// only computes the plan (no files fetched, no uploads). Does not require the
 /// Repair & tag sync switch; callers use `plan.enabled` to decide for automatic
 /// sync runs. Pending uploads finish first (never upload the same file twice).
-pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool) -> UploadReport {
+pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool, link_map: bool) -> UploadReport {
     let mut report = UploadReport { dry_run: dry, ..Default::default() };
     let mut attempted: HashSet<String> = HashSet::new();
     let workers = state.cfg.sync_workers.clamp(1, 8);
@@ -6421,7 +6749,10 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
             if resumed > 0 {
                 state.sync.log(format!("Finished {resumed} earlier upload(s) to iBroadcast without uploading again"));
                 let _ = state.library.refresh(&state.ib, true, 0).await;
-                apply_downtify_map(state, snap);
+                if link_map {
+                    let _map = state.sync_map_lock.lock().await;
+                    apply_downtify_map(state, snap);
+                }
             }
         }
     }
@@ -6509,7 +6840,10 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
         if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
             state.sync.log(format!("Could not refresh the iBroadcast library after uploads: {err}"));
         }
-        apply_downtify_map(state, snap);
+        if link_map {
+            let _map = state.sync_map_lock.lock().await;
+            apply_downtify_map(state, snap);
+        }
     }
     let plan2 = compute_upload_plan(state, snap);
     report.only_downtify = plan2.only_downtify;
@@ -6619,7 +6953,9 @@ pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<Uploa
     );
     state.sync.clear_stop();
     drop(_busy);
-    if state.sync.pending.swap(false, Ordering::SeqCst) {
+    // Leave a queued request for the scheduler to pick up; consuming it here
+    // would make the scheduler see no manual run and drop the queued sync.
+    if state.sync.pending.load(Ordering::SeqCst) {
         state.sync.notify.notify_one();
     }
     Ok(report)
@@ -6645,7 +6981,7 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
     link_pass(state, &lib, &snap, !dry, true).await;
     apply_downtify_map(state, &snap);
     state.sync.update(|s| s.phase = "uploading to iBroadcast".to_string());
-    let report = run_upload_phase(state, &snap, dry).await;
+    let report = run_upload_phase(state, &snap, dry, true).await;
     state.sync.log(format!("Upload missing songs to iBroadcast finished: {}", report.message));
     Ok(report)
 }
@@ -6780,6 +7116,7 @@ async fn apply_update_plan(
     state: &Arc<AppState>,
     plan: &UpdatePlan,
     remote_custom: &HashMap<String, String>,
+    skip_track_ids: &HashSet<String>,
 ) -> UpdateOutcome {
     let mut outcome = UpdateOutcome {
         counts: UpdateCounts::default(),
@@ -6890,7 +7227,7 @@ async fn apply_update_plan(
     // After local files were updated from iBroadcast, plan the remaining local
     // edits again so both directions can settle in the same sync.
     let push_items: Vec<UpdateItem> = if had_pull_items {
-        compute_update_plan_custom(state, &lib, true, false, remote_custom)
+        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids)
             .await
             .items
             .into_iter()
@@ -7247,7 +7584,9 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
     );
     state.sync.clear_stop();
     drop(_busy);
-    if state.sync.pending.swap(false, Ordering::SeqCst) {
+    // Leave a queued request for the scheduler to pick up; consuming it here
+    // would make the scheduler see no manual run and drop the queued sync.
+    if state.sync.pending.load(Ordering::SeqCst) {
         state.sync.notify.notify_one();
     }
     Ok(report)

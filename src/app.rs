@@ -16,6 +16,9 @@ pub struct AppState {
     pub ib: IBClient,
     pub library: LibraryService,
     pub sync: SyncManager,
+    /// Serializes map edits that can happen beside download workers or a
+    /// background sync pass during downloads.
+    pub sync_map_lock: tokio::sync::Mutex<()>,
     pub trace: TraceLog,
     pub started: Instant,
 }
@@ -50,6 +53,7 @@ impl AppState {
             ib,
             library,
             sync,
+            sync_map_lock: tokio::sync::Mutex::new(()),
             trace,
             started: Instant::now(),
         });

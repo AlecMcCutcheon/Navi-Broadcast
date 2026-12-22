@@ -40,6 +40,9 @@ pub struct Config {
     pub download_workers: usize,
     /// Parallel workers for local changes, iBroadcast change pushes and uploads.
     pub sync_workers: usize,
+    /// How often a background sync pass checks for new songs and edits while
+    /// downloads are running. 0 turns it off.
+    pub side_sync_interval_seconds: u64,
     pub playlist_sync_interval_seconds: u64,
 }
 
@@ -79,6 +82,7 @@ impl Default for Config {
             library_ttl_seconds: 120,
             download_workers: 3,
             sync_workers: 3,
+            side_sync_interval_seconds: 15,
             playlist_sync_interval_seconds: 60,
         }
     }
@@ -136,6 +140,7 @@ impl Config {
         cfg.library_ttl_seconds = env_u64("NAVI_LIBRARY_TTL_SECONDS", 120);
         cfg.download_workers = env_u64("NAVI_DOWNLOAD_WORKERS", 3).clamp(1, 8) as usize;
         cfg.sync_workers = env_u64("NAVI_SYNC_WORKERS", 3).clamp(1, 8) as usize;
+        cfg.side_sync_interval_seconds = env_u64("NAVI_SIDE_SYNC_INTERVAL_SECONDS", 15).min(3600);
         cfg.playlist_sync_interval_seconds = env_u64("NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS", 60).min(86_400);
         cfg
     }
