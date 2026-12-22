@@ -71,7 +71,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ibroadcast/disconnect", post(api_disconnect))
         .route("/api/downtify/connect", post(api_downtify_connect))
         .route("/api/downtify/disconnect", post(api_downtify_disconnect))
-        .route("/api/downtify/accounts", post(api_downtify_account_add).delete(api_downtify_account_remove))
         .route("/api/library/scan-link", post(api_library_scan_link))
         .route("/api/library/recheck", post(api_library_recheck))
         .route("/api/library/upload-missing", post(api_library_upload_missing))
@@ -573,36 +572,6 @@ async fn api_downtify_disconnect(State(state): State<Arc<AppState>>, headers: He
     Ok(Json(json!({"ok": true, "setup": crate::setup::setup_info(&state)})))
 }
 
-async fn api_downtify_account_add(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    require_auth(&state, &headers)?;
-    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
-    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    let account = crate::downtify::add_account(&state, username, password, token)
-        .await
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({
-        "ok": true,
-        "account": account,
-        "accounts": crate::downtify::account_list(&state)
-    })))
-}
-
-async fn api_downtify_account_remove(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    require_auth(&state, &headers)?;
-    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
-    crate::downtify::remove_account(&state, username).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({"ok": true, "accounts": crate::downtify::account_list(&state)})))
-}
-
 async fn api_library_scan_link(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     let report = sync::scan_and_link(&state)
@@ -831,48 +800,13 @@ async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Js
         crate::setup::set_download_sync(&state, enabled)
             .map_err(|msg| ApiError::new(StatusCode::CONFLICT, msg))?;
     }
-    if let Some(profile) = body.get("downtify_profile") {
-        let Some(raw) = profile.as_str() else {
-            return Err(ApiError::bad_request("downtify_profile must be a string"));
-        };
-        let value = raw.trim();
-        if value.chars().count() > 120 {
-            return Err(ApiError::bad_request("downtify_profile must be 120 characters or less"));
-        }
-        if value.chars().any(|c| c.is_control()) {
-            return Err(ApiError::bad_request("downtify_profile must not contain control characters"));
-        }
-        let before = crate::playlists::profile_owner(&state);
-        if value.is_empty() {
-            state
-                .store
-                .delete_setting(crate::playlists::K_PROFILE)
-                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
-        } else {
-            state
-                .store
-                .set_setting(crate::playlists::K_PROFILE, value)
-                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
-        }
-        if !before.eq_ignore_ascii_case(value) {
-            if value.is_empty() {
-                state.log(format!(
-                    "Downtify profile folder owner cleared: Liked Songs uses the connected login \"{}\"",
-                    crate::playlists::liked_owner(&state)
-                ));
-            } else {
-                state.log(format!("Downtify profile folder owner set to \"{value}\": Liked Songs and ownerless playlists use this folder"));
-            }
-        }
-    }
     Ok(Json(json!({
         "ok": true,
         "download_sync_enabled": crate::setup::download_sync_enabled(&state),
         "sync_interval_seconds": state.store.get_setting("sync_interval_seconds").and_then(|v| v.parse::<u64>().ok()).unwrap_or(state.cfg.sync_interval_seconds),
         "download_quality": effective_quality(&state),
         "dry_run": dry_run_enabled(&state),
-        "two_way_sync": two_way_enabled(&state),
-        "downtify_profile": crate::playlists::profile_owner(&state)
+        "two_way_sync": two_way_enabled(&state)
     })))
 }
 

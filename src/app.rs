@@ -42,7 +42,7 @@ impl AppState {
         let library = LibraryService::new(&cfg.data_dir);
         let sync = SyncManager::new();
         let trace = TraceLog::new();
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             cfg,
             store,
             http,
@@ -52,7 +52,9 @@ impl AppState {
             sync,
             trace,
             started: Instant::now(),
-        }))
+        });
+        crate::playlists::migrate_legacy_state(&state);
+        Ok(state)
     }
 
     /// Cached library, refreshed from iBroadcast when the cache is older than the TTL.

@@ -454,21 +454,8 @@
     else if (pl.auto) info.push(`Automatic every ${fmtDuration(interval)}`);
     else info.push("Automatic sync starts when auto sync is on, both accounts are connected and What-if is off");
     if (pl.last_run) info.push(`Last run ${fmtTime(pl.last_run)}${pl.last_trigger ? ` (${pl.last_trigger})` : ""}`);
-    const accounts = pl.accounts || [];
-    if (accounts.length) info.push(`Downtify accounts: ${accounts.length}`);
     if (pl.running) info.push("Running now…");
     $("playlist-sync-info").textContent = info.join(" · ");
-    const accountsList = $("dwn-accounts-list");
-    if (accountsList) {
-      accountsList.innerHTML = accounts.map((a) => {
-        const name = a.username || "Downtify";
-        const role = a.role ? ` · ${esc(a.role)}` : "";
-        const action = a.primary
-          ? `<span class="muted small">primary</span>`
-          : `<button class="btn tiny dwn-account-remove" data-username="${esc(name)}" type="button">Remove</button>`;
-        return `<span class="badge account-chip">${esc(name)}${role} ${action}</span>`;
-      }).join(" ");
-    }
     showError("playlist-sync-error", pl.last_error || "");
     const chips = [
       ["Downtify playlists", rep.downtify_playlists ?? 0],
@@ -488,16 +475,15 @@
     const pairs = pl.pairs || [];
     $("playlist-pairs-count").textContent = `${pairs.length} linked`;
     $("playlist-pairs-list").innerHTML = pairs.length ? pairs.map((p) => {
-      const side = p.liked ? "Liked Songs" : "Downtify playlist";
       const err = p.last_error ? `<div class="item-sub error">${esc(p.last_error)}</div>` : "";
       return `<div class="item">
         <div class="item-main">
-          <div class="item-title">${esc(p.ib_name || p.downtify_name)} <span class="muted small">← ${esc(side)} “${esc(p.downtify_name)}”</span></div>
+          <div class="item-title">${esc(p.ib_name || p.downtify_name)} <span class="muted small">← Downtify playlist “${esc(p.downtify_name)}”</span></div>
           <div class="item-sub">Owner: ${esc(p.owner || "-")} · iBroadcast playlist #${esc(p.ib_playlist_id || "-")} · ${esc(p.downtify_tracks ?? 0)} Downtify / ${esc(p.ib_tracks ?? 0)} iBroadcast track(s)${p.last_sync ? " · " + esc(fmtTime(p.last_sync)) : ""}</div>
           <div class="item-sub">${esc(p.last_action || "waiting for first sync")}${p.ib_folder_id ? " · folder #" + esc(p.ib_folder_id) : ""}</div>
           ${err}
         </div>
-        <span class="item-tag ${p.last_error ? "warn" : "skip"}">${p.last_error ? "needs attention" : (p.liked ? "liked" : "linked")}</span>
+        <span class="item-tag ${p.last_error ? "warn" : "skip"}">${p.last_error ? "needs attention" : "linked"}</span>
       </div>`;
     }).join("") : `<div class="empty">No playlists are linked yet. Run Sync playlists now or wait for automatic sync.</div>`;
     const workers = $("settings-workers");
@@ -1254,62 +1240,6 @@
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => showTab(btn.dataset.tab));
-  });
-
-  async function addDowntifyAccount() {
-    const btn = $("dwn-account-add");
-    const msg = $("dwn-account-msg");
-    const username = $("dwn-account-username").value.trim();
-    const password = $("dwn-account-password").value;
-    const token = $("dwn-account-token").value.trim();
-    if ((!username || !password) && !token) {
-      msg.textContent = "Enter the Downtify username and password, or a device token.";
-      return;
-    }
-    btn.disabled = true;
-    msg.textContent = "Adding account…";
-    try {
-      const body = token ? { username, token } : { username, password };
-      const data = await api("/api/downtify/accounts", { method: "POST", body });
-      const account = data.account || {};
-      $("dwn-account-password").value = "";
-      $("dwn-account-token").value = "";
-      msg.textContent = account.warning
-        ? `Added ${account.username || username}. ${account.warning}`
-        : `Added ${account.username || username}. Run Sync playlists now to copy their Liked Songs into their folder.`;
-      await refreshStatus();
-    } catch (err) {
-      msg.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  $("dwn-account-add").addEventListener("click", addDowntifyAccount);
-  for (const id of ["dwn-account-username", "dwn-account-password", "dwn-account-token"]) {
-    $(id).addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        addDowntifyAccount();
-      }
-    });
-  }
-  $("dwn-accounts-list").addEventListener("click", async (event) => {
-    const btn = event.target.closest(".dwn-account-remove");
-    if (!btn || btn.disabled) return;
-    const username = btn.dataset.username || "";
-    if (!username || !confirm(`Remove linked Downtify account "${username}"?`)) return;
-    const msg = $("dwn-account-msg");
-    btn.disabled = true;
-    msg.textContent = "Removing account…";
-    try {
-      await api("/api/downtify/accounts", { method: "DELETE", body: { username } });
-      msg.textContent = `Removed ${username}.`;
-      await refreshStatus();
-    } catch (err) {
-      msg.textContent = err.message;
-      btn.disabled = false;
-    }
   });
 
   $("playlists-sync-btn").addEventListener("click", async () => {

@@ -91,7 +91,6 @@ struct Fake {
     dwn_users: Vec<String>,
     dwn_usernames_enabled: bool,
     dwn_playlists: Vec<Value>,
-    dwn_extra_likes: HashMap<String, Vec<String>>,
     dwn_open: bool,
     dwn_accounts_off: bool,
     // Fake Downtify library sync: refresh=true rescans the music folder.
@@ -657,15 +656,6 @@ async fn fake_artwork_upload(State(fake): State<FakeRef>, headers: HeaderMap, mu
     Json(json!({"result": true, "artwork_id": id})).into_response()
 }
 
-fn fake_dwn_user_for_token(token: &str) -> Option<(&'static str, &'static str)> {
-    match token {
-        "dtfy_test_token" => Some(("admin", "admin")),
-        "dtfy_haf_token" => Some(("Hafbryd_Hellsing", "user")),
-        "dtfy_bob_token" => Some(("bob", "user")),
-        _ => None,
-    }
-}
-
 async fn fake_dwn_token(State(fake): State<FakeRef>, Json(body): Json<Value>) -> Response {
     if fake.lock().unwrap().dwn_accounts_off {
         return (StatusCode::CONFLICT, Json(json!({"error": "accounts are turned off"}))).into_response();
@@ -674,8 +664,6 @@ async fn fake_dwn_token(State(fake): State<FakeRef>, Json(body): Json<Value>) ->
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
     match (username, password) {
         ("admin", "dwn-pass") => (StatusCode::OK, Json(json!({"token": "dtfy_test_token", "server": "test", "user": {"username": "admin", "role": "admin"}}))).into_response(),
-        ("hafbryd" | "Hafbryd_Hellsing", "haf-pass") => (StatusCode::OK, Json(json!({"token": "dtfy_haf_token", "server": "test", "user": {"username": "Hafbryd_Hellsing", "role": "user"}}))).into_response(),
-        ("bob", "bob-pass") => (StatusCode::OK, Json(json!({"token": "dtfy_bob_token", "server": "test", "user": {"username": "bob", "role": "user"}}))).into_response(),
         _ => (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response(),
     }
 }
@@ -683,43 +671,10 @@ async fn fake_dwn_token(State(fake): State<FakeRef>, Json(body): Json<Value>) ->
 async fn fake_dwn_me(headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
-    let Some((username, role)) = fake_dwn_user_for_token(token) else {
+    if token != "dtfy_test_token" {
         return (StatusCode::UNAUTHORIZED, Json(json!({"detail": "login required"}))).into_response();
-    };
-    (StatusCode::OK, Json(json!({"user": {"id": 1, "username": username, "role": role}}))).into_response()
-}
-
-async fn fake_dwn_get_likes(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let token = auth.strip_prefix("Bearer ").unwrap_or("");
-    let f = fake.lock().unwrap();
-    if f.dwn_open || f.dwn_accounts_off {
-        let ids = f
-            .dwn_playlists
-            .iter()
-            .find(|p| p.get("liked").and_then(|v| v.as_bool()).unwrap_or(false))
-            .and_then(|p| p.get("track_ids").and_then(|v| v.as_array()))
-            .cloned()
-            .unwrap_or_default();
-        return (StatusCode::OK, Json(json!({"track_ids": ids}))).into_response();
     }
-    let Some((username, _role)) = fake_dwn_user_for_token(token) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"detail": "login required"}))).into_response();
-    };
-    let ids: Vec<Value> = if username == "admin" {
-        f.dwn_playlists
-            .iter()
-            .find(|p| p.get("liked").and_then(|v| v.as_bool()).unwrap_or(false))
-            .and_then(|p| p.get("track_ids").and_then(|v| v.as_array()))
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        f.dwn_extra_likes
-            .get(username)
-            .map(|list| list.iter().map(|id| json!(id)).collect())
-            .unwrap_or_default()
-    };
-    (StatusCode::OK, Json(json!({"track_ids": ids}))).into_response()
+    (StatusCode::OK, Json(json!({"user": {"id": 1, "username": "admin", "role": "admin"}}))).into_response()
 }
 
 fn fake_scan_dwn(f: &mut Fake) {
@@ -856,28 +811,7 @@ async fn fake_dwn_playlists(State(fake): State<FakeRef>, headers: HeaderMap) -> 
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
     let f = fake.lock().unwrap();
     if !f.dwn_open && !f.dwn_accounts_off && token != "dtfy_test_token" {
-        let Some((username, _role)) = fake_dwn_user_for_token(token) else {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
-        };
-        let mut rows: Vec<Value> = f
-            .dwn_playlists
-            .iter()
-            .filter(|p| p.get("owner").and_then(|v| v.as_str()) == Some(username))
-            .cloned()
-            .collect();
-        if let Some(likes) = f.dwn_extra_likes.get(username) {
-            if !likes.is_empty() {
-                rows.insert(
-                    0,
-                    json!({
-                        "name": "Downtify Liked Songs", "display_name": "Liked Songs", "owner": "",
-                        "manual": false, "can_edit_tracks": false, "liked": true, "mine": true,
-                        "track_ids": likes
-                    }),
-                );
-            }
-        }
-        return (StatusCode::OK, Json(Value::Array(rows))).into_response();
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     (StatusCode::OK, Json(Value::Array(f.dwn_playlists.clone()))).into_response()
 }
@@ -978,64 +912,6 @@ async fn fake_dwn_playlist_tracks(
     Json(json!({"name": name, "manual": true, "count": count, "track_ids": tracks})).into_response()
 }
 
-async fn fake_dwn_likes(
-    State(fake): State<FakeRef>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let token = auth.strip_prefix("Bearer ").unwrap_or("");
-    let mut f = fake.lock().unwrap();
-    let user = fake_dwn_user_for_token(token);
-    if !f.dwn_open && !f.dwn_accounts_off && user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
-    }
-    let Some(track_id) = body.get("track_id").and_then(|v| v.as_str()).map(String::from) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "track_id required"}))).into_response();
-    };
-    let liked = body.get("liked").and_then(|v| v.as_bool()).unwrap_or(true);
-    if let Some((username, _role)) = user {
-        if username != "admin" {
-            f.dwn_playlist_writes.push(format!("likes:{track_id}:{liked}"));
-            let tracks = f.dwn_extra_likes.entry(username.to_string()).or_default();
-            if liked {
-                if !tracks.contains(&track_id) {
-                    tracks.insert(0, track_id.clone());
-                }
-            } else {
-                tracks.retain(|t| t != &track_id);
-            }
-            return Json(json!({"track_id": track_id, "liked": liked})).into_response();
-        }
-    }
-    let Some(idx) = f
-        .dwn_playlists
-        .iter()
-        .position(|p| p.get("liked").and_then(|v| v.as_bool()).unwrap_or(false))
-    else {
-        return (StatusCode::NOT_FOUND, Json(json!({"detail": "no liked playlist"}))).into_response();
-    };
-    let mut tracks: Vec<String> = f.dwn_playlists[idx]
-        .get("track_ids")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    f.dwn_playlist_writes.push(format!("likes:{track_id}:{liked}"));
-    if liked {
-        if !tracks.contains(&track_id) {
-            tracks.insert(0, track_id.clone());
-        }
-    } else {
-        tracks.retain(|t| t != &track_id);
-    }
-    let count = tracks.len();
-    if let Some(obj) = f.dwn_playlists[idx].as_object_mut() {
-        obj.insert("track_ids".into(), json!(tracks));
-        obj.insert("count".into(), json!(count));
-    }
-    Json(json!({"track_id": track_id, "liked": liked})).into_response()
-}
-
 fn fake_router(fake: FakeRef) -> Router {
     Router::new()
         .route("/downtify/api/auth/token", post(fake_dwn_token))
@@ -1045,7 +921,6 @@ fn fake_router(fake: FakeRef) -> Router {
         .route("/downtify/api/v1/usernames", get(fake_dwn_usernames))
         .route("/downtify/api/v1/playlists", get(fake_dwn_playlists).post(fake_dwn_playlist_create))
         .route("/downtify/api/v1/playlists/tracks", post(fake_dwn_playlist_tracks))
-        .route("/downtify/api/v1/likes", get(fake_dwn_get_likes).put(fake_dwn_likes))
         .route("/downtify/media/{*rest}", get(fake_dwn_media))
         .route("/oauth/device/code", get(fake_device_code))
         .route("/oauth/token", post(fake_token))
@@ -4876,345 +4751,65 @@ async fn trace_wording_what_if_and_legacy_cover_decisions() {
 }
 
 #[tokio::test]
-async fn playlist_sync_liked_profile_owner_moves_linked_playlist_folder() {
+async fn legacy_liked_settings_accounts_and_state_are_cleaned_up() {
     let ctx = setup_ctx().await;
     let cookie = setup_admin(&ctx).await;
     let ch = cookie_header(&cookie);
-    connect_ib(&ctx, &cookie).await;
-    {
-        let mut f = ctx.fake.lock().unwrap();
-        f.dwn_tracks = vec![dwn_track(
-            "dwn101",
-            "The Band/First Album/The Band - Server Song.wav",
-            "Server Song",
-            "The Band",
-            "First Album",
-            2.0,
-        )];
-        f.dwn_playlists = vec![json!({
-            "name": "Downtify Liked Songs", "display_name": "Liked Songs", "owner": "",
-            "manual": false, "can_edit_tracks": false, "liked": true,
-            "track_ids": ["dwn101"]
-        })];
-    }
-    connect_downtify(&ctx, &cookie).await;
-    seed_mapping(&ctx, "101", "dwn101");
-
-    // Without a profile setting, the connected Downtify login (admin) owns the liked folder.
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
-    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
-    let (liked_pid, admin_folder) = {
-        let f = ctx.fake.lock().unwrap();
-        let admin = f.playlists.values().find(|p| p.folder && p.name == "admin").expect("admin folder created");
-        assert_eq!(admin.tracks.len(), 1, "liked playlist filed under admin");
-        (admin.tracks[0], admin.id)
-    };
-    let st = get_status(&ctx, &cookie).await;
-    assert_eq!(st["playlists"]["liked_owner"], json!("admin"), "{st}");
-    assert_eq!(st["playlists"]["profile_owner"], json!(""), "{st}");
-
-    // An existing profile folder is reused (not duplicated) and the linked liked playlist moves into it.
-    ctx.fake.lock().unwrap().playlists.insert(490, FPlaylist {
-        id: 490,
-        name: "Alec_McCutcheon".into(),
-        tracks: Vec::new(),
-        description: String::new(),
-        public: false,
-        folder: true,
-    });
-    let (status, saved, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": "  Alec_McCutcheon  "})), &ch).await;
-    assert_eq!(status, StatusCode::OK, "save profile: {saved}");
-    assert_eq!(saved["downtify_profile"], json!("Alec_McCutcheon"), "{saved}");
-    let st = get_status(&ctx, &cookie).await;
-    assert_eq!(st["playlists"]["profile_owner"], json!("Alec_McCutcheon"), "{st}");
-    assert_eq!(st["playlists"]["liked_owner"], json!("Alec_McCutcheon"), "{st}");
-
-    // What-if previews the folder move and writes nothing.
-    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, dry_value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "what-if playlist sync failed: {dry_value}");
-    assert_eq!(dry_value["dry_run"], json!(true), "{dry_value}");
-    assert_eq!(dry_value["report"]["playlists_moved"], json!(1), "{dry_value}");
-    assert_eq!(dry_value["report"]["ib_created"], json!(0), "{dry_value}");
-    assert_eq!(dry_value["report"]["ib_updated"], json!(0), "{dry_value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        assert!(f.playlists[&admin_folder].tracks.contains(&liked_pid), "what-if must not move the playlist");
-        assert!(f.playlists[&490].tracks.is_empty(), "what-if must not file the playlist");
-    }
-    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
-    let events = preview["mirror_events"].as_array().unwrap();
-    assert!(
-        events.iter().any(|e| e["action"] == "would_move_folder" && e["playlist_name"] == "Downtify Liked Songs" && e["detail"]["folder"] == "Alec_McCutcheon"),
-        "events: {events:?}"
-    );
-    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
-    assert_eq!(status, StatusCode::OK);
-
-    let playlists_before = ctx.fake.lock().unwrap().playlists.len();
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
-    assert_eq!(value["report"]["playlists_moved"], json!(1), "{value}");
-    assert_eq!(value["report"]["ib_created"], json!(0), "no duplicate playlist: {value}");
-    assert_eq!(value["report"]["ib_updated"], json!(0), "no track rewrite: {value}");
-    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        assert!(!f.playlists.contains_key(&admin_folder), "the empty old admin folder is deleted");
-        assert_eq!(f.playlists[&490].tracks, vec![liked_pid], "filed in the profile folder");
-        assert_eq!(f.playlists[&liked_pid].name, "Downtify Liked Songs");
-        assert_eq!(
-            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
-            1,
-            "the same iBroadcast playlist is moved, not copied"
-        );
-        assert_eq!(f.playlists.len() + 1, playlists_before, "only the empty old folder is gone");
-    }
-    let st = get_status(&ctx, &cookie).await;
-    let pairs = st["playlists"]["pairs"].as_array().unwrap();
-    assert_eq!(pairs.len(), 1, "old pair key replaced by the profile key: {pairs:?}");
-    assert_eq!(pairs[0]["owner"], json!("Alec_McCutcheon"), "{pairs:?}");
-    assert_eq!(pairs[0]["ib_playlist_id"], json!(liked_pid.to_string()), "{pairs:?}");
-    assert_eq!(pairs[0]["ib_folder_id"], json!(490), "{pairs:?}");
-    assert_eq!(pairs[0]["last_action"], json!("moved to iBroadcast folder"), "{pairs:?}");
-
-    // A stable pass does not move or write again.
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "{value}");
-    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
-    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        assert!(!f.playlists.contains_key(&admin_folder));
-        assert_eq!(f.playlists[&490].tracks, vec![liked_pid]);
-    }
-
-    // Clearing the profile setting returns the liked list to the connected login's folder.
-    let (status, saved, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": ""})), &ch).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["downtify_profile"], json!(""), "{saved}");
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "{value}");
-    assert_eq!(value["report"]["ib_created"], json!(0), "{value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        assert!(!f.playlists.contains_key(&490), "the empty profile folder is deleted");
-        let admin = f
-            .playlists
-            .values()
-            .find(|p| p.folder && p.name == "admin")
-            .expect("admin folder created again");
-        assert_eq!(admin.tracks, vec![liked_pid], "back in the connected login's folder");
-        assert_eq!(
-            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
-            1,
-            "still one iBroadcast playlist"
-        );
-    }
-    let st = get_status(&ctx, &cookie).await;
-    let pairs = st["playlists"]["pairs"].as_array().unwrap();
-    assert_eq!(pairs.len(), 1, "{pairs:?}");
-    assert_eq!(pairs[0]["owner"], json!("admin"), "{pairs:?}");
-
-    // Invalid profile values are refused without changing the saved setting.
-    for bad in [json!(123), json!("x".repeat(121)), json!("bad\nname")] {
-        let (status, err, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"downtify_profile": bad})), &ch).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "bad profile {bad:?}: {err}");
-        assert!(err["error"].as_str().unwrap_or("").contains("downtify_profile"), "{err}");
-    }
-    let st = get_status(&ctx, &cookie).await;
-    assert_eq!(st["playlists"]["profile_owner"], json!(""), "invalid values did not change the setting");
-    assert_eq!(st["playlists"]["liked_owner"], json!("admin"));
-}
-
-#[tokio::test]
-async fn playlist_sync_links_extra_downtify_account_for_own_liked_folder() {
-    let ctx = setup_ctx().await;
-    let cookie = setup_admin(&ctx).await;
-    let ch = cookie_header(&cookie);
-    connect_ib(&ctx, &cookie).await;
-    {
-        let mut f = ctx.fake.lock().unwrap();
-        f.dwn_tracks = vec![
-            dwn_track("dwn101", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
-            dwn_track("dwn102", "slskd/Other/Orig Song.wav", "Orig Song", "Other", "Other Album", 1.0),
-        ];
-        f.dwn_playlists = vec![json!({
-            "name": "Downtify Liked Songs", "display_name": "Liked Songs", "owner": "",
-            "manual": false, "can_edit_tracks": false, "liked": true,
-            "track_ids": ["dwn101"]
-        })];
-        f.dwn_extra_likes.insert("Hafbryd_Hellsing".to_string(), vec!["dwn102".to_string()]);
-        f.dwn_users = vec!["Hafbryd_Hellsing".to_string()];
-    }
-    connect_downtify(&ctx, &cookie).await;
-    seed_mapping(&ctx, "101", "dwn101");
-    seed_mapping(&ctx, "102", "dwn102");
-
-    // A wrong password is refused and no account is saved.
-    let (status, err, _) = json_call(
-        &ctx.app,
-        "POST",
-        "/api/downtify/accounts",
-        Some(json!({"username": "hafbryd", "password": "wrong"})),
-        &ch,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
-    assert!(err["error"].as_str().unwrap_or("").contains("username or password"), "{err}");
-    let st = get_status(&ctx, &cookie).await;
-    assert_eq!(st["playlists"]["accounts"].as_array().unwrap().len(), 1, "{st}");
-
-    // Add the user's own Downtify account once. The password is not returned or stored.
-    let (status, added, _) = json_call(
-        &ctx.app,
-        "POST",
-        "/api/downtify/accounts",
-        Some(json!({"username": "Hafbryd_Hellsing", "password": "haf-pass"})),
-        &ch,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "add account: {added}");
-    assert_eq!(added["account"]["username"], json!("Hafbryd_Hellsing"), "{added}");
-    assert_eq!(added["account"]["role"], json!("user"), "{added}");
-    assert_eq!(added["account"]["primary"], json!(false), "{added}");
-    assert!(!added.to_string().contains("dtfy_haf_token"), "token is not shown: {added}");
-    let st = get_status(&ctx, &cookie).await;
-    let accounts = st["playlists"]["accounts"].as_array().unwrap();
-    assert_eq!(accounts.len(), 2, "{st}");
-    assert!(accounts.iter().any(|a| a["username"] == "admin" && a["primary"] == true), "{accounts:?}");
-    assert!(
-        accounts.iter().any(|a| a["username"] == "Hafbryd_Hellsing" && a["primary"] == false && a["role"] == "user"),
-        "{accounts:?}"
-    );
-
-    // No manual owner setting: the primary login's liked list goes to admin's folder
-    // and the linked user's own likes go to a folder named after that user.
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
-    assert_eq!(value["report"]["ib_created"], json!(2), "{value}");
-    assert_eq!(value["report"]["tracks_added"], json!(2), "{value}");
-    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        let admin = f.playlists.values().find(|p| p.folder && p.name == "admin").expect("admin folder");
-        assert_eq!(admin.tracks.len(), 1, "admin liked playlist filed");
-        assert_eq!(f.playlists[&admin.tracks[0]].tracks, vec![101], "primary liked track");
-        let haf = f
-            .playlists
-            .values()
-            .find(|p| p.folder && p.name == "Hafbryd_Hellsing")
-            .expect("linked user's folder");
-        assert_eq!(haf.tracks.len(), 1, "linked liked playlist filed");
-        let child = &f.playlists[&haf.tracks[0]];
-        assert_eq!(child.name, "Downtify Liked Songs");
-        assert_eq!(child.tracks, vec![102], "linked user's own liked track");
-        assert_eq!(
-            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
-            2,
-            "one playlist per user"
-        );
-    }
-    let st = get_status(&ctx, &cookie).await;
-    let pairs = st["playlists"]["pairs"].as_array().unwrap();
-    assert_eq!(pairs.len(), 2, "{pairs:?}");
-    let haf_pair = pairs.iter().find(|p| p["owner"] == "Hafbryd_Hellsing").expect("linked pair");
-    assert_eq!(haf_pair["liked"], json!(true), "{haf_pair:?}");
-    assert_eq!(haf_pair["downtify_tracks"], json!(1), "{haf_pair:?}");
-    assert_eq!(haf_pair["ib_tracks"], json!(1), "{haf_pair:?}");
-
-    // Editing the linked user's iBroadcast playlist changes only that user's Downtify likes.
-    let haf_child_id = {
-        let mut f = ctx.fake.lock().unwrap();
-        let haf = f.playlists.values().find(|p| p.folder && p.name == "Hafbryd_Hellsing").unwrap();
-        let child = haf.tracks[0];
-        f.playlists.get_mut(&child).unwrap().tracks = vec![101];
-        child
-    };
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "reverse sync failed: {value}");
-    assert_eq!(value["report"]["dwn_updated"], json!(1), "{value}");
-    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
-    assert_eq!(value["report"]["tracks_removed"], json!(1), "{value}");
-    assert_eq!(value["report"]["ib_updated"], json!(0), "{value}");
-    {
-        let f = ctx.fake.lock().unwrap();
-        assert_eq!(
-            f.dwn_extra_likes.get("Hafbryd_Hellsing").cloned().unwrap_or_default(),
-            vec!["dwn101".to_string()],
-            "linked user's likes updated with that user's token"
-        );
-        assert_eq!(f.playlists[&haf_child_id].tracks, vec![101]);
-        let admin = f.playlists.values().find(|p| p.folder && p.name == "admin").unwrap();
-        assert_eq!(f.playlists[&admin.tracks[0]].tracks, vec![101], "primary liked playlist untouched");
-    }
-
-    // An expired linked token shows an error in the report and status instead of passing silently.
+    ctx.state.store.set_setting("downtify_accounts", r#"[{"username":"x","token":"old"}]"#).unwrap();
+    ctx.state.store.set_setting("downtify_role", "admin").unwrap();
+    ctx.state.store.set_setting("downtify_profile", "Alec_McCutcheon").unwrap();
     ctx.state
         .store
-        .set_setting(
-            "downtify_accounts",
-            &json!([{"username": "Hafbryd_Hellsing", "token": "expired-token", "role": "user"}]).to_string(),
+        .set_json(
+            navi_broadcast::playlists::K_STATE,
+            &json!({
+                "pairs": {
+                    "admin::downtify liked songs": {
+                        "downtify_name": "Downtify Liked Songs",
+                        "downtify_owner": "admin",
+                        "downtify_liked": true,
+                        "ib_playlist_id": "900",
+                        "ib_folder_id": 900,
+                        "ib_name": "Downtify Liked Songs",
+                        "base_dwn_src": ["dwn101"],
+                        "base_ib_src": [101],
+                        "managed_dwn": ["dwn101"]
+                    },
+                    "claire::road trip": {
+                        "downtify_name": "Road Trip",
+                        "downtify_owner": "claire",
+                        "ib_playlist_id": "501",
+                        "ib_folder_id": 502,
+                        "ib_name": "Road Trip"
+                    }
+                }
+            }),
         )
         .unwrap();
-    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
-    assert_eq!(status, StatusCode::OK, "sync with bad account token: {value}");
-    assert!(
-        value["report"]["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e.as_str().unwrap_or("").contains("Hafbryd_Hellsing")),
-        "{value}"
-    );
-    let st = get_status(&ctx, &cookie).await;
-    assert_eq!(st["playlists"]["last_result"], json!("completed with errors"), "{st}");
-    assert!(st["playlists"]["last_error"].as_str().unwrap_or("").contains("Hafbryd_Hellsing"), "{st}");
 
-    // Removing a linked account hides it from status; the primary account cannot be removed.
-    let (status, removed, _) = json_call(
-        &ctx.app,
-        "DELETE",
-        "/api/downtify/accounts",
-        Some(json!({"username": "Hafbryd_Hellsing"})),
-        &ch,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "remove account: {removed}");
-    assert_eq!(removed["accounts"].as_array().unwrap().len(), 1, "{removed}");
+    navi_broadcast::playlists::migrate_legacy_state(&ctx.state);
 
-    // A device token can link an account without a password.
-    let (status, added, _) = json_call(
-        &ctx.app,
-        "POST",
-        "/api/downtify/accounts",
-        Some(json!({"token": "dtfy_haf_token"})),
-        &ch,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "add account by token: {added}");
-    assert_eq!(added["account"]["username"], json!("Hafbryd_Hellsing"), "{added}");
-    assert_eq!(added["accounts"].as_array().unwrap().len(), 2, "{added}");
-    let (status, _, _) = json_call(
-        &ctx.app,
-        "DELETE",
-        "/api/downtify/accounts",
-        Some(json!({"username": "Hafbryd_Hellsing"})),
-        &ch,
-    )
-    .await;
+    for key in ["downtify_accounts", "downtify_role", "downtify_profile"] {
+        assert!(ctx.state.store.get_setting(key).is_none(), "legacy setting {key} removed");
+    }
+    let saved = ctx
+        .state
+        .store
+        .get_json::<Value>(navi_broadcast::playlists::K_STATE)
+        .expect("playlist state kept");
+    let pairs = saved["pairs"].as_object().expect("saved pairs");
+    assert_eq!(pairs.len(), 1, "liked pair removed, normal pair kept: {saved}");
+    assert!(pairs.contains_key("claire::road trip"), "saved pairs: {saved}");
+
+    let (status, st, _) = json_call(&ctx.app, "GET", "/api/status", None, &ch).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, err, _) = json_call(
-        &ctx.app,
-        "DELETE",
-        "/api/downtify/accounts",
-        Some(json!({"username": "admin"})),
-        &ch,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "primary remove: {err}");
+    let pl = &st["playlists"];
+    assert!(pl.get("accounts").is_none(), "status has no linked accounts: {pl}");
+    assert!(pl.get("profile_owner").is_none(), "status has no profile owner: {pl}");
+    assert!(pl.get("liked_owner").is_none(), "status has no liked owner: {pl}");
+    assert_eq!(ctx.state.store.get_setting("downtify_profile"), None, "status read does not restore old setting");
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/downtify/accounts", Some(json!({"username": "x"})), &ch).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "linked-account endpoint is removed");
 }
 
 #[tokio::test]
@@ -5248,12 +4843,13 @@ async fn playlist_sync_forward_mirrors_mapped_tracks_and_new_mappings() {
     let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
     assert_eq!(value["dry_run"], json!(false), "{value}");
-    assert_eq!(value["report"]["ib_created"], json!(2), "{value}");
-    assert_eq!(value["report"]["tracks_added"], json!(2), "{value}");
+    assert_eq!(value["report"]["downtify_playlists"], json!(1), "liked row is skipped: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    assert_eq!(value["report"]["tracks_added"], json!(1), "{value}");
     assert_eq!(value["report"]["unmapped_skipped"], json!(1), "{value}");
     assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
 
-    let (road_id, liked_id, claire_folder) = {
+    let (road_id, claire_folder) = {
         let f = ctx.fake.lock().unwrap();
         let claire = f
             .playlists
@@ -5264,22 +4860,25 @@ async fn playlist_sync_forward_mirrors_mapped_tracks_and_new_mappings() {
         let road_id = claire.tracks[0];
         assert_eq!(f.playlists[&road_id].name, "Road Trip");
         assert_eq!(f.playlists[&road_id].tracks, vec![101], "only mapped tracks, in order");
-        let admin = f
-            .playlists
-            .values()
-            .find(|p| p.folder && p.name == "admin")
-            .expect("liked playlist folder");
-        assert_eq!(admin.tracks.len(), 1, "Liked Songs filed in the account's folder");
-        let liked_id = admin.tracks[0];
-        assert_eq!(f.playlists[&liked_id].name, "Downtify Liked Songs");
-        assert_eq!(f.playlists[&liked_id].tracks, vec![101]);
-        (road_id, liked_id, claire.id)
+        assert!(
+            !f.playlists.values().any(|p| p.name == "Downtify Liked Songs" || p.name == "admin"),
+            "Liked Songs and its folder are not created"
+        );
+        (road_id, claire.id)
     };
     let st = get_status(&ctx, &cookie).await;
     let pairs = st["playlists"]["pairs"].as_array().expect("playlist pairs in status");
-    assert_eq!(pairs.len(), 2, "pairs: {pairs:?}");
+    assert_eq!(pairs.len(), 1, "only the normal playlist pair remains: {pairs:?}");
     assert!(pairs.iter().any(|p| p["downtify_name"] == "Road Trip" && p["owner"] == "claire"), "pairs: {pairs:?}");
-    assert!(pairs.iter().any(|p| p["liked"] == true), "pairs: {pairs:?}");
+    assert!(!pairs.iter().any(|p| p.get("liked").is_some() || p["downtify_name"] == "Downtify Liked Songs"), "pairs: {pairs:?}");
+    let saved_state = ctx
+        .state
+        .store
+        .get_json::<serde_json::Value>(navi_broadcast::playlists::K_STATE)
+        .unwrap_or(Value::Null);
+    let saved_pairs = saved_state["pairs"].as_object().cloned().unwrap_or_default();
+    assert_eq!(saved_pairs.len(), 1, "saved state has only the normal pair: {saved_state}");
+    assert!(saved_pairs.contains_key("claire::road trip"), "saved pairs: {saved_state}");
 
     // A song that was ignored while unmapped is added after it gets a map row.
     {
@@ -5297,7 +4896,11 @@ async fn playlist_sync_forward_mirrors_mapped_tracks_and_new_mappings() {
         let f = ctx.fake.lock().unwrap();
         assert_eq!(f.playlists[&road_id].tracks, vec![101, 102], "newly mapped song added in Downtify order");
         assert!(f.playlists[&claire_folder].tracks.contains(&road_id));
-        assert_eq!(f.playlists[&liked_id].tracks, vec![101], "unchanged liked playlist stays as is");
+        assert_eq!(
+            f.playlists.values().filter(|p| !p.folder && p.name == "Downtify Liked Songs").count(),
+            0,
+            "liked playlist is never copied"
+        );
     }
 
     // Removing a mapped song in Downtify removes it from the iBroadcast playlist.

@@ -227,20 +227,10 @@
           <div class="card-head">
             <div>
               <h2>Two-way playlist sync</h2>
-              <p class="muted">Downtify playlists and each user's Liked Songs list are copied to iBroadcast playlists in a folder named after that user. Playlists added to a user's iBroadcast folder are copied back to Downtify as manual playlists. Only mapped songs are copied: unmapped songs are ignored until they get a map entry, then added on a later pass. When both sides changed, Downtify wins. Automatic playlist sync runs every <span id="playlist-interval-label">60</span> s beside downloads while auto sync is on and What-if is off.</p>
+              <p class="muted">Downtify playlists are copied to iBroadcast playlists in a folder named after their owner. Playlists added to a user's iBroadcast folder are copied back to Downtify as manual playlists. Liked Songs lists are not synced because Downtify does not give the admin login each user's own liked songs. Old Liked Songs playlists already in iBroadcast stay there but are no longer updated. Only mapped songs are copied: unmapped songs are ignored until they get a map entry, then added on a later pass. When both sides changed, Downtify wins. Automatic playlist sync runs every <span id="playlist-interval-label">60</span> s beside downloads while auto sync is on and What-if is off.</p>
             </div>
             <button id="playlists-sync-btn" class="btn primary" type="button">Sync playlists now</button>
           </div>
-          <div class="subhead"><h3>Downtify accounts</h3></div>
-          <p class="muted small">The primary login syncs every playlist it can see. Add each other Downtify user here to sync their own Liked Songs and manual playlists into their own iBroadcast folder. The password is used once to get a device token and is not stored. A normal user account gets its own liked list; admin accounts in Downtify share one liked list.</p>
-          <div id="dwn-accounts-list" class="row wrap gap"></div>
-          <div class="row wrap gap">
-            <label class="grow">Downtify username<input id="dwn-account-username" autocomplete="off" placeholder="For example jane"></label>
-            <label class="grow">Password<input id="dwn-account-password" type="password" autocomplete="new-password" placeholder="Used once, not saved"></label>
-            <label class="grow">Or device token<input id="dwn-account-token" autocomplete="off" placeholder="dtfy_… (optional)"></label>
-            <button id="dwn-account-add" class="btn tiny" type="button">Add account</button>
-          </div>
-          <p class="muted small"><span id="dwn-account-msg"></span></p>
           <div class="row wrap gap">
             <span id="playlist-sync-badge" class="badge">not run yet</span>
             <span id="playlist-sync-info" class="muted small"></span>
