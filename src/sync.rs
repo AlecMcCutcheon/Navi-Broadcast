@@ -12,7 +12,7 @@ use futures_util::stream::{self, StreamExt};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{Accessor, ItemKey, Tag, TagType};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -2805,13 +2805,56 @@ fn file_has_cover(path: &Path) -> Option<bool> {
     )
 }
 
+/// Save tags without rewriting a legacy ID3v1 tag. Lofty 0.22.4 panics when
+/// an ID3v1 field (30 bytes for title, artist and album) ends inside a
+/// multi-byte character, for example an artist name with "·". ID3v1 cannot
+/// hold cover art or long text, so write the primary tag (ID3v2 for MP3) and
+/// remove the old ID3v1 tag from the file.
+fn save_without_id3v1(path: &Path, tagged: &mut lofty::file::TaggedFile, what: &'static str) -> Result<()> {
+    let remove_id3v1 = tagged.contains_tag_type(TagType::Id3v1)
+        && tagged.tags().iter().any(|t| t.tag_type() != TagType::Id3v1);
+    if remove_id3v1 {
+        tagged.remove(TagType::Id3v1);
+    }
+    tagged.save_to_path(path, WriteOptions::default()).context(what)?;
+    if remove_id3v1 {
+        TagType::Id3v1.remove_from_path(path).context("remove old ID3v1 tag")?;
+    }
+    Ok(())
+}
+
 /// Add or replace the front cover picture only. Other tags, the audio and the
 /// rest of the tag stay unchanged.
 fn write_cover_art(path: &Path, data: &[u8], mime: &str) -> Result<()> {
     let mut tagged = read_tagged(path).ok_or_else(|| anyhow!("file is not valid audio"))?;
     if tagged.primary_tag().is_none() {
         let tag_type = tagged.file_type().primary_tag_type();
-        tagged.insert_tag(Tag::new(tag_type));
+        let mut new_tag = Tag::new(tag_type);
+        // A file with only a legacy ID3v1 tag would lose its text fields when
+        // that tag is removed, so copy them into the new primary tag first.
+        let keys = [
+            ItemKey::TrackTitle,
+            ItemKey::TrackArtist,
+            ItemKey::AlbumTitle,
+            ItemKey::Year,
+            ItemKey::Comment,
+            ItemKey::TrackNumber,
+            ItemKey::Genre,
+        ];
+        let copied: Vec<(ItemKey, String)> = tagged
+            .tags()
+            .iter()
+            .find(|t| t.tag_type() == TagType::Id3v1)
+            .map(|old| {
+                keys.iter()
+                    .filter_map(|key| old.get_string(key).map(|value| (key.clone(), value.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (key, value) in copied {
+            new_tag.insert_text(key, value);
+        }
+        tagged.insert_tag(new_tag);
     }
     let use_primary = tagged.primary_tag().is_some();
     let tag = if use_primary { tagged.primary_tag_mut() } else { tagged.first_tag_mut() };
@@ -2827,7 +2870,7 @@ fn write_cover_art(path: &Path, data: &[u8], mime: &str) -> Result<()> {
         None,
         data.to_vec(),
     ));
-    tagged.save_to_path(path, WriteOptions::default()).context("write cover art")?;
+    save_without_id3v1(path, &mut tagged, "write cover art")?;
     Ok(())
 }
 
@@ -2895,7 +2938,7 @@ fn write_download_tags(path: &Path, tags: &DownloadTags) -> Result<()> {
             ));
         }
     }
-    tagged.save_to_path(path, WriteOptions::default()).context("write tags")?;
+    save_without_id3v1(path, &mut tagged, "write tags")?;
     Ok(())
 }
 
@@ -8094,5 +8137,205 @@ mod upload_confirm_tests {
     fn pending_upload_without_id_keeps_earlier_ids() {
         let p: PendingUpload = serde_json::from_value(serde_json::json!({"new_id": 0, "old_ids": [2001], "file": "A/B.mp3"})).unwrap();
         assert_eq!(p.candidate_ids(), vec![2001]);
+    }
+}
+
+#[cfg(test)]
+mod tag_write_tests {
+    use super::{file_has_cover, read_tagged, write_cover_art, write_download_tags, DownloadTags};
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::{Accessor, ItemKey, Tag, TagType};
+    use std::io::Write as _;
+    use std::path::Path;
+
+    /// 20 MPEG-1 Layer III frames (32 kbps, 44.1 kHz, mono), 104 bytes each.
+    fn make_mp3_frames() -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 * 104);
+        for _ in 0..20 {
+            out.extend_from_slice(&[0xFF, 0xFB, 0x10, 0xC0]);
+            out.resize(out.len() + 100, 0);
+        }
+        out
+    }
+
+    fn id3v1_block(title: &str, artist: &str, album: &str) -> [u8; 128] {
+        fn put(dst: &mut [u8], text: &str) {
+            // ID3v1 uses single-byte Latin-1/Windows-1252 text. In particular,
+            // "·" is byte 0xB7. Raw UTF-8 bytes would not reproduce the real
+            // case where the decoded text has a multi-byte character at byte 30.
+            let bytes: Vec<u8> = text
+                .chars()
+                .map(|c| if c == '·' { 0xB7 } else if c.is_ascii() { c as u8 } else { b'?' })
+                .collect();
+            let n = bytes.len().min(dst.len());
+            dst[..n].copy_from_slice(&bytes[..n]);
+        }
+        let mut tag = [0u8; 128];
+        tag[..3].copy_from_slice(b"TAG");
+        put(&mut tag[3..33], title);
+        put(&mut tag[33..63], artist);
+        put(&mut tag[63..93], album);
+        put(&mut tag[93..97], "2026");
+        tag
+    }
+
+    fn assert_no_trailing_id3v1(path: &Path) {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() > 128);
+        assert_ne!(&bytes[bytes.len() - 128..bytes.len() - 125], b"TAG", "old ID3v1 block was stripped");
+    }
+
+    fn write_id3v2_fixture(path: &Path, title: &str, artist: &str, album: &str) {
+        std::fs::write(path, make_mp3_frames()).unwrap();
+        let mut fixture = read_tagged(path).expect("read frames-only MP3");
+        let tag_type = fixture.file_type().primary_tag_type();
+        fixture.insert_tag(Tag::new(tag_type));
+        {
+            let tag = fixture.primary_tag_mut().expect("new primary tag");
+            tag.set_title(title.to_string());
+            tag.set_artist(artist.to_string());
+            tag.set_album(album.to_string());
+        }
+        fixture.save_to_path(path, WriteOptions::default()).expect("write fixture ID3v2 tag");
+    }
+
+    fn append_id3v1(path: &Path, title: &str, artist: &str, album: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&id3v1_block(title, artist, album)).unwrap();
+    }
+
+    #[test]
+    fn download_tags_replace_legacy_id3v1_without_panicking_on_multibyte_artist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drunk.mp3");
+        let artist = "frumhere · Shannon Saunders · Quentin Mulligan";
+        let title = "she only likes me when i'm drunk";
+        let mut raw = make_mp3_frames();
+        raw.extend_from_slice(&id3v1_block(title, artist, title));
+        std::fs::write(&path, raw).unwrap();
+        let before = read_tagged(&path).expect("fixture reads as MP3");
+        assert!(before.contains_tag_type(TagType::Id3v1), "fixture has an ID3v1 tag");
+        assert!(!before.contains_tag_type(TagType::Id3v2), "fixture has no ID3v2 tag yet");
+        let legacy_artist = before.first_tag().expect("ID3v1 tag").artist().expect("ID3v1 artist");
+        assert!(
+            legacy_artist.len() > 30 && !legacy_artist.is_char_boundary(30),
+            "fixture must hit lofty's byte-30 split panic: {legacy_artist:?}"
+        );
+
+        let tags = DownloadTags {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: title.to_string(),
+            album_artist: artist.to_string(),
+            genre: String::new(),
+            year: 0,
+            track: 0,
+            isrc: String::new(),
+            cover: Some((b"NEWCOVER".to_vec(), "image/jpeg".to_string())),
+        };
+        write_download_tags(&path, &tags).expect("writing tags must not panic or fail");
+
+        let after = read_tagged(&path).expect("read after write");
+        assert!(!after.contains_tag_type(TagType::Id3v1), "legacy ID3v1 tag is removed");
+        let tag = after.primary_tag().expect("ID3v2 tag");
+        assert_eq!(tag.tag_type(), TagType::Id3v2);
+        assert_eq!(tag.title().as_deref(), Some(title));
+        assert_eq!(tag.artist().as_deref(), Some(artist));
+        assert_eq!(tag.get_string(&ItemKey::AlbumArtist), Some(artist));
+        assert_eq!(tag.pictures().first().expect("cover").data(), b"NEWCOVER");
+        assert_eq!(file_has_cover(&path), Some(true));
+        assert_no_trailing_id3v1(&path);
+    }
+
+    #[test]
+    fn download_tags_remove_legacy_id3v1_when_primary_tag_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("both-tags.mp3");
+        let artist = "Post Malone · Ozzy Osbourne · Travis Scott";
+        let title = "Take What You Want";
+        let album = "Hollywood's Bleeding";
+        write_id3v2_fixture(&path, "Old Title", "Old Artist", "Old Album");
+        append_id3v1(&path, title, artist, album);
+        let before = read_tagged(&path).expect("read fixture with both tags");
+        assert!(before.contains_tag_type(TagType::Id3v2));
+        assert!(before.contains_tag_type(TagType::Id3v1));
+
+        let tags = DownloadTags {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            album_artist: artist.to_string(),
+            genre: String::new(),
+            year: 0,
+            track: 0,
+            isrc: String::new(),
+            cover: Some((b"NEWCOVER".to_vec(), "image/jpeg".to_string())),
+        };
+        write_download_tags(&path, &tags).expect("writing tags must not panic or fail");
+
+        let after = read_tagged(&path).expect("read after write");
+        assert!(!after.contains_tag_type(TagType::Id3v1), "legacy ID3v1 tag is removed");
+        let tag = after.primary_tag().expect("ID3v2 tag");
+        assert_eq!(tag.title().as_deref(), Some(title));
+        assert_eq!(tag.artist().as_deref(), Some(artist));
+        assert_eq!(tag.album().as_deref(), Some(album));
+        assert_eq!(tag.pictures().first().expect("cover").data(), b"NEWCOVER");
+        assert_eq!(file_has_cover(&path), Some(true));
+        assert_no_trailing_id3v1(&path);
+    }
+
+    #[test]
+    fn cover_art_write_removes_legacy_id3v1_and_keeps_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take what you want.mp3");
+        let artist = "Post Malone · Ozzy Osbourne · Travis Scott";
+        let title = "Take What You Want";
+        let album = "Hollywood's Bleeding";
+        write_id3v2_fixture(&path, title, artist, album);
+        append_id3v1(&path, title, artist, album);
+        let before = read_tagged(&path).expect("read fixture with both tags");
+        assert!(before.contains_tag_type(TagType::Id3v2));
+        assert!(before.contains_tag_type(TagType::Id3v1));
+        assert_eq!(file_has_cover(&path), Some(false));
+
+        write_cover_art(&path, b"REPAIREDCOVER", "image/jpeg").expect("writing cover must not panic or fail");
+
+        let after = read_tagged(&path).expect("read after cover write");
+        assert!(!after.contains_tag_type(TagType::Id3v1), "legacy ID3v1 tag is removed");
+        let tag = after.primary_tag().expect("ID3v2 tag");
+        assert_eq!(tag.title().as_deref(), Some(title));
+        assert_eq!(tag.artist().as_deref(), Some(artist));
+        assert_eq!(tag.album().as_deref(), Some(album));
+        assert_eq!(tag.pictures().first().expect("cover").data(), b"REPAIREDCOVER");
+        assert_eq!(file_has_cover(&path), Some(true));
+        assert_no_trailing_id3v1(&path);
+    }
+
+    #[test]
+    fn cover_art_write_keeps_text_from_id3v1_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-only.mp3");
+        let artist = "Post Malone · Ozzy Osbourne · Travis Scott";
+        let title = "Take What You Want";
+        let mut raw = make_mp3_frames();
+        raw.extend_from_slice(&id3v1_block(title, artist, "Hollywood's Bleeding"));
+        std::fs::write(&path, raw).unwrap();
+        let before = read_tagged(&path).expect("read ID3v1-only MP3");
+        assert!(before.contains_tag_type(TagType::Id3v1));
+        assert!(!before.contains_tag_type(TagType::Id3v2));
+        assert_eq!(file_has_cover(&path), Some(false));
+        let old_artist = before.first_tag().expect("ID3v1 tag").artist().expect("ID3v1 artist");
+        assert!(old_artist.starts_with("Post Malone"), "old artist: {old_artist}");
+
+        write_cover_art(&path, b"REPAIREDCOVER", "image/jpeg").expect("writing cover must not panic or fail");
+
+        let after = read_tagged(&path).expect("read after cover write");
+        assert!(!after.contains_tag_type(TagType::Id3v1), "legacy ID3v1 tag is removed");
+        let tag = after.primary_tag().expect("ID3v2 tag");
+        assert_eq!(tag.title().as_deref(), Some(title));
+        assert_eq!(tag.artist().as_deref(), Some(old_artist.as_ref()));
+        assert_eq!(tag.pictures().first().expect("cover").data(), b"REPAIREDCOVER");
+        assert_no_trailing_id3v1(&path);
     }
 }

@@ -1123,6 +1123,44 @@ fn make_wav(seconds: u32, freq: f32) -> Vec<u8> {
     out
 }
 
+/// A tiny valid MP3 (20 MPEG-1 Layer III frames, 32 kbps, 44.1 kHz, mono).
+fn make_mp3_frames(frames: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frames * 104);
+    for _ in 0..frames {
+        out.extend_from_slice(&[0xFF, 0xFB, 0x10, 0xC0]);
+        out.resize(out.len() + 100, 0);
+    }
+    out
+}
+
+/// A raw ID3v1 tag (128 bytes) for an uploaded MP3 that carries old tags.
+fn id3v1_block(title: &str, artist: &str, album: &str) -> [u8; 128] {
+    fn put(dst: &mut [u8], text: &str) {
+        // ID3v1 uses single-byte Latin-1/Windows-1252 text. In particular,
+        // "·" is byte 0xB7. Raw UTF-8 bytes would not reproduce the real
+        // case where the decoded text has a multi-byte character at byte 30.
+        let bytes: Vec<u8> = text
+            .chars()
+            .map(|c| if c == '·' { 0xB7 } else if c.is_ascii() { c as u8 } else { b'?' })
+            .collect();
+        let n = bytes.len().min(dst.len());
+        dst[..n].copy_from_slice(&bytes[..n]);
+    }
+    let mut tag = [0u8; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    put(&mut tag[3..33], title);
+    put(&mut tag[33..63], artist);
+    put(&mut tag[63..93], album);
+    put(&mut tag[93..97], "2026");
+    tag
+}
+
+fn make_mp3_with_id3v1(title: &str, artist: &str, album: &str) -> Vec<u8> {
+    let mut out = make_mp3_frames(20);
+    out.extend_from_slice(&id3v1_block(title, artist, album));
+    out
+}
+
 fn md5_hex(text: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(text.as_bytes());
@@ -2978,6 +3016,64 @@ async fn failed_download_cover_fetch_is_repaired_on_next_sync() {
         .expect("read low download");
     let tag103 = tagged103.primary_tag().or_else(|| tagged103.first_tag()).expect("low tag");
     assert_eq!(tag103.pictures().first().expect("repaired low cover").data(), b"FAKEJPEG");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn mp3_with_legacy_id3v1_long_artist_gets_cover_and_does_not_loop() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+
+    // Track 102 is an MP3 whose original upload has a legacy ID3v1 tag. The
+    // iBroadcast artist has "·" at byte 30, which made lofty's ID3v1 writer
+    // panic while writing tags or a pulled cover.
+    let artist = "Post Malone · Ozzy Osbourne · Travis Scott";
+    let title = "Take What You Want";
+    let album = "Take What You Want";
+    let original = make_mp3_with_id3v1(title, artist, album);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(2, artist.to_string());
+        if let Some(a) = f.albums.get_mut(&2) {
+            a.name = album.to_string();
+        }
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = title.to_string();
+        t.mime = "audio/mpeg".to_string();
+        f.orig.insert(102, original);
+    }
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path = ctx.music_dir.join(format!("{artist}/{album}/{artist} - {title}.mp3"));
+    assert!(path.is_file(), "expected mp3 download at {}", path.display());
+    let tagged = lofty::read_from_path(&path).expect("read downloaded mp3");
+    assert!(!tagged.contains_tag_type(lofty::tag::TagType::Id3v1), "legacy ID3v1 tag is removed");
+    let tag = tagged.primary_tag().expect("ID3v2 tag");
+    assert_eq!(tag.artist().as_deref(), Some(artist));
+    assert_eq!(tag.title().as_deref(), Some(title));
+    assert_eq!(tag.pictures().first().expect("download cover").data(), b"FAKEJPEG");
+    let row = ctx.state.store.get_sync_map("102").expect("mapped row");
+    assert!(!row.remote.artwork_pending, "download tags and cover were written cleanly");
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!logs.contains("tag writer stopped"), "tag writer did not panic: {logs}");
+
+    // A later iBroadcast cover edit pulls cleanly and stops showing as pending.
+    ctx.fake.lock().unwrap().tracks.iter_mut().find(|t| t.id == 102).unwrap().artwork_id = 7005;
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    assert_eq!(items[0]["action"], json!("pull_artwork"), "{:?}", items[0]);
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let tagged = lofty::read_from_path(&path).expect("read pulled mp3");
+    assert!(!tagged.contains_tag_type(lofty::tag::TagType::Id3v1));
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().unwrap().data(), b"FAKEJPEG-7005");
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
     assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
 }
