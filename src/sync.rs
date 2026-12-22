@@ -618,7 +618,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     } else {
         HashMap::new()
     };
-    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom, &HashSet::new()).await;
+    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom, &HashSet::new(), true).await;
     if state.sync.stop_requested() {
         state.sync.log("Sync stopped by user while planning changes");
         return Ok(("stopped".to_string(), None));
@@ -1175,6 +1175,7 @@ async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShar
         false,
         &remote_custom,
         &shared.downloading_ids,
+        false,
     )
     .await;
     if update_plan.enabled
@@ -4355,7 +4356,7 @@ async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
 /// With `persist` false (preview / What-if) this changes nothing in the database.
 pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, persist: bool) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, false, &cached, &HashSet::new()).await
+    compute_update_plan_custom(state, lib, persist, false, &cached, &HashSet::new(), false).await
 }
 
 /// Same as compute_update_plan. With `trace_decisions` true it records why each
@@ -4367,7 +4368,7 @@ pub async fn compute_update_plan_traced(
     trace_decisions: bool,
 ) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached, &HashSet::new()).await
+    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached, &HashSet::new(), false).await
 }
 
 /// `remote_custom` maps track IDs to the current remote ISRC from the cache or
@@ -4380,6 +4381,7 @@ async fn compute_update_plan_custom(
     trace_decisions: bool,
     remote_custom: &HashMap<String, String>,
     skip_track_ids: &HashSet<String>,
+    retry_unconfirmed_isrc: bool,
 ) -> UpdatePlan {
     let mut plan = UpdatePlan { enabled: two_way_enabled(state), ..Default::default() };
     if !plan.enabled {
@@ -4572,6 +4574,31 @@ async fn compute_update_plan_custom(
                     detail,
                 });
             }
+        }
+        // An untouched file can still be missing its local ISRC on iBroadcast
+        // (for example after an update that failed to confirm). Send it when
+        // the remote value was checked and is empty on both baselines.
+        if push_item.is_none()
+            && retry_unconfirmed_isrc
+            && local_opt.is_none()
+            && remote.meta.isrc.trim().is_empty()
+            && row.remote.meta.isrc.trim().is_empty()
+            && !row.local_meta.isrc.trim().is_empty()
+            && remote_custom.get(&row.track_id).map(|v| v.trim().is_empty()).unwrap_or(false)
+        {
+            let title = if row.local_meta.title.is_empty() { remote.meta.title.clone() } else { row.local_meta.title.clone() };
+            let artist = if row.local_meta.artist.is_empty() { remote.meta.artist.clone() } else { row.local_meta.artist.clone() };
+            push_item = Some(UpdateItem {
+                track_id: row.track_id.clone(),
+                title,
+                artist,
+                relpath: relpath.clone(),
+                action: "metadata".to_string(),
+                direction: "to_ibroadcast".to_string(),
+                fields: vec!["isrc".to_string()],
+                artwork: false,
+                detail: "isrc".to_string(),
+            });
         }
         // An audio replacement uploads the file with its own tags and cover.
         if push_item.as_ref().map(|i| i.action == "replace_audio").unwrap_or(false) {
@@ -5229,6 +5256,9 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
         }
         let _ = state.store.set_sync_map(&row);
         if !unconfirmed.is_empty() {
+            if !t.pushed.is_empty() {
+                counts.metadata = counts.metadata.saturating_sub(1);
+            }
             counts.failed += 1;
             let msg = format!(
                 "iBroadcast did not confirm the metadata update for {} - {} ({})",
@@ -7255,7 +7285,7 @@ async fn apply_update_plan(
     // After local files were updated from iBroadcast, plan the remaining local
     // edits again so both directions can settle in the same sync.
     let push_items: Vec<UpdateItem> = if had_pull_items {
-        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids)
+        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids, false)
             .await
             .items
             .into_iter()

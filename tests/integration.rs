@@ -112,6 +112,8 @@ struct Fake {
     dwn_media: HashMap<String, Vec<u8>>,
     dwn_media_calls: Vec<String>,
     fail_next_metadata_update: bool,
+    // Accept the next update_track userdata write but do not store it.
+    drop_next_userdata_update: bool,
     // Simulate iBroadcast rate limiting for selected API modes.
     rate_limit_mode: String,
     rate_limit_remaining: usize,
@@ -319,7 +321,11 @@ fn fake_apply_update_track(data: &mut Fake, body: &Value) -> Response {
         for row in rows {
             let Some(fid) = row.get("file_id").and_then(|v| v.as_i64()) else { continue };
             if let Some(userdata) = row.get("userdata").and_then(|v| v.as_array()) {
-                data.userdata.insert(fid, userdata.clone());
+                if data.drop_next_userdata_update {
+                    data.drop_next_userdata_update = false;
+                } else {
+                    data.userdata.insert(fid, userdata.clone());
+                }
             }
             if let Some(t) = data.tracks.iter_mut().find(|t| t.id == fid) {
                 if let Some(v) = row.get("title").and_then(|v| v.as_str()) {
@@ -368,7 +374,13 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
     if mode == "update_track" {
         let authorized = {
             let mut data = fake.lock().unwrap();
-            let ok = data.valid_tokens.contains(&header_token(&headers));
+            let header = header_token(&headers);
+            let body_token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let has_body_user = body
+                .get("user_id")
+                .map(|v| v.as_str() == Some("4242") || v.as_i64() == Some(4242))
+                .unwrap_or(false);
+            let ok = data.valid_tokens.contains(&header) && !body_token.is_empty() && body_token == header && has_body_user;
             if ok {
                 data.api_calls.push(mode.clone());
                 data.active_metadata_updates += 1;
@@ -3089,6 +3101,38 @@ async fn isrc_update_retries_rate_limit_and_confirms() {
         assert!(items.contains(&json!({"type": "custom", "name": "Catalog", "value": "CAT-1"})));
         assert!(items.contains(&json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})), "{items:?}");
     }
+}
+
+#[tokio::test]
+async fn unconfirmed_isrc_update_retries_for_untouched_file() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    edit_tags(&path102, |tag| {
+        tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
+    });
+    ctx.fake.lock().unwrap().drop_next_userdata_update = true;
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    assert_eq!(st["sync"]["update_failed"], json!(1), "unconfirmed write must be reported: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "unconfirmed write must not count as updated: {st}");
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "USRC17607839");
+    assert_eq!(row.remote.meta.isrc, "");
+    assert!(!ctx.fake.lock().unwrap().userdata.get(&102).map(|u| u.iter().any(|v| v.get("value") == Some(&json!("USRC17607839")))).unwrap_or(false));
+
+    // The file is not touched now, but the saved remote baseline is still empty,
+    // so the next sync sends and confirms the local ISRC.
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "retry must confirm: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "retry must not fail: {st}");
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.remote.meta.isrc, "USRC17607839");
+    assert!(ctx.fake.lock().unwrap().userdata.get(&102).unwrap().iter().any(|v| v == &json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})));
 }
 
 #[tokio::test]
@@ -5975,6 +6019,74 @@ async fn background_sync_handles_new_song_and_edit_while_downloads_run() {
         let edited = f.tracks.iter().find(|t| t.id == 101).unwrap();
         assert_eq!(edited.title, "Edited During Download");
     }
+}
+
+#[tokio::test]
+async fn background_pass_does_not_repeat_unconfirmed_isrc_update() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.sync_workers = 2;
+        cfg.side_sync_interval_seconds = 1;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 3000;
+        f.update_track_delay_ms = 0;
+        f.api_calls.clear();
+    }
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut download_started = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            download_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(download_started, "download did not start");
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.api_calls.clear();
+        f.drop_next_userdata_update = true;
+    }
+    let mapped_rel = "The Band/First Album/The Band - Server Song.wav";
+    edit_tags(&ctx.music_dir.join(mapped_rel), |tag| {
+        tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
+    });
+    let count_updates = || {
+        ctx.fake
+            .lock()
+            .unwrap()
+            .api_calls
+            .iter()
+            .filter(|m| m.as_str() == "update_track")
+            .count()
+    };
+    let mut first_push = 0;
+    for _ in 0..200 {
+        first_push = count_updates();
+        if first_push > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(first_push > 0, "background pass must try the local ISRC edit once");
+    // Two more background passes run while the download is still active, but
+    // the failed ISRC update must not be sent again until the next full sync.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let calls = ctx.fake.lock().unwrap().api_calls.clone();
+    assert_eq!(count_updates(), first_push, "background passes must not repeat the failed ISRC update: {calls:?}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed with errors").await;
+    assert_eq!(st["sync"]["update_failed"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
 }
 
 #[tokio::test]
