@@ -331,16 +331,21 @@
 
           <article class="card" id="repair-card">
             <h2>Repair &amp; tag sync</h2>
-            <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Edits made in iBroadcast to a mapped song's tags or cover are written into its local file. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
+            <p class="muted">Navi-Broadcast remembers which local file belongs to each iBroadcast song (the map is kept in its database). When Downtify repairs or upgrades a file (new audio, format or bitrate) or changes its tags or cover, the change is sent back to iBroadcast on the next sync. Edits made in iBroadcast to a mapped song's tags or cover are written into its local file. The local ISRC tag syncs with the iBroadcast custom metadata field named ISRC; lyrics and other custom metadata fields are kept and are not synced. Audio replacements are uploaded as a new track, the old track goes to the trash, and playlists are moved to the new track.</p>
             <label class="switch"><input id="two-way-toggle" type="checkbox"><span class="slider"></span><span>Sync repairs, tag edits, covers and new Downtify songs both ways</span></label>
             <p id="two-way-note" class="muted small"></p>
+            <div class="row wrap gap">
+              <button id="fix-covers-btn" type="button" class="btn">Find and fix missing cover art</button>
+              <span id="fix-covers-msg" class="muted small"></span>
+            </div>
+            <p class="muted small">Scans Downtify songs that are linked to iBroadcast and whose file is in the shared music folder. Files with no embedded cover art get the current iBroadcast cover, without changing the audio or other tags. The map is updated so the next sync does not send these files again. Needs Downtify, iBroadcast and Scan &amp; link. With What-if on it only counts the songs that need a cover. A running sync must finish or stop first.</p>
             <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
           </article>
 
           <article class="card" id="service-info-card">
             <h2>Sync engine</h2>
             <p class="muted small">Downloads in iBroadcast are saved under <code id="music-dir">/music</code>. Map that to the same host folder that Downtify and Navidrome use. Connections, tokens, the track map, playlist pairs and the cached library are kept in one app data folder: <code id="data-dir">/data</code>. Map that folder to the host so everything survives container restarts.</p>
-            <p class="muted small">Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map. With several workers, downloads overlap and Downtify confirmations run one at a time.</p>
+            <p class="muted small">Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number, and ISRC custom metadata) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map. With several workers, downloads overlap and Downtify confirmations run one at a time.</p>
             <dl class="facts">
               <dt>Download workers</dt><dd><span id="settings-workers">3</span> <span class="muted small">· <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8)</span></dd>
               <dt>Playlist sync timer</dt><dd><span id="settings-playlist-interval">60 seconds</span> <span class="muted small">· <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (0 turns it off)</span></dd>

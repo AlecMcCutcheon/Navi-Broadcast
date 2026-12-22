@@ -82,6 +82,7 @@ struct Fake {
     next_artwork_id: i64,
     orig: HashMap<i64, Vec<u8>>,
     low: HashMap<i64, Vec<u8>>,
+    userdata: HashMap<i64, Vec<Value>>,
     upload_calls: Vec<String>,
     artwork_upload_calls: usize,
     fail_next_trash: bool,
@@ -388,6 +389,16 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
             }
             Json(json!({"result": true})).into_response()
         }
+        "gettrackuserdata" => {
+            let Some(tid) = body.get("track_id").and_then(|v| v.as_i64()) else {
+                return Json(json!({"result": false, "message": "missing track_id"})).into_response();
+            };
+            if !data.tracks.iter().any(|t| t.id == tid) {
+                return Json(json!({"result": false, "message": "track not found"})).into_response();
+            }
+            let userdata = data.userdata.get(&tid).cloned().unwrap_or_default();
+            Json(json!({"result": true, "message": "Userdata returned successfully", "userdata": userdata})).into_response()
+        }
         "update_track" => {
             if data.fail_next_metadata_update {
                 data.fail_next_metadata_update = false;
@@ -396,6 +407,9 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
             if let Some(rows) = body.get("tracks").and_then(|v| v.as_array()) {
                 for row in rows {
                     let Some(fid) = row.get("file_id").and_then(|v| v.as_i64()) else { continue };
+                    if let Some(userdata) = row.get("userdata").and_then(|v| v.as_array()) {
+                        data.userdata.insert(fid, userdata.clone());
+                    }
                     if let Some(t) = data.tracks.iter_mut().find(|t| t.id == fid) {
                         if let Some(v) = row.get("title").and_then(|v| v.as_str()) {
                             t.title = v.to_string();
@@ -2762,6 +2776,247 @@ async fn local_cover_edit_with_same_size_and_mtime_is_still_detected() {
 }
 
 #[tokio::test]
+async fn downloaded_file_gets_isrc_from_ibroadcast_custom_metadata() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().userdata.insert(
+        102,
+        vec![
+            json!({"type": "lyrics", "value": "line one"}),
+            json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+            json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"}),
+        ],
+    );
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path102).expect("read download");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("download tag");
+    assert_eq!(tag.get_string(&ItemKey::Isrc), Some("USRC17607839"));
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "USRC17607839");
+    assert_eq!(row.remote.meta.isrc, "USRC17607839");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn ibroadcast_custom_isrc_is_pulled_into_local_file() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    // Add ISRC custom metadata in iBroadcast after the local file was downloaded.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.userdata.insert(
+            102,
+            vec![
+                json!({"type": "lyrics", "value": "line one"}),
+                json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+                json!({"type": "custom", "name": "ISRC", "value": "GBAYE0601498"}),
+            ],
+        );
+        f.api_calls.clear();
+    }
+    // Refresh preview reads the changed ISRC and shows the pull without writing files.
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview?refresh=1", None, &ch).await;
+    let preview_items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(preview_items.len(), 1, "remote ISRC must show in refreshed preview: {preview}");
+    assert_eq!(preview_items[0]["action"], json!("pull_metadata"), "{:?}", preview_items[0]);
+    assert!(preview_items[0]["fields"].as_array().unwrap().contains(&json!("isrc")), "{:?}", preview_items[0]);
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "pull must not write back: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path102).expect("read pulled file");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("pulled tag");
+    assert_eq!(tag.get_string(&ItemKey::Isrc), Some("GBAYE0601498"));
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "GBAYE0601498");
+    assert_eq!(row.remote.meta.isrc, "GBAYE0601498");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.api_calls.iter().any(|m| m == "gettrackuserdata"));
+        assert!(f.api_calls.iter().all(|m| m != "update_track"), "pull must not send update_track: {:?}", f.api_calls);
+        let items = f.userdata.get(&102).cloned().unwrap_or_default();
+        assert_eq!(items.len(), 3, "remote userdata is unchanged: {items:?}");
+    }
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn local_isrc_tag_is_sent_to_ibroadcast_custom_metadata() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.userdata.insert(
+            102,
+            vec![
+                json!({"type": "lyrics", "value": "line one"}),
+                json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+            ],
+        );
+        f.api_calls.clear();
+    }
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    edit_tags(&path102, |tag| {
+        tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
+    });
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "ISRC edit must appear in preview: {preview}");
+    assert_eq!(items[0]["action"], json!("metadata"));
+    let fields: Vec<&str> = items[0]["fields"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(fields, vec!["isrc"], "preview fields: {fields:?}");
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["local_updated"], json!(0), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "USRC17607839");
+    assert_eq!(row.remote.meta.isrc, "USRC17607839");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    let tag = tagged.primary_tag().unwrap();
+    assert_eq!(tag.get_string(&ItemKey::Isrc), Some("USRC17607839"));
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.api_calls.iter().any(|m| m == "update_track"));
+        let items = f.userdata.get(&102).cloned().unwrap_or_default();
+        assert_eq!(items.len(), 3, "ISRC added beside lyrics and Catalog: {items:?}");
+        assert!(items.contains(&json!({"type": "lyrics", "value": "line one"})));
+        assert!(items.contains(&json!({"type": "custom", "name": "Catalog", "value": "CAT-1"})));
+        assert!(items.contains(&json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})));
+    }
+
+    // A later sync sees the same cached value on both sides: no write and no
+    // extra userdata reads for the whole library.
+    ctx.fake.lock().unwrap().api_calls.clear();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    let calls = ctx.fake.lock().unwrap().api_calls.clone();
+    assert!(calls.iter().all(|m| m != "update_track"), "{calls:?}");
+    assert!(calls.iter().all(|m| m != "gettrackuserdata"), "fresh cached ISRC must not be fetched again: {calls:?}");
+}
+
+#[tokio::test]
+async fn new_upload_sends_local_isrc_as_custom_metadata() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let local = ctx.music_dir.join("Local Artist").join("Local Album").join("Local Artist - Local Song.wav");
+    edit_tags(&local, |tag| {
+        tag.insert_text(ItemKey::Isrc, "FRZ089400123".to_string());
+    });
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["upload_failed"], json!(0), "sync: {st}");
+    let row = ctx.state.store.get_sync_map("2001").expect("upload mapped");
+    assert_eq!(row.local_meta.isrc, "FRZ089400123");
+    assert_eq!(row.remote.meta.isrc, "FRZ089400123");
+    let items = ctx.fake.lock().unwrap().userdata.get(&2001).cloned().unwrap_or_default();
+    assert!(items.contains(&json!({"type": "custom", "name": "ISRC", "value": "FRZ089400123"})), "{items:?}");
+}
+
+#[tokio::test]
+async fn fix_missing_covers_adds_ibroadcast_cover_to_linked_downtify_files() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().dwn_tracks = vec![dwn_track(
+        "dwn101",
+        "The Band/First Album/The Band - Server Song.wav",
+        "Server Song",
+        "The Band",
+        "First Album",
+        2.0,
+    )];
+    let path101 = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
+    edit_tags(&path101, |tag| {
+        tag.set_title("Server Song".to_string());
+        tag.set_artist("The Band".to_string());
+        tag.set_genre("Rock".to_string());
+    });
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    assert_eq!(scan["report"]["linked"], json!(1), "{scan}");
+    let before = lofty::read_from_path(&path101).expect("read local file");
+    assert!(before.primary_tag().map(|t| t.pictures().is_empty()).unwrap_or(true), "fixture has no cover");
+    let row = ctx.state.store.get_sync_map("101").expect("mapped row");
+    assert_eq!(row.downtify_id, "dwn101");
+    assert!(!row.props.has_cover);
+
+    // What-if only counts missing covers and changes nothing.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, dry, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers dry run: {dry}");
+    assert_eq!(dry["report"]["result"], json!("dry-run"), "{dry}");
+    assert_eq!(dry["report"]["scanned"], json!(1), "{dry}");
+    assert_eq!(dry["report"]["missing_cover"], json!(1), "{dry}");
+    assert_eq!(dry["report"]["fixable"], json!(1), "{dry}");
+    assert_eq!(dry["report"]["fixed"], json!(0), "{dry}");
+    let still = lofty::read_from_path(&path101).unwrap();
+    assert!(still.primary_tag().map(|t| t.pictures().is_empty()).unwrap_or(true), "dry run must not write a cover");
+
+    // Real run writes the iBroadcast cover and updates the map baseline.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, fixed, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers: {fixed}");
+    assert_eq!(fixed["report"]["result"], json!("completed"), "{fixed}");
+    assert_eq!(fixed["report"]["fixed"], json!(1), "{fixed}");
+    assert_eq!(fixed["report"]["failed"], json!(0), "{fixed}");
+    let tagged = lofty::read_from_path(&path101).expect("read repaired file");
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("repaired tag");
+    assert_eq!(tag.pictures().first().expect("added cover").data(), b"FAKEJPEG");
+    assert_eq!(tag.title().as_deref(), Some("Server Song"));
+    assert_eq!(tag.artist().as_deref(), Some("The Band"));
+    assert_eq!(tag.genre().as_deref(), Some("Rock"));
+    let after = ctx.state.store.get_sync_map("101").expect("mapped row");
+    assert!(after.props.has_cover);
+    assert!(!after.props.cover_hash.is_empty());
+    assert_eq!(after.remote.artwork_id, 7);
+    assert!(!after.remote.artwork_pending);
+
+    // The repaired cover matches the baseline, so sync sees nothing to send.
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("101")).collect();
+    assert!(items.is_empty(), "cover repair must not create a pending sync change: {preview}");
+    let (status, again, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "second fix covers: {again}");
+    assert_eq!(again["report"]["result"], json!("nothing to fix"), "{again}");
+    assert_eq!(again["report"]["missing_cover"], json!(0), "{again}");
+    assert_eq!(again["report"]["already_have_cover"], json!(1), "{again}");
+}
+
+#[tokio::test]
 async fn upload_missing_songs_to_ibroadcast_from_shared_and_downtify_folder() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
@@ -3525,8 +3780,11 @@ async fn downtify_checklist_map_and_library_status() {
     let html = String::from_utf8_lossy(&html).to_string();
     assert!(html.contains("Setup checklist"));
     assert!(html.contains("Library &amp; sync status"));
+    assert!(html.contains("fix-covers-btn"));
     let (_, js, _) = call(&ctx.app, "GET", "/static/app.js", None, None, &[]).await;
-    assert!(String::from_utf8_lossy(&js).contains("/api/library/status"));
+    let js = String::from_utf8_lossy(&js);
+    assert!(js.contains("/api/library/status"));
+    assert!(js.contains("/api/library/fix-covers"));
 
     connect_ib(&ctx, &cookie).await;
     let st = get_status(&ctx, &cookie).await;

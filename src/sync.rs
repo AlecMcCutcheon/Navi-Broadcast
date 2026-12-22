@@ -8,7 +8,7 @@ use crate::util::{
     val_truthy,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
+use futures_util::stream::{self, StreamExt};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
@@ -591,7 +591,15 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         return Ok(("stopped".to_string(), None));
     }
     let resumed_audio = if dry { 0 } else { resume_pending_replacements(state).await };
-    let update_plan = compute_update_plan_traced(state, &lib, !dry, true).await;
+    let remote_custom = if !dry && two_way_enabled(state) {
+        state.sync.update(|s| s.phase = "checking custom metadata".to_string());
+        fetch_remote_custom_meta(state, &lib, false).await
+    } else if two_way_enabled(state) {
+        cached_custom_meta(state)
+    } else {
+        HashMap::new()
+    };
+    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom).await;
     if state.sync.stop_requested() {
         state.sync.log("Sync stopped by user while planning changes");
         return Ok(("stopped".to_string(), None));
@@ -629,7 +637,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     let mut update_last_error: Option<String> = None;
     if update_plan.enabled && !update_plan.items.is_empty() {
         state.sync.update(|s| s.phase = "sending changes to iBroadcast".to_string());
-        let outcome = apply_update_plan(state, &update_plan).await;
+        let outcome = apply_update_plan(state, &update_plan, &remote_custom).await;
         if outcome.stopped_for_dry {
             stopped_for_dry = true;
         }
@@ -1009,6 +1017,7 @@ async fn prepare_download(
             done.relpath
         ),
     };
+    row.remote.meta.isrc = done.remote_isrc.clone();
     if row.remote.artwork_id > 0 && (!done.cover_fetched || !done.tags_written || !row.props.has_cover) {
         // The download kept the old or no cover, or the tag writer failed:
         // repair/tag sync fetches the current iBroadcast cover on the next check.
@@ -1048,7 +1057,7 @@ async fn prepare_download(
             "quality": done.quality,
             "size_bytes": done.size,
             "cover_fetched": done.cover_fetched,
-            "ibroadcast_tags_written": remote_tags_for_trace(lib, track),
+            "ibroadcast_tags_written": remote_tags_for_trace(lib, track, &done.remote_isrc),
         }),
     );
     Ok(PrepareOutcome::Prepared(PreparedDownload {
@@ -1458,8 +1467,229 @@ impl LocalIndex {
     }
 }
 
+fn userdata_isrc_value(item: &Value) -> String {
+    match item.get("value") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// ISRC from an iBroadcast custom metadata entry named "ISRC" (any letter case).
+fn isrc_from_userdata(items: &[Value]) -> String {
+    for item in items {
+        if item.get("type").and_then(|v| v.as_str()) != Some("custom") {
+            continue;
+        }
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.eq_ignore_ascii_case("isrc") {
+            let value = userdata_isrc_value(item);
+            if !value.is_empty() {
+                return value;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Full iBroadcast userdata list with the ISRC custom field set. Other custom
+/// fields and lyrics stay in the list, and an existing field name keeps its
+/// letter case.
+fn userdata_with_isrc(items: &[Value], isrc: &str) -> Vec<Value> {
+    let isrc = isrc.trim();
+    if isrc.is_empty() {
+        return items.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for item in items {
+        let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if typ == "custom" {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("isrc") {
+                if !replaced {
+                    out.push(json!({
+                        "type": "custom",
+                        "name": if name.is_empty() { "ISRC" } else { name },
+                        "value": isrc,
+                    }));
+                    replaced = true;
+                }
+                continue;
+            }
+            let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if !name.is_empty() && !value.is_empty() {
+                out.push(json!({"type": "custom", "name": name, "value": value}));
+            }
+        } else if typ == "lyrics" {
+            let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if !value.is_empty() {
+                out.push(json!({"type": "lyrics", "value": value}));
+            }
+        } else if item.get("type").is_some() {
+            out.push(item.clone());
+        }
+    }
+    if !replaced {
+        out.push(json!({"type": "custom", "name": "ISRC", "value": isrc}));
+    }
+    out
+}
+
+/// Set the ISRC custom metadata on one iBroadcast track without dropping its
+/// lyrics or other custom fields.
+async fn push_custom_isrc(state: &Arc<AppState>, track_id: i64, isrc: &str) -> Result<()> {
+    let isrc = isrc.trim();
+    if isrc.is_empty() {
+        return Ok(());
+    }
+    let items = state.ib.get_track_userdata(track_id).await?;
+    let updated = userdata_with_isrc(&items, isrc);
+    state.ib.update_track_userdata(track_id, &updated).await?;
+    let _ = state.store.set_userdata_cache(&track_id.to_string(), isrc, now_unix());
+    Ok(())
+}
+
+/// Cached ISRC values let preview and sync plan without a network read for
+/// every mapped song.
+const CUSTOM_ISRC_CACHE_TTL_SECS: i64 = 12 * 3600;
+/// Most userdata reads in one sync or explicit preview refresh. The newest
+/// unchecked and stale songs are read first; songs with an ISRC on either side
+/// go before the rest.
+const CUSTOM_ISRC_FETCH_BUDGET: usize = 250;
+
+fn cached_custom_meta(state: &AppState) -> HashMap<String, String> {
+    state
+        .store
+        .all_userdata_cache()
+        .into_iter()
+        .filter(|(_, row)| row.checked_at > 0)
+        .map(|(track_id, row)| (track_id, row.isrc))
+        .collect()
+}
+
+fn is_fatal_userdata_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("premium")
+        || lower.contains("authenticated")
+        || lower.contains("session")
+        || lower.contains("login")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("401")
+        || lower.contains("403")
+}
+
+/// Current iBroadcast ISRC custom metadata for mapped songs. Cached values are
+/// used while fresh. A bounded batch of unchecked or stale songs is read with
+/// `gettrackuserdata` and saved in the cache; the live library has no batch
+/// endpoint for userdata. Failed reads keep the saved baseline.
+async fn fetch_remote_custom_meta(
+    state: &Arc<AppState>,
+    lib: &Library,
+    force_stale: bool,
+) -> HashMap<String, String> {
+    let map = state.store.all_sync_map();
+    let cache = state.store.all_userdata_cache();
+    let now = now_unix();
+    let mut out: HashMap<String, String> = HashMap::new();
+    // (track id, iBroadcast id, sort group, checked_at): group 0 = has an ISRC
+    // on either side, group 1 = no ISRC seen yet.
+    let mut refresh: Vec<(String, i64, bool, i64)> = Vec::new();
+    for (tid, row) in &map {
+        let Some(track) = lib.track(tid) else { continue };
+        if !Library::is_playable(track) {
+            continue;
+        }
+        let Some(id) = tid.parse::<i64>().ok().filter(|id| *id > 0) else { continue };
+        let entry = cache.get(tid);
+        if let Some(c) = entry {
+            if c.checked_at > 0 {
+                out.insert(tid.clone(), c.isrc.clone());
+            }
+        }
+        let fresh = !force_stale
+            && entry
+                .map(|c| c.checked_at > 0 && now.saturating_sub(c.checked_at) < CUSTOM_ISRC_CACHE_TTL_SECS)
+                .unwrap_or(false);
+        if fresh {
+            continue;
+        }
+        let has_isrc = !row.local_meta.isrc.trim().is_empty() || !row.remote.meta.isrc.trim().is_empty();
+        refresh.push((tid.clone(), id, !has_isrc, entry.map(|c| c.checked_at).unwrap_or(0)));
+    }
+    refresh.sort_by(|a, b| (a.2, a.3, &a.0).cmp(&(b.2, b.3, &b.0)));
+    refresh.truncate(CUSTOM_ISRC_FETCH_BUDGET);
+    let total = refresh.len();
+    if total == 0 {
+        return out;
+    }
+    let abort = Arc::new(AtomicBool::new(false));
+    let results = stream::iter(refresh.into_iter().map(|(tid, id, _, _)| {
+        let state = state.clone();
+        let abort = abort.clone();
+        async move {
+            if abort.load(Ordering::Relaxed) || state.sync.stop_requested() {
+                return (tid, None);
+            }
+            let res = state.ib.get_track_userdata(id).await;
+            if let Err(err) = &res {
+                if is_fatal_userdata_error(&err.to_string()) {
+                    abort.store(true, Ordering::Relaxed);
+                }
+            }
+            (tid, Some(res))
+        }
+    }))
+    .buffer_unordered(8)
+    .collect::<Vec<_>>()
+    .await;
+    let mut cache_rows: Vec<(String, String, i64)> = Vec::new();
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+    let mut fatal = false;
+    for (tid, res) in results {
+        let Some(res) = res else { continue };
+        match res {
+            Ok(items) => {
+                let isrc = isrc_from_userdata(&items);
+                out.insert(tid.clone(), isrc.clone());
+                cache_rows.push((tid, isrc, now));
+            }
+            Err(err) => {
+                failed += 1;
+                let msg = err.to_string();
+                if is_fatal_userdata_error(&msg) {
+                    fatal = true;
+                }
+                if first_error.is_none() {
+                    first_error = Some(msg);
+                }
+            }
+        }
+    }
+    if let Err(err) = state.store.set_userdata_cache_many(&cache_rows) {
+        state.sync.log(format!("Custom metadata: could not save the ISRC cache ({err})"));
+    }
+    if failed > 0 {
+        state.sync.log(format!(
+            "Custom metadata: could not read {failed} of {total} checked song(s) from iBroadcast ({}{}); those songs keep their saved values this run",
+            first_error.unwrap_or_default(),
+            if fatal { "; custom metadata may need iBroadcast Premium" } else { "" }
+        ));
+    }
+    out
+}
+
+/// Refresh the bounded ISRC cache for an explicit What-if preview refresh.
+/// Fresh cache entries are checked too, so a remote edit can show in preview.
+pub async fn refresh_remote_custom_meta(state: &Arc<AppState>, lib: &Arc<Library>) {
+    let _ = fetch_remote_custom_meta(state, lib, true).await;
+}
+
 /// The iBroadcast tags that a download writes into the local file.
-fn remote_tags_for_trace(lib: &Library, track: &Value) -> Value {
+fn remote_tags_for_trace(lib: &Library, track: &Value, isrc: &str) -> Value {
     json!({
         "title": val_str(track, "title"),
         "artist": lib.track_artist(track),
@@ -1468,6 +1698,7 @@ fn remote_tags_for_trace(lib: &Library, track: &Value) -> Value {
         "genre": val_str(track, "genre"),
         "year": val_i64(track, "year"),
         "track": val_i64(track, "track"),
+        "isrc": isrc,
         "artwork_id": track_artwork_id(lib, track),
     })
 }
@@ -1976,6 +2207,7 @@ struct DownloadDone {
     mtime: f64,
     cover_fetched: bool,
     tags_written: bool,
+    remote_isrc: String,
 }
 
 fn relpath_with_extension(relpath: &str, ext: &str) -> String {
@@ -2082,6 +2314,7 @@ struct DownloadTags {
     genre: String,
     year: u32,
     track: u32,
+    isrc: String,
     cover: Option<(Vec<u8>, String)>,
 }
 
@@ -2201,6 +2434,45 @@ fn picture_mime(content_type: &str) -> MimeType {
     }
 }
 
+/// True when the file has an embedded picture. `None` means the file could not
+/// be read as audio.
+fn file_has_cover(path: &Path) -> Option<bool> {
+    let tagged = read_tagged(path)?;
+    Some(
+        tagged
+            .primary_tag()
+            .or_else(|| tagged.first_tag())
+            .map(|tag| !tag.pictures().is_empty())
+            .unwrap_or(false),
+    )
+}
+
+/// Add or replace the front cover picture only. Other tags, the audio and the
+/// rest of the tag stay unchanged.
+fn write_cover_art(path: &Path, data: &[u8], mime: &str) -> Result<()> {
+    let mut tagged = read_tagged(path).ok_or_else(|| anyhow!("file is not valid audio"))?;
+    if tagged.primary_tag().is_none() {
+        let tag_type = tagged.file_type().primary_tag_type();
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let use_primary = tagged.primary_tag().is_some();
+    let tag = if use_primary { tagged.primary_tag_mut() } else { tagged.first_tag_mut() };
+    let Some(tag) = tag else {
+        bail!("file format has no tag that can be written");
+    };
+    while !tag.pictures().is_empty() {
+        let _ = tag.remove_picture(0);
+    }
+    tag.push_picture(Picture::new_unchecked(
+        PictureType::CoverFront,
+        Some(picture_mime(mime)),
+        None,
+        data.to_vec(),
+    ));
+    tagged.save_to_path(path, WriteOptions::default()).context("write cover art")?;
+    Ok(())
+}
+
 fn write_download_tags(path: &Path, tags: &DownloadTags) -> Result<()> {
     let mut tagged = read_tagged(path).ok_or_else(|| anyhow!("file is not valid audio"))?;
     // Always write to a primary tag (for example ID3v2 on MP3), not an old
@@ -2250,6 +2522,9 @@ fn write_download_tags(path: &Path, tags: &DownloadTags) -> Result<()> {
         } else {
             tag.remove_track();
         }
+        if !tags.isrc.is_empty() {
+            tag.insert_text(ItemKey::Isrc, tags.isrc.clone());
+        }
         if let Some((data, mime)) = &tags.cover {
             while !tag.pictures().is_empty() {
                 let _ = tag.remove_picture(0);
@@ -2276,6 +2551,18 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
     }
     let lib = state.library.snapshot();
     let remote = remote_meta_for(&lib, track);
+    let track_id = val_id(track, "id");
+    let remote_isrc = match track_id.parse::<i64>().ok().filter(|id| *id > 0) {
+        Some(id) => match state.ib.get_track_userdata(id).await {
+            Ok(items) => {
+                let isrc = isrc_from_userdata(&items);
+                let _ = state.store.set_userdata_cache(&id.to_string(), &isrc, now_unix());
+                isrc
+            }
+            Err(_) => String::new(),
+        },
+        None => String::new(),
+    };
     let mut tags = DownloadTags {
         title: remote.meta.title.clone(),
         artist: remote.meta.artist.clone(),
@@ -2284,11 +2571,11 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
         genre: remote.meta.genre.clone(),
         year: remote.meta.year.max(0) as u32,
         track: remote.meta.track.max(0) as u32,
+        isrc: remote_isrc.clone(),
         cover: None,
     };
     let mut last_err: Option<anyhow::Error> = None;
     let candidate_count = candidates.len();
-    let track_id = val_id(track, "id");
     let track_title = val_str(track, "title");
     let track_artist = lib.track_artist(track);
     for (index, (q, relpath)) in candidates.into_iter().enumerate() {
@@ -2364,6 +2651,7 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
                     mtime,
                     cover_fetched,
                     tags_written,
+                    remote_isrc: remote_isrc.clone(),
                 });
             }
             Err(err) => {
@@ -2437,7 +2725,7 @@ async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, qual
 
 // -- Repair and tag sync (mapped songs sent back to iBroadcast) -------------
 
-const META_FIELDS: [&str; 7] = ["title", "artist", "album", "album_artist", "genre", "year", "track"];
+const META_FIELDS: [&str; 8] = ["title", "artist", "album", "album_artist", "genre", "year", "track", "isrc"];
 const MAX_COVER_BYTES: usize = 15 * 1024 * 1024;
 
 fn is_pull_action(action: &str) -> bool {
@@ -2453,6 +2741,7 @@ fn set_meta_field(meta: &mut TrackMeta, field: &str, value: &str) {
         "genre" => meta.genre = value.to_string(),
         "year" => meta.year = value.trim().parse::<i64>().unwrap_or(0),
         "track" => meta.track = value.trim().parse::<i64>().unwrap_or(0),
+        "isrc" => meta.isrc = value.trim().to_string(),
         _ => {}
     }
 }
@@ -2606,6 +2895,7 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
     // Only an explicit AlbumArtist tag counts here. If it fell back to the artist,
     // editing the artist tag would look like an album artist change for the whole album.
     let album_artist = tag.and_then(|t| t.get_string(&ItemKey::AlbumArtist)).map(|s| s.trim().to_string()).unwrap_or_default();
+    let isrc = tag.and_then(|t| t.get_string(&ItemKey::Isrc)).map(|s| s.trim().to_string()).unwrap_or_default();
     let meta = TrackMeta {
         title,
         artist,
@@ -2614,6 +2904,7 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
         genre: text(tag.and_then(|t| t.genre())),
         year: tag.and_then(|t| t.year()).map(|v| v as i64).unwrap_or(0),
         track: tag.and_then(|t| t.track()).map(|v| v as i64).unwrap_or(0),
+        isrc,
     };
     let mut cover_hash = String::new();
     let mut cover = None;
@@ -2667,6 +2958,7 @@ fn remote_meta_for(lib: &Library, track: &Value) -> RemoteMeta {
             genre: val_str(track, "genre").trim().to_string(),
             year: val_i64(track, "year"),
             track: val_i64(track, "track"),
+            isrc: String::new(),
         },
         album_id,
         album_year: album.map(|a| val_i64(a, "year")).unwrap_or(0),
@@ -3198,6 +3490,7 @@ async fn link_pass(
                     genre: d.genre.clone(),
                     year: d.year,
                     track: d.track_number,
+                    isrc: String::new(),
                 },
                 remote: remote_meta_for(lib, track),
                 updated_at: now_iso(),
@@ -3704,7 +3997,8 @@ async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
 /// Compare mapped local files with their last synced state and with iBroadcast.
 /// With `persist` false (preview / What-if) this changes nothing in the database.
 pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, persist: bool) -> UpdatePlan {
-    compute_update_plan_traced(state, lib, persist, false).await
+    let cached = cached_custom_meta(state);
+    compute_update_plan_custom(state, lib, persist, false, &cached).await
 }
 
 /// Same as compute_update_plan. With `trace_decisions` true it records why each
@@ -3714,6 +4008,19 @@ pub async fn compute_update_plan_traced(
     lib: &Arc<Library>,
     persist: bool,
     trace_decisions: bool,
+) -> UpdatePlan {
+    let cached = cached_custom_meta(state);
+    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached).await
+}
+
+/// `remote_custom` maps track IDs to the current remote ISRC from the cache or
+/// fresh reads. A missing key falls back to the saved baseline.
+async fn compute_update_plan_custom(
+    state: &Arc<AppState>,
+    lib: &Arc<Library>,
+    persist: bool,
+    trace_decisions: bool,
+    remote_custom: &HashMap<String, String>,
 ) -> UpdatePlan {
     let mut plan = UpdatePlan { enabled: two_way_enabled(state), ..Default::default() };
     if !plan.enabled {
@@ -3772,7 +4079,11 @@ pub async fn compute_update_plan_traced(
         let size = fs.len() as i64;
         let mtime = mtime_of(&fs);
         let ctime = crate::util::file_ctime(&fs);
-        let remote = remote_meta_for(lib, track);
+        let mut remote = remote_meta_for(lib, track);
+        remote.meta.isrc = match remote_custom.get(&row.track_id) {
+            Some(isrc) => isrc.clone(),
+            None => row.remote.meta.isrc.clone(),
+        };
         // Fast path: nothing touched the file since the last snapshot. The file
         // keeps its saved local values, but iBroadcast edits are still checked.
         let untouched = !row.audio_md5.is_empty()
@@ -4491,7 +4802,20 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
         }
         let mut unconfirmed: Vec<String> = Vec::new();
         if let Some(track) = fresh_lib.track(&t.track_id) {
-            let remote = remote_meta_for(&fresh_lib, track);
+            let mut remote = remote_meta_for(&fresh_lib, track);
+            let old_isrc = row.remote.meta.isrc.clone();
+            if let Ok(track_id) = t.track_id.parse::<i64>() {
+                match state.ib.get_track_userdata(track_id).await {
+                    Ok(items) => {
+                        let isrc = isrc_from_userdata(&items);
+                        let _ = state.store.set_userdata_cache(&t.track_id, &isrc, now_unix());
+                        remote.meta.isrc = isrc;
+                    }
+                    Err(_) => remote.meta.isrc = old_isrc,
+                }
+            } else {
+                remote.meta.isrc = old_isrc;
+            }
             for f in &t.pushed {
                 let confirmed = if f == "album_year" {
                     remote.album_year == t.local.meta.year
@@ -4681,11 +5005,25 @@ async fn finish_replacement(
     if desired.track == 0 {
         desired.track = old_remote.meta.track;
     }
+    if desired.isrc.is_empty() {
+        desired.isrc = state
+            .store
+            .get_sync_map(old_key)
+            .map(|r| r.remote.meta.isrc)
+            .unwrap_or_default();
+    }
     let new_remote = remote_meta_for(&fresh, &new_track);
     let all_fields: Vec<String> = META_FIELDS.iter().map(|f| f.to_string()).collect();
     apply_metadata_patch(state, resolver, new_id, &new_remote, &desired, &all_fields)
         .await
         .with_context(|| format!("could not set tags on uploaded track {new_id}; the next sync will try again without uploading again"))?;
+    if !desired.isrc.is_empty() {
+        push_custom_isrc(state, new_id, &desired.isrc)
+            .await
+            .with_context(|| format!("could not set ISRC custom metadata on uploaded track {new_id}; the next sync will try again without uploading again"))?;
+    } else {
+        let _ = state.store.set_userdata_cache(&new_id.to_string(), "", now_unix());
+    }
     if local.props.has_cover {
         if let Err(err) = push_artwork(state, new_id, local, artwork_cache).await {
             state.sync.log(format!("Uploaded replacement {new_id}, but could not set its cover: {err}"));
@@ -4714,7 +5052,8 @@ async fn finish_replacement(
     }
     let _ = state.library.refresh(&state.ib, true, 0).await;
     let fresh = state.library.snapshot();
-    let remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
+    let mut remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
+    remote.meta.isrc = desired.isrc.clone();
     let abs = state.cfg.music_dir.join(relpath);
     let meta_now = std::fs::metadata(&abs).ok();
     let size = meta_now.as_ref().map(|m| m.len() as i64).unwrap_or(local.size);
@@ -5059,6 +5398,13 @@ async fn finish_new_upload(
     apply_metadata_patch(state, resolver, new_id, &remote, &desired, &all_fields)
         .await
         .with_context(|| format!("could not set tags on uploaded track {new_id}; the next upload run finishes it without uploading again"))?;
+    if !desired.isrc.is_empty() {
+        push_custom_isrc(state, new_id, &desired.isrc)
+            .await
+            .with_context(|| format!("could not set ISRC custom metadata on uploaded track {new_id}; the next upload run finishes it without uploading again"))?;
+    } else {
+        let _ = state.store.set_userdata_cache(&new_id.to_string(), "", now_unix());
+    }
     let mut pushed_artwork: Option<i64> = None;
     if local.props.has_cover {
         match push_artwork(state, new_id, local, artwork_cache).await {
@@ -5071,6 +5417,7 @@ async fn finish_new_upload(
         let refreshed = state.library.snapshot();
         if let Some(t) = refreshed.track(&new_key) {
             remote = remote_meta_for(&refreshed, t);
+            remote.meta.isrc = desired.isrc.clone();
         }
     } else {
         for f in META_FIELDS {
@@ -6153,13 +6500,24 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
     let Some(track) = lib.track(&item.track_id) else {
         bail!("iBroadcast song is gone");
     };
-    let remote = remote_meta_for(lib, track);
+    let mut remote = remote_meta_for(lib, track);
     let abs = state.cfg.music_dir.join(&row.relpath);
     let task_abs = abs.clone();
     let task_rel = row.relpath.clone();
     let Some(before) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
         bail!("file is no longer readable: {}", row.relpath);
     };
+    if item.fields.iter().any(|f| f == "isrc") {
+        let track_id = item
+            .track_id
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow!("bad iBroadcast track id {}", item.track_id))?;
+        let items = state.ib.get_track_userdata(track_id).await?;
+        remote.meta.isrc = isrc_from_userdata(&items);
+        let _ = state.store.set_userdata_cache(&track_id.to_string(), &remote.meta.isrc, now_unix());
+    }
     let mut tags = DownloadTags {
         title: before.meta.title.clone(),
         artist: before.meta.artist.clone(),
@@ -6168,6 +6526,7 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
         genre: before.meta.genre.clone(),
         year: before.meta.year.max(0) as u32,
         track: before.meta.track.max(0) as u32,
+        isrc: before.meta.isrc.clone(),
         cover: None,
     };
     for f in &item.fields {
@@ -6179,6 +6538,7 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
             "genre" => tags.genre = remote.meta.genre.clone(),
             "year" => tags.year = remote_field(&remote, "year").parse::<u32>().unwrap_or(0),
             "track" => tags.track = remote.meta.track.max(0) as u32,
+            "isrc" => tags.isrc = remote.meta.isrc.clone(),
             _ => {}
         }
     }
@@ -6234,7 +6594,11 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
     Ok(())
 }
 
-async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOutcome {
+async fn apply_update_plan(
+    state: &Arc<AppState>,
+    plan: &UpdatePlan,
+    remote_custom: &HashMap<String, String>,
+) -> UpdateOutcome {
     let mut outcome = UpdateOutcome {
         counts: UpdateCounts::default(),
         stopped_for_dry: false,
@@ -6312,7 +6676,7 @@ async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOu
     // After local files were updated from iBroadcast, plan the remaining local
     // edits again so both directions can settle in the same sync.
     let push_items: Vec<UpdateItem> = if had_pull_items {
-        compute_update_plan(state, &lib, true)
+        compute_update_plan_custom(state, &lib, true, false, remote_custom)
             .await
             .items
             .into_iter()
@@ -6368,9 +6732,23 @@ async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOu
         let mut did_artwork = false;
         let mut errors: Vec<String> = Vec::new();
         if item.action == "metadata" && !item.fields.is_empty() {
-            match apply_metadata_patch(state, &mut resolver, track_id, &remote, &local.meta, &item.fields).await {
-                Ok(fields) => pushed = fields,
-                Err(err) => errors.push(format!("metadata: {err}")),
+            let standard_fields: Vec<String> = item
+                .fields
+                .iter()
+                .filter(|f| f.as_str() != "isrc")
+                .cloned()
+                .collect();
+            if !standard_fields.is_empty() {
+                match apply_metadata_patch(state, &mut resolver, track_id, &remote, &local.meta, &standard_fields).await {
+                    Ok(fields) => pushed = fields,
+                    Err(err) => errors.push(format!("metadata: {err}")),
+                }
+            }
+            if errors.is_empty() && item.fields.iter().any(|f| f == "isrc") && !local.meta.isrc.trim().is_empty() {
+                match push_custom_isrc(state, track_id, &local.meta.isrc).await {
+                    Ok(()) => pushed.push("isrc".to_string()),
+                    Err(err) => errors.push(format!("isrc: {err}")),
+                }
             }
         }
         if errors.is_empty() && (item.artwork || item.action == "artwork") {
@@ -6444,6 +6822,538 @@ async fn apply_update_plan(state: &Arc<AppState>, plan: &UpdatePlan) -> UpdateOu
     outcome
 }
 
+
+// -- Fix missing cover art on Downtify songs ---------------------------------
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct CoverFixReport {
+    /// completed, completed with errors, nothing to fix, dry-run, stopped or failed
+    pub result: String,
+    pub dry_run: bool,
+    pub stopped: bool,
+    /// Unique songs in Downtify's library.
+    pub scanned: usize,
+    /// Downtify songs linked to an iBroadcast track that is still in the library.
+    pub linked: usize,
+    /// Linked songs whose shared local file already has embedded cover art.
+    pub already_have_cover: usize,
+    /// Shared local files with no embedded cover art.
+    pub missing_cover: usize,
+    /// Missing-cover songs that can get an iBroadcast cover.
+    pub fixable: usize,
+    /// Covers written into local files in this run (0 in What-if mode).
+    pub fixed: usize,
+    pub no_ibroadcast_artwork: usize,
+    pub not_linked: usize,
+    pub ibroadcast_missing: usize,
+    pub missing_file: usize,
+    pub downtify_folder: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+    pub message: String,
+}
+
+struct CoverFixCandidate {
+    relpath: String,
+    abs: PathBuf,
+    track_id: String,
+    downtify_id: String,
+    title: String,
+    artist: String,
+    track: Value,
+    artwork_id: i64,
+}
+
+enum CoverFixOutcome {
+    Fixed { candidate: CoverFixCandidate },
+    Failed { candidate: CoverFixCandidate, error: String },
+    Stopped,
+}
+
+/// Find Downtify songs that are linked to iBroadcast and whose shared local
+/// file has no embedded cover art, then write the current iBroadcast cover
+/// into each file. Other tags and the audio stay untouched. With What-if on
+/// it only counts and lists them. Returns Err when the button cannot start
+/// (not connected, not linked, or a sync is running).
+pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport, String> {
+    if !state.ib.connected() {
+        return Err("Step 2: connect your iBroadcast account first.".to_string());
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() && crate::downtify::stored_snapshot(state).is_none() {
+        return Err("Step 3: run Scan & link before fixing cover art.".to_string());
+    }
+    let _busy = acquire_busy(state).map_err(|e| e.to_string())?;
+    state.sync.clear_stop();
+    let dry = dry_run_enabled(state);
+    state.sync.update(|s| {
+        s.running = true;
+        s.queued = false;
+        s.stopping = false;
+        s.phase = "starting".to_string();
+        s.processed = 0;
+        s.total = 0;
+        s.downloaded = 0;
+        s.skipped = 0;
+        s.failed = 0;
+        s.metadata_updated = 0;
+        s.audio_replaced = 0;
+        s.artwork_updated = 0;
+        s.local_updated = 0;
+        s.update_failed = 0;
+        s.uploaded_to_ibroadcast = 0;
+        s.upload_failed = 0;
+        s.active_downloads = 0;
+        s.last_error = None;
+        s.dry_run = dry;
+    });
+    state.sync.log(format!(
+        "Fix missing cover art started{}",
+        if dry { ", what-if dry run" } else { "" }
+    ));
+    state.trace.begin_run("fix missing covers", if dry { "what-if" } else { "manual" });
+    let mut report = CoverFixReport { dry_run: dry, ..Default::default() };
+    let outcome = fix_missing_covers_inner(state, dry, &mut report).await;
+    let (result, last_error) = match outcome {
+        Ok(()) => {
+            let result = if report.stopped {
+                "stopped"
+            } else if dry {
+                "dry-run"
+            } else if report.failed > 0 {
+                "completed with errors"
+            } else if report.fixed == 0 {
+                "nothing to fix"
+            } else {
+                "completed"
+            }
+            .to_string();
+            let last = report.errors.first().cloned();
+            (result, last)
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            state.sync.log(format!("Fix missing cover art failed: {msg}"));
+            report.errors.insert(0, msg.clone());
+            ("failed".to_string(), Some(msg))
+        }
+    };
+    report.result = result.clone();
+    report.message = if result == "failed" {
+        report.errors.first().cloned().unwrap_or_else(|| "Fix missing cover art failed".to_string())
+    } else {
+        cover_fix_message(&report, dry)
+    };
+    if !dry && report.fixable > 0 && !report.stopped {
+        state.sync.update(|s| s.processed = report.fixable);
+    }
+    state.sync.update(|s| {
+        s.running = false;
+        s.stopping = false;
+        s.phase = "idle".to_string();
+        s.last_run = Some(now_iso_ms());
+        s.last_result = Some(result.clone());
+        s.last_error = last_error.clone();
+        s.artwork_updated = report.fixed;
+    });
+    state.sync.log(format!("Fix missing cover art finished: {}", report.message));
+    state.trace.record(
+        if result == "failed" { "error" } else { "run" },
+        format!("Fix missing cover art finished: {result}"),
+        last_error.as_deref().or(Some(report.message.as_str())),
+        json!({
+            "result": result,
+            "dry_run": dry,
+            "scanned": report.scanned,
+            "linked": report.linked,
+            "already_have_cover": report.already_have_cover,
+            "missing_cover": report.missing_cover,
+            "fixable": report.fixable,
+            "fixed": report.fixed,
+            "no_ibroadcast_artwork": report.no_ibroadcast_artwork,
+            "not_linked": report.not_linked,
+            "ibroadcast_missing": report.ibroadcast_missing,
+            "missing_file": report.missing_file,
+            "downtify_folder": report.downtify_folder,
+            "failed": report.failed,
+            "stopped": report.stopped,
+            "message": report.message,
+        }),
+    );
+    state.sync.clear_stop();
+    drop(_busy);
+    if state.sync.pending.swap(false, Ordering::SeqCst) {
+        state.sync.notify.notify_one();
+    }
+    Ok(report)
+}
+
+fn cover_fix_message(r: &CoverFixReport, dry: bool) -> String {
+    let mut msg = if r.stopped {
+        format!("Stopped after fixing {} cover(s).", r.fixed)
+    } else if dry {
+        if r.missing_cover == 0 {
+            "What-if: no Downtify songs with a shared file are missing cover art.".to_string()
+        } else {
+            format!(
+                "What-if: found {} Downtify song(s) missing cover art; {} can get an iBroadcast cover.",
+                r.missing_cover, r.fixable
+            )
+        }
+    } else if r.missing_cover == 0 {
+        if r.already_have_cover > 0 {
+            format!(
+                "All {} Downtify song(s) with a shared file already have cover art.",
+                r.already_have_cover
+            )
+        } else {
+            "No Downtify songs with a shared local file are missing cover art.".to_string()
+        }
+    } else if r.fixable == 0 {
+        format!(
+            "Found {} Downtify song(s) missing cover art, but iBroadcast has no cover for them.",
+            r.missing_cover
+        )
+    } else {
+        format!(
+            "Fixed cover art on {} of {} Downtify song(s) that were missing it.",
+            r.fixed, r.missing_cover
+        )
+    };
+    if r.failed > 0 {
+        msg.push_str(&format!(" {} failed.", r.failed));
+    }
+    if !dry && r.no_ibroadcast_artwork > 0 {
+        msg.push_str(&format!(" {} have no cover in iBroadcast.", r.no_ibroadcast_artwork));
+    }
+    if r.downtify_folder > 0 {
+        msg.push_str(&format!(
+            " {} file(s) are in Downtify's slskd/ext folder and cannot be edited.",
+            r.downtify_folder
+        ));
+    }
+    if r.missing_file > 0 {
+        msg.push_str(&format!(
+            " {} linked file(s) are missing from the shared folder.",
+            r.missing_file
+        ));
+    }
+    if r.not_linked > 0 {
+        msg.push_str(&format!(" {} Downtify song(s) are not linked to iBroadcast.", r.not_linked));
+    }
+    if r.ibroadcast_missing > 0 {
+        msg.push_str(&format!(" {} linked iBroadcast song(s) are gone.", r.ibroadcast_missing));
+    }
+    msg
+}
+
+async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut CoverFixReport) -> Result<()> {
+    state.sync.update(|s| s.phase = "refreshing library".to_string());
+    state
+        .library
+        .refresh(&state.ib, true, state.cfg.library_ttl_seconds)
+        .await
+        .context("Could not refresh the iBroadcast library")?;
+    let lib = state.library.snapshot();
+    let snap = if crate::downtify::is_connected(state) {
+        match crate::downtify::refresh_snapshot(state).await {
+            Ok(snap) => snap,
+            Err(err) => match crate::downtify::stored_snapshot(state) {
+                Some(snap) => {
+                    state.sync.log(format!(
+                        "Could not refresh the Downtify library ({err}); using the last saved Downtify library"
+                    ));
+                    snap
+                }
+                None => bail!("Could not read the Downtify library: {err}"),
+            },
+        }
+    } else if let Some(snap) = crate::downtify::stored_snapshot(state) {
+        snap
+    } else {
+        bail!("No Downtify library has been read yet. Connect Downtify and run Scan & link first.");
+    };
+    state.sync.update(|s| s.phase = "scanning local files".to_string());
+    let checks: Vec<CoverFixCandidate> = {
+        let map = state.store.all_sync_map();
+        let mut by_dwn: HashMap<&str, &SyncMapRow> = HashMap::new();
+        let mut by_rel: HashMap<String, &SyncMapRow> = HashMap::new();
+        for row in map.values() {
+            if !row.downtify_id.is_empty() {
+                by_dwn.entry(row.downtify_id.as_str()).or_insert(row);
+            }
+            if !row.relpath.is_empty() {
+                by_rel.entry(crate::downtify::normalize_rel(&row.relpath)).or_insert(row);
+            }
+        }
+        let mut checks = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for d in &snap.tracks {
+            if d.id.is_empty() || !seen.insert(d.id.as_str()) {
+                continue;
+            }
+            report.scanned += 1;
+            let d_file = crate::downtify::normalize_rel(&d.file);
+            let Some(row) = by_dwn.get(d.id.as_str()).copied().or_else(|| by_rel.get(&d_file).copied()) else {
+                report.not_linked += 1;
+                continue;
+            };
+            let Some(track) = lib.track(&row.track_id).filter(|t| Library::is_playable(t)) else {
+                report.ibroadcast_missing += 1;
+                continue;
+            };
+            report.linked += 1;
+            let relpath = if !row.relpath.is_empty() { row.relpath.clone() } else { d_file.clone() };
+            let abs = state.cfg.music_dir.join(&relpath);
+            if !abs.is_file() {
+                if crate::downtify::is_outside_shared_folder(&relpath) || crate::downtify::is_outside_shared_folder(&d_file) {
+                    report.downtify_folder += 1;
+                } else {
+                    report.missing_file += 1;
+                }
+                continue;
+            }
+            let title = if !d.title.is_empty() { d.title.clone() } else { val_str(track, "title") };
+            let artist = if !d.artist.is_empty() { d.artist.clone() } else { lib.track_artist(track) };
+            checks.push(CoverFixCandidate {
+                relpath,
+                abs,
+                track_id: row.track_id.clone(),
+                downtify_id: d.id.clone(),
+                title,
+                artist,
+                track: track.clone(),
+                artwork_id: track_artwork_id(&lib, track),
+            });
+        }
+        checks
+    };
+    let state_scan = state.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        let mut already = 0usize;
+        let mut missing = 0usize;
+        let mut no_art = 0usize;
+        let mut failed = 0usize;
+        let mut candidates = Vec::new();
+        let mut errors = Vec::new();
+        let mut stopped = false;
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for c in checks {
+            if state_scan.sync.stop_requested() {
+                stopped = true;
+                break;
+            }
+            let normalized = crate::downtify::normalize_rel(&c.relpath);
+            if !seen_paths.insert(normalized) {
+                continue;
+            }
+            match file_has_cover(&c.abs) {
+                Some(true) => already += 1,
+                Some(false) => {
+                    missing += 1;
+                    if c.artwork_id <= 0 {
+                        no_art += 1;
+                    } else {
+                        candidates.push(c);
+                    }
+                }
+                None => {
+                    failed += 1;
+                    errors.push(format!("Could not read tags of {} ({})", c.title, c.relpath));
+                }
+            }
+        }
+        (already, missing, no_art, failed, candidates, errors, stopped)
+    })
+    .await
+    .map_err(|err| anyhow!("cover scan stopped: {err}"))?;
+    let (already, missing, no_art, failed, candidates, errors, stopped) = scan;
+    report.already_have_cover = already;
+    report.missing_cover = missing;
+    report.no_ibroadcast_artwork = no_art;
+    report.failed += failed;
+    report.errors.extend(errors);
+    report.fixable = candidates.len();
+    if stopped || state.sync.stop_requested() {
+        report.stopped = true;
+        return Ok(());
+    }
+    if dry {
+        for c in candidates.iter().take(25) {
+            state.sync.log(format!(
+                "Would add iBroadcast cover to: {} - {} ({})",
+                c.artist, c.title, c.relpath
+            ));
+        }
+        if candidates.len() > 25 {
+            state.sync.log(format!("... and {} more missing cover(s)", candidates.len() - 25));
+        }
+        return Ok(());
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    if dry_run_enabled(state) {
+        report.stopped = true;
+        return Ok(());
+    }
+    state.sync.update(|s| {
+        s.total = candidates.len();
+        s.processed = 0;
+        s.artwork_updated = 0;
+        s.phase = "fixing missing covers".to_string();
+    });
+    let results = stream::iter(candidates.into_iter().map(|cand| {
+        let state = state.clone();
+        let lib = lib.clone();
+        async move {
+            let outcome = if state.sync.stop_requested() || dry_run_enabled(&state) {
+                CoverFixOutcome::Stopped
+            } else {
+                match fetch_cover_with_retries(&state, &lib, &cand.track).await {
+                    Err(err) => CoverFixOutcome::Failed {
+                        candidate: cand,
+                        error: format!("could not fetch cover: {}", err.message),
+                    },
+                    Ok((data, mime)) => {
+                        let hash = cover_fingerprint(&mime, &data);
+                        let abs = cand.abs.clone();
+                        let write = tokio::task::spawn_blocking(move || write_cover_art(&abs, &data, &mime)).await;
+                        let write = match write {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(err)) => Err(format!("could not write cover: {err}")),
+                            Err(err) => Err(format!("cover writer stopped: {err}")),
+                        };
+                        match write {
+                            Err(error) => CoverFixOutcome::Failed { candidate: cand, error },
+                            Ok(()) => {
+                                let saved = match state.store.get_sync_map(&cand.track_id) {
+                                    Some(mut row) => {
+                                        row.props.has_cover = true;
+                                        row.props.cover_hash = hash;
+                                        row.remote.artwork_id = cand.artwork_id;
+                                        row.remote.artwork_pending = false;
+                                        if row.downtify_id.is_empty() {
+                                            row.downtify_id = cand.downtify_id.clone();
+                                        }
+                                        row.updated_at = now_iso();
+                                        let mut saved = state.store.set_sync_map(&row);
+                                        if saved.is_err() {
+                                            saved = state.store.set_sync_map(&row);
+                                        }
+                                        saved.map_err(|err| {
+                                            format!("cover was written, but the map could not be saved: {err}")
+                                        })
+                                    }
+                                    None => Err("cover was written, but the map entry is gone".to_string()),
+                                };
+                                match saved {
+                                    Ok(()) => CoverFixOutcome::Fixed { candidate: cand },
+                                    Err(error) => CoverFixOutcome::Failed { candidate: cand, error },
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            match &outcome {
+                CoverFixOutcome::Fixed { candidate } => {
+                    state.sync.log(format!(
+                        "Added iBroadcast cover to: {} - {} ({})",
+                        candidate.artist, candidate.title, candidate.relpath
+                    ));
+                    state.trace.record(
+                        "apply",
+                        format!(
+                            "Added iBroadcast cover to \"{} - {}\"",
+                            candidate.artist, candidate.title
+                        ),
+                        Some("The local file had no embedded cover art; the current iBroadcast cover was written into it without changing audio or other tags."),
+                        json!({
+                            "track_id": candidate.track_id,
+                            "downtify_id": candidate.downtify_id,
+                            "relpath": candidate.relpath,
+                            "artwork_id": candidate.artwork_id,
+                            "direction": "from_ibroadcast",
+                        }),
+                    );
+                    state.sync.update(|s| {
+                        s.processed += 1;
+                        s.artwork_updated += 1;
+                    });
+                }
+                CoverFixOutcome::Failed { candidate, error } => {
+                    state.sync.log(format!(
+                        "Cover repair failed for: {} - {} ({}) - {error}",
+                        candidate.artist, candidate.title, candidate.relpath
+                    ));
+                    state.sync.update(|s| s.processed += 1);
+                }
+                CoverFixOutcome::Stopped => {}
+            }
+            outcome
+        }
+    }))
+    .buffer_unordered(4)
+    .collect::<Vec<_>>()
+    .await;
+    for outcome in results {
+        match outcome {
+            CoverFixOutcome::Fixed { .. } => report.fixed += 1,
+            CoverFixOutcome::Failed { candidate, error } => {
+                report.failed += 1;
+                report.errors.push(format!("{} - {}: {error}", candidate.artist, candidate.title));
+            }
+            CoverFixOutcome::Stopped => report.stopped = true,
+        }
+    }
+    if state.sync.stop_requested() {
+        report.stopped = true;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod custom_meta_tests {
+    use super::{isrc_from_userdata, userdata_with_isrc};
+    use serde_json::json;
+
+    #[test]
+    fn isrc_custom_field_matches_any_name_case() {
+        let items = vec![
+            json!({"type": "lyrics", "value": "words"}),
+            json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+            json!({"type": "custom", "name": "isrc", "value": " USRC17607839 "}),
+        ];
+        assert_eq!(isrc_from_userdata(&items), "USRC17607839");
+    }
+
+    #[test]
+    fn update_keeps_lyrics_and_other_custom_fields() {
+        let items = vec![
+            json!({"id": 12, "sort": 1, "type": "lyrics", "name": "Lyrics", "value": "line one"}),
+            json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+            json!({"type": "custom", "name": "isrc", "value": "OLD"}),
+        ];
+        let updated = userdata_with_isrc(&items, "NEW123456789");
+        assert_eq!(
+            updated,
+            vec![
+                json!({"type": "lyrics", "value": "line one"}),
+                json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+                json!({"type": "custom", "name": "isrc", "value": "NEW123456789"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_adds_isrc_when_missing_and_ignores_blank() {
+        let items = vec![json!({"type": "lyrics", "value": "line one"})];
+        let added = userdata_with_isrc(&items, "USRC17607839");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[1], json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"}));
+        assert_eq!(userdata_with_isrc(&items, " "), items);
+    }
+}
 
 #[cfg(test)]
 mod upload_confirm_tests {

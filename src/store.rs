@@ -57,6 +57,9 @@ pub struct TrackMeta {
     pub year: i64,
     #[serde(default)]
     pub track: i64,
+    /// Local ISRC tag or the iBroadcast custom metadata field named ISRC.
+    #[serde(default)]
+    pub isrc: String,
 }
 
 impl TrackMeta {
@@ -69,6 +72,7 @@ impl TrackMeta {
             "genre" => self.genre.clone(),
             "year" => if self.year > 0 { self.year.to_string() } else { String::new() },
             "track" => if self.track > 0 { self.track.to_string() } else { String::new() },
+            "isrc" => self.isrc.clone(),
             _ => String::new(),
         }
     }
@@ -126,6 +130,12 @@ impl Default for RemoteMeta {
             artwork_pending: false,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct UserdataCacheRow {
+    pub isrc: String,
+    pub checked_at: i64,
 }
 
 /// One mapped song: iBroadcast track id <-> local file in the shared folder.
@@ -203,6 +213,11 @@ impl Store {
                 old_id TEXT PRIMARY KEY,
                 new_id TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS track_userdata_cache (
+                track_id TEXT PRIMARY KEY,
+                isrc TEXT NOT NULL DEFAULT '',
+                checked_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mirror_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -467,6 +482,52 @@ impl Store {
             }
         }
         out
+    }
+
+    pub fn all_userdata_cache(&self) -> HashMap<String, UserdataCacheRow> {
+        let mut out = HashMap::new();
+        let db = self.db();
+        if let Ok(mut stmt) = db.prepare("SELECT track_id, isrc, checked_at FROM track_userdata_cache") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    UserdataCacheRow { isrc: r.get(1)?, checked_at: r.get(2)? },
+                ))
+            }) {
+                for (track_id, row) in rows.flatten() {
+                    out.insert(track_id, row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_userdata_cache_many(&self, rows: &[(String, String, i64)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO track_userdata_cache(track_id, isrc, checked_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(track_id) DO UPDATE SET isrc = excluded.isrc, checked_at = excluded.checked_at",
+            )?;
+            for (track_id, isrc, checked_at) in rows {
+                stmt.execute(params![track_id, isrc, checked_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_userdata_cache(&self, track_id: &str, isrc: &str, checked_at: i64) -> Result<()> {
+        self.set_userdata_cache_many(&[(track_id.to_string(), isrc.to_string(), checked_at)])
+    }
+
+    pub fn clear_userdata_cache(&self) -> Result<()> {
+        self.db().execute("DELETE FROM track_userdata_cache", [])?;
+        Ok(())
     }
 
     pub fn get_sync_map(&self, track_id: &str) -> Option<SyncMapRow> {

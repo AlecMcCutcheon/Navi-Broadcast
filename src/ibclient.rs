@@ -630,6 +630,35 @@ impl IBClient {
         Ok(())
     }
 
+    /// Read a track's custom metadata and lyrics from iBroadcast. The library
+    /// list does not include these fields; they need one request per track.
+    pub async fn get_track_userdata(&self, track_id: i64) -> Result<Vec<Value>> {
+        let data = self.api_mode("gettrackuserdata", json!({"track_id": track_id})).await?;
+        if data.get("result") == Some(&Value::Bool(false)) {
+            let message = data
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request refused");
+            bail!("iBroadcast gettrackuserdata failed: {message}");
+        }
+        Ok(data
+            .get("userdata")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Replace a track's custom metadata and lyrics list. Callers pass the full
+    /// list so existing entries that were not edited stay in place.
+    pub async fn update_track_userdata(&self, track_id: i64, userdata: &[Value]) -> Result<()> {
+        self.api_mode(
+            "update_track",
+            json!({"tracks": [{"file_id": track_id, "userdata": userdata}]}),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn create_artist(&self, name: &str) -> Result<i64> {
         let data = self.api_mode("create_artist", json!({"name": name})).await?;
         data.get("artist_id")

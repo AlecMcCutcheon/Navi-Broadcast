@@ -74,6 +74,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/library/scan-link", post(api_library_scan_link))
         .route("/api/library/recheck", post(api_library_recheck))
         .route("/api/library/upload-missing", post(api_library_upload_missing))
+        .route("/api/library/fix-covers", post(api_library_fix_covers))
         .route("/api/library/status", get(api_library_status))
         .route("/api/sync/now", post(api_sync_now))
         .route("/api/sync/next", post(api_sync_next))
@@ -539,6 +540,7 @@ async fn api_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     state.ib.disconnect();
     state.library.clear();
     state.store.clear_track_aliases();
+    let _ = state.store.clear_userdata_cache();
     crate::setup::invalidate_connection(&state, true);
     let _ = state.store.delete_setting("preview_playlists");
     state.log("iBroadcast account disconnected");
@@ -601,6 +603,25 @@ async fn api_library_status(State(state): State<Arc<AppState>>, headers: HeaderM
 async fn api_library_upload_missing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     match sync::upload_missing_to_ibroadcast(&state).await {
+        Ok(report) => {
+            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+            Ok(Json(json!({
+                "ok": ok,
+                "report": report,
+                "status": crate::setup::library_status(&state),
+                "setup": crate::setup::setup_info(&state)
+            })))
+        }
+        Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
+    }
+}
+
+/// Add the iBroadcast cover to Downtify songs in the shared folder that have
+/// no cover art. Works on Downtify songs that are already linked; with What-if
+/// on it only counts them. Refused while another sync-like job runs.
+async fn api_library_fix_covers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    match sync::fix_missing_covers(&state).await {
         Ok(report) => {
             let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
             Ok(Json(json!({
@@ -823,7 +844,11 @@ async fn api_preview(
     let force_refresh = matches!(query.get("refresh").map(String::as_str), Some("1") | Some("true") | Some("yes"));
     let lib = if force_refresh && state.ib.connected() {
         let _ = state.library.refresh(&state.ib, true, 0).await;
-        state.library.snapshot()
+        let lib = state.library.snapshot();
+        if crate::sync::two_way_enabled(&state) {
+            crate::sync::refresh_remote_custom_meta(&state, &lib).await;
+        }
+        lib
     } else {
         state.current_library().await
     };

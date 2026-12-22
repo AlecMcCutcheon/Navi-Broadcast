@@ -23,6 +23,7 @@
     downBusy: false,
     nextBusy: false,
     uploadBusy: false,
+    fixCoversBusy: false,
     autoBusy: false,
     traceEvents: [],
     traceLastId: 0,
@@ -545,6 +546,14 @@
     $("recheck-btn").title = linked ? "" : "Run Scan & link first.";
     const uploadRunning = !!(data && data.sync && data.sync.running);
     const uploadDry = !!(data && data.sync && data.sync.dry_run);
+    $("fix-covers-btn").disabled = !linked || state.fixCoversBusy || uploadRunning;
+    $("fix-covers-btn").title = !linked
+      ? "Finish checklist steps 1 to 3 first."
+      : (uploadRunning
+        ? "Wait for the current sync to finish."
+        : (uploadDry
+          ? "What-if is on: this only counts songs missing cover art."
+          : "Find Downtify songs with no cover art and add the iBroadcast cover."));
     $("upload-missing-btn").disabled = !linked || state.uploadBusy || uploadRunning;
     $("upload-missing-btn").title = !linked
       ? "Finish checklist steps 1 to 3 first."
@@ -1305,6 +1314,27 @@
       $("upload-missing-msg").textContent = err.message;
     } finally {
       state.uploadBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
+    }
+  });
+
+  $("fix-covers-btn").addEventListener("click", async () => {
+    if (state.fixCoversBusy) return;
+    state.fixCoversBusy = true;
+    $("fix-covers-btn").disabled = true;
+    $("fix-covers-msg").textContent = "Scanning Downtify songs and fixing missing cover art…";
+    try {
+      const data = await api("/api/library/fix-covers", { method: "POST" });
+      const r = data.report || {};
+      let msg = r.message || r.result || "Done.";
+      if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
+      $("fix-covers-msg").textContent = msg;
+    } catch (err) {
+      $("fix-covers-msg").textContent = err.message;
+    } finally {
+      state.fixCoversBusy = false;
       await refreshStatus().catch(() => {});
       await refreshPreview().catch(() => {});
       await refreshLibrary().catch(() => {});
