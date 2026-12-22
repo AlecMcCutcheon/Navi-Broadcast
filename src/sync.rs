@@ -545,6 +545,11 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             "moved": applied.moved,
         }),
     );
+    if !dry {
+        if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib).await {
+            state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
+        }
+    }
     if state.sync.stop_requested() {
         state.sync.log("Sync stopped by user before planning downloads");
         return Ok(("stopped".to_string(), None));
@@ -1004,9 +1009,9 @@ async fn prepare_download(
             done.relpath
         ),
     };
-    if !done.cover_fetched {
-        // The download kept the old or no cover: repair/tag sync fetches the
-        // current iBroadcast cover into the file on the next check.
+    if row.remote.artwork_id > 0 && (!done.cover_fetched || !done.tags_written || !row.props.has_cover) {
+        // The download kept the old or no cover, or the tag writer failed:
+        // repair/tag sync fetches the current iBroadcast cover on the next check.
         row.remote.artwork_pending = true;
     }
     row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
@@ -1027,7 +1032,9 @@ async fn prepare_download(
     state.trace.record(
         "download",
         format!("Downloaded \"{artist} - {title}\" ({}) -> {}", done.quality, done.relpath),
-        Some(if done.cover_fetched {
+        Some(if !done.tags_written {
+            "The downloaded file could not be rewritten with the current iBroadcast tags and cover; the next sync tries to fill in the cover."
+        } else if done.cover_fetched {
             "iBroadcast tags and cover were written into the downloaded file."
         } else {
             "iBroadcast tags were written, but the cover could not be fetched; the file keeps its old cover and the next sync fills it in."
@@ -1250,6 +1257,9 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
         state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", applied.moved));
     }
     link_pass(state, &lib, &dwn_snapshot, true, true).await;
+    if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib).await {
+        state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
+    }
     let plan = compute_plan_traced(state, &lib).await;
     if state.sync.stop_requested() {
         state.sync.log("Sync next song stopped by user while planning");
@@ -1607,6 +1617,150 @@ fn cleanup_part_files(music_dir: &Path) -> usize {
     removed
 }
 
+/// Older downloads took the file name from iBroadcast's MIME type. Some songs
+/// are FLAC audio marked "audio/mpeg", so they were saved as ".mp3". Downtify
+/// and other scanners then ignore their tags and cover. Rename downloaded
+/// files whose extension does not match the real audio format.
+async fn repair_downloaded_extensions(state: &Arc<AppState>) -> Result<Vec<(String, String)>> {
+    let downloads = state.store.all_downloads();
+    let mut map = state.store.all_sync_map();
+    let mut track_ids: Vec<String> = downloads.keys().cloned().collect();
+    track_ids.sort();
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for track_id in track_ids {
+        let Some(dl) = downloads.get(&track_id) else { continue };
+        // Files Navi-Broadcast did not download are left where the user put them.
+        if dl.quality == "existing" || dl.quality == "downtify" {
+            continue;
+        }
+        let Some(row) = map.get_mut(&track_id) else { continue };
+        let ext = Path::new(&row.relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !row.props.format.is_empty() && extension_matches_format(&row.props.format, ext) {
+            continue;
+        }
+        let old_abs = state.cfg.music_dir.join(&row.relpath);
+        if !old_abs.is_file() {
+            continue;
+        }
+        let check = old_abs.clone();
+        let actual = tokio::task::spawn_blocking(move || {
+            read_tagged(&check).map(|tagged| format!("{:?}", tagged.file_type()))
+        })
+        .await
+        .unwrap_or(None);
+        let Some(format) = actual else { continue };
+        if extension_matches_format(&format, ext) {
+            continue;
+        }
+        let Some(want) = canonical_extension_for_format(&format) else { continue };
+        let old_rel = row.relpath.clone();
+        let new_rel = free_download_relpath(state, &relpath_with_extension(&old_rel, want), &track_id);
+        let new_abs = state.cfg.music_dir.join(&new_rel);
+        if let Some(parent) = new_abs.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        match tokio::fs::rename(&old_abs, &new_abs).await {
+            Ok(()) => {
+                let meta = std::fs::metadata(&new_abs).ok();
+                let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(dl.size);
+                let mtime = meta.as_ref().map(mtime_of).unwrap_or(dl.mtime);
+                let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
+                row.relpath = new_rel.clone();
+                row.file_size = size;
+                row.file_mtime = mtime;
+                row.file_ctime = ctime;
+                row.updated_at = now_iso();
+                if let Err(err) = state.store.set_sync_map(row) {
+                    // Keep the file and the saved map in step if the database write fails.
+                    let _ = tokio::fs::rename(&new_abs, &old_abs).await;
+                    state.sync.log(format!(
+                        "Could not save the map after renaming {old_rel}; the old name was kept: {err}"
+                    ));
+                    continue;
+                }
+                let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
+                state.sync.log(format!(
+                    "Renamed downloaded file to match its audio format: {old_rel} -> {new_rel}"
+                ));
+                renamed.push((old_rel, new_rel));
+            }
+            Err(err) => state.sync.log(format!("Could not rename downloaded file {old_rel}: {err}")),
+        }
+    }
+    Ok(renamed)
+}
+
+/// Repair wrong download extensions, ask Downtify to rescan until the renamed
+/// files are listed, then relink the map to the new path or Downtify track ID.
+async fn repair_extensions_and_refresh(
+    state: &Arc<AppState>,
+    dwn_snapshot: &mut DwnSnapshot,
+    lib: &Arc<Library>,
+) -> Result<usize> {
+    let renamed = repair_downloaded_extensions(state).await?;
+    if renamed.is_empty() {
+        return Ok(0);
+    }
+    state.sync.log(format!("Fixed extensions on {} downloaded file(s)", renamed.len()));
+    let attempts = state.cfg.downtify_confirm_attempts.max(1);
+    let delay_ms = state.cfg.downtify_confirm_delay_ms;
+    let mut complete = false;
+    let mut last_err: Option<String> = None;
+    for attempt in 1..=attempts {
+        if state.sync.stop_requested() {
+            break;
+        }
+        match crate::downtify::poll_library_changes(state, dwn_snapshot.cursor).await {
+            Ok(change) => {
+                crate::downtify::apply_library_changes(dwn_snapshot, change);
+                complete = renamed.iter().all(|(_, new_rel)| {
+                    crate::downtify::track_id_for_file(dwn_snapshot, new_rel).is_some()
+                });
+                if complete {
+                    break;
+                }
+            }
+            Err(err) => last_err = Some(err.to_string()),
+        }
+        if attempt < attempts && delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    if !complete {
+        if let Some(err) = last_err {
+            state.sync.log(format!("Downtify rescan after renaming files failed: {err}"));
+        } else {
+            state.sync.log(format!(
+                "Downtify did not yet list every renamed file after {attempts} scan(s); the next scan links them"
+            ));
+        }
+    }
+    let _ = crate::downtify::save_snapshot(state, dwn_snapshot);
+    // Point each repaired map row at the Downtify track for its new path. This
+    // also works when Downtify keeps the old missing track in its library.
+    let mut map = state.store.all_sync_map();
+    for (_, new_rel) in &renamed {
+        let Some(new_id) = crate::downtify::track_id_for_file(dwn_snapshot, new_rel) else { continue };
+        let wanted = crate::downtify::normalize_rel(new_rel);
+        if let Some(row) = map
+            .values_mut()
+            .find(|r| crate::downtify::normalize_rel(&r.relpath) == wanted)
+        {
+            if row.downtify_id != new_id {
+                row.downtify_id = new_id;
+                row.updated_at = now_iso();
+                let _ = state.store.set_sync_map(row);
+            }
+        }
+    }
+    let after = apply_downtify_map(state, dwn_snapshot);
+    if after.moved > 0 {
+        state.sync.log(format!("Followed {} renamed Downtify file(s)", after.moved));
+    }
+    link_pass(state, lib, dwn_snapshot, true, true).await;
+    Ok(renamed.len())
+}
+
 fn unique_target(target: &str, track_id: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(target) {
         return target.to_string();
@@ -1821,6 +1975,74 @@ struct DownloadDone {
     size: u64,
     mtime: f64,
     cover_fetched: bool,
+    tags_written: bool,
+}
+
+fn relpath_with_extension(relpath: &str, ext: &str) -> String {
+    let path = Path::new(relpath);
+    let parent = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let name = format!("{stem}.{ext}");
+    if parent.is_empty() || parent == "." {
+        name
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn canonical_extension_for_format(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "Flac" => "flac",
+        "Mpeg" => "mp3",
+        "Mp4" => "m4a",
+        "Vorbis" => "ogg",
+        "Opus" => "opus",
+        "Wav" => "wav",
+        "Aiff" => "aiff",
+        "Aac" => "aac",
+        "Ape" => "ape",
+        "WavPack" => "wv",
+        "Mpc" => "mpc",
+        "Speex" => "spx",
+        _ => return None,
+    })
+}
+
+fn extension_matches_format(format: &str, ext: &str) -> bool {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    match format {
+        "Flac" => ext == "flac",
+        "Mpeg" => matches!(ext.as_str(), "mp3" | "mp2" | "mp1"),
+        "Mp4" => matches!(ext.as_str(), "m4a" | "mp4" | "m4b" | "m4p" | "m4r" | "3gp"),
+        "Vorbis" => ext == "ogg",
+        "Opus" => ext == "opus",
+        "Wav" => matches!(ext.as_str(), "wav" | "wave"),
+        "Aiff" => matches!(ext.as_str(), "aiff" | "aif" | "afc" | "aifc"),
+        "Aac" => ext == "aac",
+        "Ape" => ext == "ape",
+        "WavPack" => ext == "wv",
+        "Mpc" => ext == "mpc",
+        "Speex" => ext == "spx",
+        _ => true,
+    }
+}
+
+/// Avoid overwriting another song when the correct extension makes a new path.
+fn free_download_relpath(state: &AppState, relpath: &str, track_id: &str) -> String {
+    if !state.cfg.music_dir.join(relpath).exists() {
+        return relpath.to_string();
+    }
+    let mut taken: HashSet<String> = HashSet::new();
+    taken.insert(relpath.to_string());
+    for n in 1..=1000 {
+        let suffix = if n == 1 { track_id.to_string() } else { format!("{track_id}-{n}") };
+        let candidate = unique_target(relpath, &suffix, &taken);
+        if !state.cfg.music_dir.join(&candidate).exists() {
+            return candidate;
+        }
+        taken.insert(candidate);
+    }
+    relpath.to_string()
 }
 
 fn swap_to_mp3(target: &str) -> String {
@@ -1881,17 +2103,26 @@ fn track_artwork_id(lib: &Library, track: &Value) -> i64 {
     }
 }
 
-/// Fetch the current iBroadcast cover without log lines. Used to compare an
-/// older map row that has no saved iBroadcast artwork ID yet.
-async fn fetch_remote_cover(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
+struct CoverFetchError {
+    message: String,
+    retryable: bool,
+}
+
+async fn fetch_cover_once(state: &Arc<AppState>, lib: &Library, track: &Value) -> Result<(Vec<u8>, String), CoverFetchError> {
     let artwork_id = track_artwork_id(lib, track);
     if artwork_id <= 0 {
-        return None;
+        return Err(CoverFetchError { message: "iBroadcast has no artwork for this track".to_string(), retryable: false });
     }
     let url = state.ib.artwork_url(artwork_id, 1000);
-    let resp = state.http.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let resp = state.http.get(&url).send().await.map_err(|err| CoverFetchError {
+        message: format!("could not fetch cover: {err}"),
+        retryable: true,
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let retryable = code == 408 || code == 425 || code == 429 || status.is_server_error();
+        return Err(CoverFetchError { message: format!("cover returned HTTP {status}"), retryable });
     }
     let mime = resp
         .headers()
@@ -1899,53 +2130,57 @@ async fn fetch_remote_cover(state: &Arc<AppState>, lib: &Library, track: &Value)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("image/jpeg")
         .to_string();
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
-        return None;
+    let bytes = resp.bytes().await.map_err(|err| CoverFetchError {
+        message: format!("could not read cover: {err}"),
+        retryable: true,
+    })?;
+    if bytes.is_empty() {
+        return Err(CoverFetchError { message: "cover was empty".to_string(), retryable: true });
     }
-    Some((bytes.to_vec(), mime))
+    if bytes.len() > MAX_COVER_BYTES {
+        return Err(CoverFetchError { message: "cover is larger than 15 MB".to_string(), retryable: false });
+    }
+    Ok((bytes.to_vec(), mime))
+}
+
+/// Artwork servers occasionally fail one request in a large sync. Retry
+/// transient errors so a cover is not left for the next sync.
+async fn fetch_cover_with_retries(state: &Arc<AppState>, lib: &Library, track: &Value) -> Result<(Vec<u8>, String), CoverFetchError> {
+    const ATTEMPTS: usize = 3;
+    let mut last = CoverFetchError { message: "cover fetch failed".to_string(), retryable: true };
+    for attempt in 0..ATTEMPTS {
+        match fetch_cover_once(state, lib, track).await {
+            Ok(cover) => return Ok(cover),
+            Err(err) => {
+                last = err;
+                if !last.retryable || attempt + 1 == ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Fetch the current iBroadcast cover without log lines. Used to compare an
+/// older map row that has no saved iBroadcast artwork ID yet.
+async fn fetch_remote_cover(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
+    fetch_cover_with_retries(state, lib, track).await.ok()
 }
 
 async fn fetch_cover_art(state: &Arc<AppState>, lib: &Library, track: &Value) -> Option<(Vec<u8>, String)> {
-    let artwork_id = track_artwork_id(lib, track);
-    if artwork_id <= 0 {
+    if track_artwork_id(lib, track) <= 0 {
         return None;
     }
     let label = format!("{} - {}", lib.track_artist(track), val_str(track, "title"));
-    let url = state.ib.artwork_url(artwork_id, 1000);
-    match state.http.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let mime = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
-            match resp.bytes().await {
-                Ok(bytes) if bytes.is_empty() => {
-                    state.sync.log(format!("Downloaded metadata: cover for {label} was empty; original cover kept"));
-                    None
-                }
-                Ok(bytes) if bytes.len() > MAX_COVER_BYTES => {
-                    state.sync.log(format!("Downloaded metadata: cover for {label} is larger than 15 MB; original cover kept"));
-                    None
-                }
-                Ok(bytes) => Some((bytes.to_vec(), mime)),
-                Err(err) => {
-                    state.sync.log(format!("Downloaded metadata: could not read cover for {label}: {err}; original cover kept"));
-                    None
-                }
-            }
-        }
-        Ok(resp) => {
-            state.sync.log(format!(
-                "Downloaded metadata: cover for {label} returned HTTP {}; original cover kept",
-                resp.status()
-            ));
-            None
-        }
+    match fetch_cover_with_retries(state, lib, track).await {
+        Ok(cover) => Some(cover),
         Err(err) => {
-            state.sync.log(format!("Downloaded metadata: could not fetch cover for {label}: {err}; original cover kept"));
+            state.sync.log(format!(
+                "Downloaded metadata: cover for {label} could not be fetched ({}); original cover kept",
+                err.message
+            ));
             None
         }
     }
@@ -2059,33 +2294,77 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
     for (index, (q, relpath)) in candidates.into_iter().enumerate() {
         let abs = state.cfg.music_dir.join(&relpath);
         match download_attempt(state, track, &abs, q).await {
-            Ok(_) => {
+            Ok((_, format)) => {
+                let mut final_rel = relpath.clone();
+                let mut final_abs = abs.clone();
+                let current_ext = Path::new(&relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !extension_matches_format(&format, current_ext) {
+                    if let Some(want) = canonical_extension_for_format(&format) {
+                        let wanted_rel = free_download_relpath(
+                            state,
+                            &relpath_with_extension(&relpath, want),
+                            &track_id,
+                        );
+                        let wanted_abs = state.cfg.music_dir.join(&wanted_rel);
+                        if let Some(parent) = wanted_abs.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        match tokio::fs::rename(&abs, &wanted_abs).await {
+                            Ok(()) => {
+                                state.sync.log(format!(
+                                    "Downloaded metadata: saved {relpath} as {wanted_rel} because its audio format is {format}"
+                                ));
+                                final_rel = wanted_rel;
+                                final_abs = wanted_abs;
+                            }
+                            Err(err) => state.sync.log(format!(
+                                "Warning: downloaded {relpath} but could not give it the .{want} name: {err}"
+                            )),
+                        }
+                    }
+                }
                 tags.cover = fetch_cover_art(state, &lib, track).await;
                 let cover_fetched = tags.cover.is_some();
-                let abs_clone = abs.clone();
+                let abs_clone = final_abs.clone();
                 let tags_for_write = tags.clone();
-                let rel_for_log = relpath.clone();
+                let rel_for_log = final_rel.clone();
                 let cover_note = if tags.cover.is_some() {
                     "and cover"
                 } else {
                     "(no new cover fetched; existing cover kept)"
                 };
-                match tokio::task::spawn_blocking(move || write_download_tags(&abs_clone, &tags_for_write)).await {
-                    Ok(Ok(())) => state.sync.log(format!(
-                        "Downloaded metadata: wrote current iBroadcast tags {cover_note} to {rel_for_log}"
-                    )),
-                    Ok(Err(err)) => state.sync.log(format!(
-                        "Warning: downloaded {rel_for_log} but could not write the iBroadcast metadata: {err}"
-                    )),
-                    Err(err) => state.sync.log(format!(
-                        "Warning: downloaded {rel_for_log} but the metadata tag writer stopped: {err}"
-                    )),
-                }
-                let (size, mtime) = match std::fs::metadata(&abs) {
-                    Ok(md) => (md.len(), mtime_of(&md)),
-                    Err(_) => (0, file_mtime(&abs)),
+                let tags_written = match tokio::task::spawn_blocking(move || write_download_tags(&abs_clone, &tags_for_write)).await {
+                    Ok(Ok(())) => {
+                        state.sync.log(format!(
+                            "Downloaded metadata: wrote current iBroadcast tags {cover_note} to {rel_for_log}"
+                        ));
+                        true
+                    }
+                    Ok(Err(err)) => {
+                        state.sync.log(format!(
+                            "Warning: downloaded {rel_for_log} but could not write the iBroadcast metadata: {err}"
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        state.sync.log(format!(
+                            "Warning: downloaded {rel_for_log} but the metadata tag writer stopped: {err}"
+                        ));
+                        false
+                    }
                 };
-                return Ok(DownloadDone { relpath, quality: q.to_string(), size, mtime, cover_fetched });
+                let (size, mtime) = match std::fs::metadata(&final_abs) {
+                    Ok(md) => (md.len(), mtime_of(&md)),
+                    Err(_) => (0, file_mtime(&final_abs)),
+                };
+                return Ok(DownloadDone {
+                    relpath: final_rel,
+                    quality: q.to_string(),
+                    size,
+                    mtime,
+                    cover_fetched,
+                    tags_written,
+                });
             }
             Err(err) => {
                 let has_fallback = index + 1 < candidate_count;
@@ -2112,7 +2391,7 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
     Err(last_err.unwrap_or_else(|| anyhow!("download failed")))
 }
 
-async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, quality: &str) -> Result<u64> {
+async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, quality: &str) -> Result<(u64, String)> {
     let url = state.ib.stream_url(track, quality).await?;
     if let Some(parent) = abs.parent() {
         tokio::fs::create_dir_all(parent).await.with_context(|| format!("create {}", parent.display()))?;
@@ -2143,15 +2422,17 @@ async fn download_attempt(state: &Arc<AppState>, track: &Value, abs: &Path, qual
         bail!("streaming server returned an empty file");
     }
     let tmp_check = tmp.clone();
-    let valid = tokio::task::spawn_blocking(move || read_tagged(&tmp_check).is_some())
-        .await
-        .unwrap_or(false);
-    if !valid {
+    let detected = tokio::task::spawn_blocking(move || {
+        read_tagged(&tmp_check).map(|tagged| format!("{:?}", tagged.file_type()))
+    })
+    .await
+    .unwrap_or(None);
+    let Some(format) = detected else {
         let _ = tokio::fs::remove_file(&tmp).await;
         bail!("downloaded file is not valid audio");
-    }
+    };
     tokio::fs::rename(&tmp, abs).await.with_context(|| "move download into place")?;
-    Ok(total)
+    Ok((total, format))
 }
 
 // -- Repair and tag sync (mapped songs sent back to iBroadcast) -------------

@@ -115,6 +115,7 @@ struct Fake {
     library_down: bool,
     fail_library_after_upload: bool,
     fail_artwork: bool,
+    fail_artwork_once: bool,
     fail_artwork_id: Option<i64>,
     // Artificial delay on iBroadcast library reads, to test Stop during a sync.
     library_delay_ms: u64,
@@ -517,8 +518,15 @@ async fn fake_artwork(State(fake): State<FakeRef>, AxPath(rest): AxPath<String>)
     // Artwork IDs 7000 and up serve distinct bytes so tests can check cover pulls.
     let id: i64 = rest.split(['-', '/']).find_map(|s| s.parse().ok()).unwrap_or(0);
     let fail = {
-        let f = fake.lock().unwrap();
-        f.fail_artwork || f.fail_artwork_id == Some(id)
+        let mut f = fake.lock().unwrap();
+        if f.fail_artwork || f.fail_artwork_id == Some(id) {
+            true
+        } else if f.fail_artwork_once {
+            f.fail_artwork_once = false;
+            true
+        } else {
+            false
+        }
     };
     if fail {
         return (StatusCode::INTERNAL_SERVER_ERROR, "artwork error").into_response();
@@ -1411,7 +1419,7 @@ async fn full_sync_preview_and_downtify_flow() {
     let files = list_files(&ctx.music_dir);
     assert_eq!(files.len(), 4, "files: {files:?}");
     assert!(files.contains(&"Second Artist/Second Album/Second Artist - Orig Song.wav".to_string()), "{files:?}");
-    assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.mp3".to_string()), "{files:?}");
+    assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.wav".to_string()), "{files:?}");
     // One file per song, with the current iBroadcast tags and cover written into it
     // (the original upload's stale tags or missing tags are replaced).
     let orig_path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
@@ -1428,8 +1436,8 @@ async fn full_sync_preview_and_downtify_flow() {
     assert_eq!(orig_pic.pic_type(), PictureType::CoverFront);
     assert_eq!(orig_pic.data(), b"FAKEJPEG");
     assert!((orig_tagged.properties().duration().as_secs_f64() - 1.0).abs() < 0.2, "audio kept");
-    let fallback_path = ctx.music_dir.join("Low Artist/Low Album/Low Artist - Low Only Song.mp3");
-    // The fake 128 stream is WAV audio saved with an .mp3 name, so sniff the content.
+    let fallback_path = ctx.music_dir.join("Low Artist/Low Album/Low Artist - Low Only Song.wav");
+    // The fake 128 stream is WAV audio, so the file gets a .wav name.
     let fb_tagged = lofty::probe::Probe::open(&fallback_path)
         .expect("open fallback")
         .guess_file_type()
@@ -1664,7 +1672,7 @@ async fn sync_next_song_downloads_and_confirms_one_song_at_a_time() {
     assert!(!first_id.is_empty(), "Downtify ID saved: {report}");
     let files = list_files(&ctx.music_dir);
     assert_eq!(files.len(), 3, "one new file only: {files:?}");
-    assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.mp3".to_string()), "{files:?}");
+    assert!(files.contains(&"Low Artist/Low Album/Low Artist - Low Only Song.wav".to_string()), "{files:?}");
     let downloads = ctx.state.store.all_downloads();
     assert!(downloads.contains_key("103"), "download row saved");
     assert_eq!(downloads.get("103").unwrap().quality, "128");
@@ -2570,6 +2578,96 @@ async fn two_way_sync_pulls_ibroadcast_edits_and_handles_conflicts() {
 }
 
 #[tokio::test]
+async fn artwork_fetch_retries_a_transient_error() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().fail_artwork_once = true;
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    for id in ["102", "103"] {
+        let row = ctx.state.store.get_sync_map(id).unwrap();
+        assert!(!row.remote.artwork_pending, "track {id} cover was retried and saved");
+    }
+    let path102 = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path102).unwrap();
+    assert_eq!(tagged.primary_tag().unwrap().pictures().first().expect("retried cover").data(), b"FAKEJPEG");
+    let path103 = ctx.music_dir.join("Low Artist/Low Album/Low Artist - Low Only Song.wav");
+    let tagged103 = lofty::probe::Probe::open(&path103)
+        .expect("open retried download")
+        .guess_file_type()
+        .expect("guess retried type")
+        .read()
+        .expect("read retried download");
+    let tag103 = tagged103.primary_tag().or(tagged103.first_tag()).expect("retried tag");
+    assert_eq!(tag103.pictures().first().expect("retried cover 103").data(), b"FAKEJPEG");
+}
+
+#[tokio::test]
+async fn downloaded_file_with_wrong_extension_is_renamed_on_next_sync() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    let wav_rel = "Low Artist/Low Album/Low Artist - Low Only Song.wav";
+    let mp3_rel = "Low Artist/Low Album/Low Artist - Low Only Song.mp3";
+    let wav_abs = ctx.music_dir.join(wav_rel);
+    let mp3_abs = ctx.music_dir.join(mp3_rel);
+    assert!(wav_abs.is_file());
+    // Simulate a download made by the old code: WAV audio saved with an .mp3 name,
+    // and Downtify listing it under the old .mp3 path.
+    std::fs::rename(&wav_abs, &mp3_abs).unwrap();
+    let mut row = ctx.state.store.get_sync_map("103").unwrap();
+    row.relpath = mp3_rel.to_string();
+    row.downtify_id = "t_old_mp3".to_string();
+    ctx.state.store.set_sync_map(&row).unwrap();
+    let dl = ctx.state.store.all_downloads().get("103").unwrap().clone();
+    ctx.state.store.set_download("103", mp3_rel, dl.size, dl.mtime, &dl.quality).unwrap();
+    let refresh_before;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.retain(|t| t["file"] != json!(wav_rel));
+        f.dwn_tracks.push(dwn_track("t_old_mp3", mp3_rel, "Low Only Song", "Low Artist", "Low Album", 1.0));
+        refresh_before = f.dwn_events.iter().filter(|e| *e == "refresh").count();
+    }
+    let calls_before = ctx.fake.lock().unwrap().stream_calls.len();
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "must not download again: {st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(0), "must not upload again: {st}");
+    assert!(wav_abs.is_file(), "file was renamed to .wav");
+    assert!(!mp3_abs.exists(), "old .mp3 name is gone");
+    let row = ctx.state.store.get_sync_map("103").unwrap();
+    assert_eq!(row.relpath, wav_rel);
+    assert_ne!(row.downtify_id, "t_old_mp3", "map row uses the rescan track ID");
+    assert!(!row.downtify_id.is_empty());
+    let dl = ctx.state.store.all_downloads().get("103").cloned().unwrap();
+    assert_eq!(dl.relpath, wav_rel);
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.stream_calls.len(), calls_before, "no extra stream request");
+        let rescans = f.dwn_events.iter().filter(|e| *e == "refresh").count();
+        assert!(rescans > refresh_before, "Downtify was rescanned after the rename");
+        assert!(
+            f.dwn_tracks.iter().any(|t| t["file"] == json!(wav_rel) && t["id"] == json!(row.downtify_id)),
+            "the new Downtify track is linked to the repaired file"
+        );
+    }
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Renamed downloaded file to match its audio format"), "{logs}");
+    assert!(logs.contains("Fixed extensions on 1 downloaded file(s)"), "{logs}");
+}
+
+#[tokio::test]
 async fn failed_download_cover_fetch_is_repaired_on_next_sync() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
@@ -2582,7 +2680,7 @@ async fn failed_download_cover_fetch_is_repaired_on_next_sync() {
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
     let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
-    let path103 = ctx.music_dir.join("Low Artist").join("Low Album").join("Low Artist - Low Only Song.mp3");
+    let path103 = ctx.music_dir.join("Low Artist").join("Low Album").join("Low Artist - Low Only Song.wav");
     for id in ["102", "103"] {
         let row = ctx.state.store.get_sync_map(id).unwrap();
         assert!(row.remote.artwork_pending, "track {id} cover fetch failed and is pending");
@@ -3515,7 +3613,7 @@ async fn downtify_checklist_map_and_library_status() {
         f.dwn_tracks = vec![
             dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
             dwn_track("t2", "Second Artist/Second Album/Second Artist - Orig Song.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
-            dwn_track("t3", "Low Artist/Low Album/Low Artist - Low Only Song.mp3", "Low Only Song", "Low Artist", "Low Album", 1.0),
+            dwn_track("t3", "Low Artist/Low Album/Low Artist - Low Only Song.wav", "Low Only Song", "Low Artist", "Low Album", 1.0),
             dwn_track("t4", "Some Artist/Some Album/Some Artist - Not In iBroadcast.wav", "Not In iBroadcast", "Some Artist", "Some Album", 3.0),
             dwn_track("t5", "Downtify Only/Album A/Downtify Only - Track A.wav", "Track A", "Downtify Only", "Album A", 1.0),
             dwn_track("t6", "Downtify Only/Album B/Downtify Only - Track B.wav", "Track B", "Downtify Only", "Album B", 1.0),
