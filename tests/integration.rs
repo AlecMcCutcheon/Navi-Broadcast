@@ -112,6 +112,11 @@ struct Fake {
     dwn_media: HashMap<String, Vec<u8>>,
     dwn_media_calls: Vec<String>,
     fail_next_metadata_update: bool,
+    // Simulate iBroadcast rate limiting for selected API modes.
+    rate_limit_mode: String,
+    rate_limit_remaining: usize,
+    rate_limit_hits: usize,
+    rate_limit_http_200: bool,
     // Upload confirmation tests: hide new uploads from library reads, or reply
     // without an ID / with a wrong ID.
     hide_new_upload_checks: usize,
@@ -339,6 +344,27 @@ fn fake_apply_update_track(data: &mut Fake, body: &Value) -> Response {
 }
 
 async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let rate_limited = {
+        let mut data = fake.lock().unwrap();
+        if data.rate_limit_remaining > 0
+            && (data.rate_limit_mode.is_empty() || data.rate_limit_mode == mode)
+        {
+            data.rate_limit_remaining -= 1;
+            data.rate_limit_hits += 1;
+            true
+        } else {
+            false
+        }
+    };
+    if rate_limited {
+        let body = Json(json!({"result": false, "message": "Too many requests too quickly. Please wait a few seconds before taking another action."}));
+        let status = if fake.lock().unwrap().rate_limit_http_200 {
+            StatusCode::OK
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        return (status, body).into_response();
+    }
     if mode == "update_track" {
         let authorized = {
             let mut data = fake.lock().unwrap();
@@ -1153,6 +1179,7 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     cfg.upload_confirm_timeout_ms = 150;
     cfg.upload_confirm_interval_ms = 15;
     cfg.pending_upload_retry_seconds = 3600;
+    cfg.ib_rate_limit_pause_ms = 100;
     cfg.download_workers = 1;
     cfg.playlist_sync_interval_seconds = 0;
     tweak(&mut cfg);
@@ -3007,6 +3034,61 @@ async fn local_isrc_tag_is_sent_to_ibroadcast_custom_metadata() {
     let calls = ctx.fake.lock().unwrap().api_calls.clone();
     assert!(calls.iter().all(|m| m != "update_track"), "{calls:?}");
     assert!(calls.iter().all(|m| m != "gettrackuserdata"), "fresh cached ISRC must not be fetched again: {calls:?}");
+}
+
+#[tokio::test]
+async fn isrc_update_retries_rate_limit_and_confirms() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    // The first batch custom-metadata read hits an HTTP 429 rate limit.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.rate_limit_mode = "gettrackuserdata".to_string();
+        f.rate_limit_remaining = 1;
+        f.rate_limit_hits = 0;
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    assert!(ctx.fake.lock().unwrap().rate_limit_hits >= 1, "batch ISRC read must retry after a rate limit");
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.userdata.insert(
+            102,
+            vec![
+                json!({"type": "lyrics", "value": "line one"}),
+                json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+            ],
+        );
+        // The update read, update write and confirmation read each hit an
+        // HTTP 200 result:false rate limit once.
+        f.rate_limit_mode = String::new();
+        f.rate_limit_remaining = 3;
+        f.rate_limit_http_200 = true;
+        f.rate_limit_hits = 0;
+        f.api_calls.clear();
+    }
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    edit_tags(&path102, |tag| {
+        tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
+    });
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "rate-limited ISRC update must not fail: {st}");
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "sync: {st}");
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "USRC17607839");
+    assert_eq!(row.remote.meta.isrc, "USRC17607839");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.rate_limit_hits >= 3, "test must exercise all update rate limits: {}", f.rate_limit_hits);
+        let items = f.userdata.get(&102).cloned().unwrap_or_default();
+        assert!(items.contains(&json!({"type": "lyrics", "value": "line one"})));
+        assert!(items.contains(&json!({"type": "custom", "name": "Catalog", "value": "CAT-1"})));
+        assert!(items.contains(&json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})), "{items:?}");
+    }
 }
 
 #[tokio::test]
@@ -5932,20 +6014,25 @@ async fn final_background_pass_handles_new_downtify_song_after_short_downloads()
         f.dwn_cursor += 1;
         f.dwn_pending.push(track);
     }
-    let mut uploaded_while_running = false;
+    let mut uploaded = false;
     for _ in 0..200 {
-        let uploaded = ctx.fake.lock().unwrap().upload_calls.iter().any(|p| p.contains("Short Song"));
-        if uploaded {
-            let st = get_status(&ctx, &cookie).await;
-            uploaded_while_running = st["sync"]["running"].as_bool() == Some(true);
+        if ctx.fake.lock().unwrap().upload_calls.iter().any(|p| p.contains("Short Song")) {
+            uploaded = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(uploaded_while_running, "the final pass must upload the new Downtify song before the sync ends");
+    assert!(uploaded, "the final pass must upload the new Downtify song before the sync ends");
     let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
     assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(2), "{st}");
     assert_eq!(st["sync"]["upload_failed"], json!(0), "{st}");
+    assert!(
+        st["logs"]
+            .as_array()
+            .map(|logs| logs.iter().any(|l| l.as_str().unwrap_or("").contains("Uploaded to iBroadcast: Short Artist - Short Song")))
+            .unwrap_or(false),
+        "the short-download upload must be logged before the sync ends: {st}"
+    );
     {
         let f = ctx.fake.lock().unwrap();
         let uploaded = f

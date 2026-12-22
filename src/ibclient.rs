@@ -6,8 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// Retries for one iBroadcast API call that is refused for going too fast.
+const API_RATE_LIMIT_RETRIES: u32 = 4;
+/// First spacing between API action calls after a rate-limit reply.
+const API_RATE_LIMIT_START_GAP_MS: u64 = 150;
+const API_RATE_LIMIT_MAX_GAP_MS: u64 = 2_000;
 
 const TKEY_TOKEN: &str = "ib_token";
 const TKEY_SERVER: &str = "ib_server_info";
@@ -78,6 +85,14 @@ pub struct IBClient {
     server_info: Mutex<ServerInfo>,
     flows: Mutex<HashMap<String, DeviceFlow>>,
     refresh_lock: tokio::sync::Mutex<()>,
+    /// No API action call starts before this time. Normally in the past; a
+    /// rate-limit reply sets it forward for all sync workers at once.
+    api_next_allowed: tokio::sync::Mutex<tokio::time::Instant>,
+    /// Minimum spacing between API action calls after a rate-limit reply.
+    api_gap_ms: AtomicU64,
+    /// Successful calls since the last rate-limit reply; clears the extra gap
+    /// after a steady run of normal replies.
+    api_successes: AtomicU64,
 }
 
 impl IBClient {
@@ -99,6 +114,63 @@ impl IBClient {
             server_info: Mutex::new(server_info),
             flows: Mutex::new(HashMap::new()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            api_next_allowed: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            api_gap_ms: AtomicU64::new(0),
+            api_successes: AtomicU64::new(0),
+        }
+    }
+
+    fn is_rate_limit_message(message: &str) -> bool {
+        let lower = message.to_lowercase();
+        lower.contains("too many requests")
+            || lower.contains("too quickly")
+            || lower.contains("rate limit")
+            || lower.contains("rate-limit")
+            || lower.contains("http 429")
+    }
+
+    async fn note_api_success(&self) {
+        if self.api_gap_ms.load(Ordering::Relaxed) > 0 {
+            let ok = self.api_successes.fetch_add(1, Ordering::Relaxed) + 1;
+            if ok >= 10 {
+                self.api_gap_ms.store(0, Ordering::Relaxed);
+                self.api_successes.store(0, Ordering::Relaxed);
+            }
+        } else {
+            self.api_successes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    async fn wait_for_api_slot(&self) {
+        let mut next = self.api_next_allowed.lock().await;
+        let now = tokio::time::Instant::now();
+        if *next > now {
+            tokio::time::sleep_until(*next).await;
+        }
+        let gap = self.api_gap_ms.load(Ordering::Relaxed);
+        *next = tokio::time::Instant::now() + Duration::from_millis(gap);
+    }
+
+    async fn pause_after_rate_limit(&self, attempt: u32) {
+        let base = self.cfg.ib_rate_limit_pause_ms.clamp(50, 30_000);
+        let wait = base.saturating_mul(attempt as u64 + 1).min(30_000);
+        let mut next = self.api_next_allowed.lock().await;
+        let target = tokio::time::Instant::now() + Duration::from_millis(wait);
+        if *next < target {
+            *next = target;
+        }
+        self.api_successes.store(0, Ordering::Relaxed);
+        let mut gap = self.api_gap_ms.load(Ordering::Relaxed);
+        loop {
+            let next_gap = if gap == 0 {
+                API_RATE_LIMIT_START_GAP_MS
+            } else {
+                gap.saturating_mul(2).min(API_RATE_LIMIT_MAX_GAP_MS)
+            };
+            match self.api_gap_ms.compare_exchange_weak(gap, next_gap, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => gap = actual,
+            }
         }
     }
 
@@ -229,6 +301,31 @@ impl IBClient {
     }
 
     pub async fn post_json(&self, url: &str, mode: &str, extra: Value) -> Result<Value> {
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..=API_RATE_LIMIT_RETRIES {
+            self.wait_for_api_slot().await;
+            match self.post_json_once(url, mode, extra.clone()).await {
+                Ok(data) => {
+                    self.note_api_success().await;
+                    return Ok(data);
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    if Self::is_rate_limit_message(&message) && attempt < API_RATE_LIMIT_RETRIES {
+                        // iBroadcast limits quick bursts across the whole account.
+                        // Pause every worker, widen the gap, then try this call again.
+                        self.pause_after_rate_limit(attempt).await;
+                        last_error = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("iBroadcast {mode} failed after rate-limit retries")))
+    }
+
+    async fn post_json_once(&self, url: &str, mode: &str, extra: Value) -> Result<Value> {
         let mut last_error: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             let token = match if attempt == 0 { self.valid_access_token().await } else { self.force_access_token().await } {

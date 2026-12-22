@@ -1963,7 +1963,7 @@ async fn fetch_remote_custom_meta(
             (tid, Some(res))
         }
     }))
-    .buffer_unordered(8)
+    .buffer_unordered(3)
     .collect::<Vec<_>>()
     .await;
     let mut cache_rows: Vec<(String, String, i64)> = Vec::new();
@@ -5172,22 +5172,44 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
             row.file_ctime = crate::util::file_ctime(&md);
         }
         let mut unconfirmed: Vec<String> = Vec::new();
+        let mut isrc_check_failed: Option<String> = None;
         if let Some(track) = fresh_lib.track(&t.track_id) {
             let mut remote = remote_meta_for(&fresh_lib, track);
             let old_isrc = row.remote.meta.isrc.clone();
             if let Ok(track_id) = t.track_id.parse::<i64>() {
-                match state.ib.get_track_userdata(track_id).await {
+                let mut read = state.ib.get_track_userdata(track_id).await;
+                if let Ok(items) = &read {
+                    let isrc = isrc_from_userdata(items);
+                    // If the ISRC we just sent is not listed yet, check again once
+                    // before calling it unconfirmed (for slow iBroadcast updates).
+                    if t.pushed.iter().any(|f| f == "isrc")
+                        && !t.local.meta.isrc.trim().is_empty()
+                        && isrc != t.local.meta.isrc.trim()
+                    {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        read = state.ib.get_track_userdata(track_id).await;
+                    }
+                }
+                match read {
                     Ok(items) => {
                         let isrc = isrc_from_userdata(&items);
                         let _ = state.store.set_userdata_cache(&t.track_id, &isrc, now_unix());
                         remote.meta.isrc = isrc;
                     }
-                    Err(_) => remote.meta.isrc = old_isrc,
+                    Err(err) => {
+                        // A failed check is not proof that iBroadcast lacks the
+                        // ISRC. Keep the saved baseline so the next sync checks again.
+                        remote.meta.isrc = old_isrc;
+                        isrc_check_failed = Some(err.to_string());
+                    }
                 }
             } else {
                 remote.meta.isrc = old_isrc;
             }
             for f in &t.pushed {
+                if f == "isrc" && isrc_check_failed.is_some() {
+                    continue;
+                }
                 let confirmed = if f == "album_year" {
                     remote.album_year == t.local.meta.year
                 } else {
@@ -5198,6 +5220,12 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
                 }
             }
             row.remote = remote;
+            if let Some(err) = isrc_check_failed {
+                state.sync.log(format!(
+                    "Could not check the iBroadcast ISRC for {} - {}; it will be checked again on the next sync: {err}",
+                    t.artist, t.title
+                ));
+            }
         }
         let _ = state.store.set_sync_map(&row);
         if !unconfirmed.is_empty() {
