@@ -71,6 +71,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ibroadcast/disconnect", post(api_disconnect))
         .route("/api/downtify/connect", post(api_downtify_connect))
         .route("/api/downtify/disconnect", post(api_downtify_disconnect))
+        .route("/api/downtify/accounts", post(api_downtify_account_add).delete(api_downtify_account_remove))
         .route("/api/library/scan-link", post(api_library_scan_link))
         .route("/api/library/recheck", post(api_library_recheck))
         .route("/api/library/upload-missing", post(api_library_upload_missing))
@@ -570,6 +571,36 @@ async fn api_downtify_disconnect(State(state): State<Arc<AppState>>, headers: He
     require_auth(&state, &headers)?;
     crate::downtify::disconnect(&state);
     Ok(Json(json!({"ok": true, "setup": crate::setup::setup_info(&state)})))
+}
+
+async fn api_downtify_account_add(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let account = crate::downtify::add_account(&state, username, password, token)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "ok": true,
+        "account": account,
+        "accounts": crate::downtify::account_list(&state)
+    })))
+}
+
+async fn api_downtify_account_remove(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    crate::downtify::remove_account(&state, username).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"ok": true, "accounts": crate::downtify::account_list(&state)})))
 }
 
 async fn api_library_scan_link(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {

@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -19,6 +20,8 @@ pub const K_URL: &str = "downtify_url";
 pub const K_TOKEN: &str = "downtify_token";
 pub const K_OPEN: &str = "downtify_open";
 pub const K_USER: &str = "downtify_username";
+pub const K_ROLE: &str = "downtify_role";
+pub const K_ACCOUNTS: &str = "downtify_accounts";
 pub const K_SNAPSHOT: &str = "downtify_snapshot";
 pub const K_LAST_ERROR: &str = "downtify_last_error";
 
@@ -35,8 +38,26 @@ pub struct DwnPlaylistInfo {
     pub owner: String,
     pub liked: bool,
     pub manual: bool,
+    pub mine: bool,
     pub can_edit_tracks: bool,
     pub track_ids: Vec<String>,
+    /// Downtify account whose token read (and can edit) this playlist. Empty
+    /// for an open server with accounts turned off.
+    pub account: String,
+    /// True when the account has the Downtify admin role. Admin accounts share
+    /// one Liked Songs list, so per-user likes need a normal user account.
+    pub account_admin: bool,
+}
+
+/// One linked Downtify account stored on the primary connection's server.
+/// The token is a device token; the password is never stored.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DwnAccount {
+    pub username: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub role: String,
 }
 
 impl DwnPlaylistInfo {
@@ -237,6 +258,229 @@ pub fn username(state: &AppState) -> String {
     state.store.get_setting(K_USER).unwrap_or_default()
 }
 
+fn stored_accounts(state: &AppState) -> Vec<DwnAccount> {
+    state.store.get_json::<Vec<DwnAccount>>(K_ACCOUNTS).unwrap_or_default()
+}
+
+/// Linked Downtify accounts for `/api/status`: the primary login first, then
+/// the extra accounts added for per-user Liked Songs. Never includes tokens.
+pub fn account_list(state: &AppState) -> Vec<Value> {
+    let mut out = Vec::new();
+    let primary_user = username(state);
+    let primary_role = state.store.get_setting(K_ROLE).unwrap_or_default();
+    if is_connected(state) || !primary_user.trim().is_empty() {
+        let shown = if primary_user.trim().is_empty() {
+            if is_open(state) { "Downtify".to_string() } else { String::new() }
+        } else {
+            primary_user.trim().to_string()
+        };
+        if !shown.is_empty() {
+            out.push(json!({
+                "username": shown,
+                "role": primary_role,
+                "primary": true,
+                "has_token": has_token(state)
+            }));
+        }
+    }
+    for account in stored_accounts(state) {
+        let name = account.username.trim();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "username": name,
+            "role": account.role.trim(),
+            "primary": false,
+            "has_token": !account.token.trim().is_empty()
+        }));
+    }
+    out
+}
+
+/// Device token for one account name. The primary login matches its username
+/// (or an empty name); extra accounts match by username.
+pub fn account_token(state: &AppState, account: &str) -> Result<Option<String>> {
+    let wanted = account.trim();
+    let primary = username(state);
+    let primary = primary.trim();
+    if wanted.is_empty() || (!primary.is_empty() && primary.eq_ignore_ascii_case(wanted)) {
+        return Ok(auth_token(state));
+    }
+    if let Some(entry) = stored_accounts(state)
+        .into_iter()
+        .find(|a| a.username.trim().eq_ignore_ascii_case(wanted))
+    {
+        return Ok(Some(entry.token).filter(|t| !t.trim().is_empty()));
+    }
+    if primary.is_empty() && is_open(state) {
+        return Ok(None);
+    }
+    bail!("Downtify account \"{wanted}\" is not connected. Add it again on the Playlists tab.");
+}
+
+/// Read `GET /api/me` to confirm a token and learn its username and role.
+async fn account_identity(state: &AppState, base: &str, token: &str) -> Result<(String, String)> {
+    let url = format!("{}/api/me", base.trim_end_matches('/'));
+    let resp = state
+        .http
+        .get(&url)
+        .timeout(DIRECTORY_TIMEOUT)
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            bail!("Downtify refused this account token.");
+        }
+        let snip = text.trim().chars().take(160).collect::<String>();
+        bail!("Downtify /api/me returned HTTP {status}: {snip}");
+    }
+    let value: Value = serde_json::from_str(&text).context("Downtify account reply is not valid JSON")?;
+    let username = value
+        .pointer("/user/username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let role = value
+        .pointer("/user/role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if username.is_empty() {
+        bail!("Downtify did not return the account username");
+    }
+    Ok((username, role))
+}
+
+/// Link another Downtify account for per-user Liked Songs. The password is
+/// exchanged once for a device token and is not stored.
+pub async fn add_account(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    token: &str,
+) -> Result<Value> {
+    if saved_url(state).is_empty() {
+        bail!("Connect Downtify first, then add its user accounts.");
+    }
+    let base = saved_url(state);
+    let wanted = username.trim().to_string();
+    let mut device_token = token.trim().to_string();
+    if device_token.is_empty() {
+        if wanted.is_empty() || password.is_empty() {
+            bail!("Enter the Downtify username and password, or a Downtify token.");
+        }
+        let auth_url = format!("{base}/api/auth/token");
+        let resp = state
+            .http
+            .post(&auth_url)
+            .timeout(REQUEST_TIMEOUT)
+            .json(&json!({
+                "username": wanted,
+                "password": password,
+                "device_name": "Navi-Broadcast",
+                "platform": "linux"
+            }))
+            .send()
+            .await
+            .with_context(|| format!("cannot reach Downtify at {base}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = match status.as_u16() {
+                401 | 403 => "Downtify refused the username or password.".to_string(),
+                404 => "This URL has no Downtify login endpoint. Check the URL and port.".to_string(),
+                409 => "Downtify has accounts turned off.".to_string(),
+                _ => {
+                    let snip = text.trim().chars().take(160).collect::<String>();
+                    format!("Downtify login returned HTTP {status}: {snip}")
+                }
+            };
+            bail!("{msg}");
+        }
+        let value: Value = serde_json::from_str(&text).context("Downtify login reply is not valid JSON")?;
+        device_token = value
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Downtify login reply has no token"))?;
+    }
+    let (actual, role) = account_identity(state, &base, &device_token).await?;
+    if !wanted.is_empty() && !wanted.eq_ignore_ascii_case(&actual) {
+        bail!("That Downtify token belongs to \"{actual}\", not \"{wanted}\".");
+    }
+    let primary = crate::downtify::username(state);
+    let primary = primary.trim();
+    if !primary.is_empty() && primary.eq_ignore_ascii_case(&actual) {
+        state.store.set_setting(K_TOKEN, &device_token)?;
+        state.store.set_setting(K_ROLE, &role)?;
+        state.log(format!("Downtify primary account token updated: \"{actual}\" ({role})"));
+        crate::folders::refresh_cache_quietly(state).await;
+        return Ok(json!({"username": actual, "role": role, "primary": true}));
+    }
+    if primary.is_empty() {
+        // Accounts were off at first connect. A working login becomes the primary account.
+        state.store.set_setting(K_TOKEN, &device_token)?;
+        state.store.set_setting(K_USER, &actual)?;
+        state.store.set_setting(K_ROLE, &role)?;
+        state.store.set_setting(K_OPEN, "false")?;
+        state.log(format!("Downtify account connected: \"{actual}\" ({role})"));
+        crate::folders::refresh_cache_quietly(state).await;
+        return Ok(json!({"username": actual, "role": role, "primary": true}));
+    }
+    let mut accounts = stored_accounts(state);
+    if let Some(existing) = accounts.iter_mut().find(|a| a.username.trim().eq_ignore_ascii_case(&actual)) {
+        existing.username = actual.clone();
+        existing.token = device_token;
+        existing.role = role.clone();
+    } else {
+        accounts.push(DwnAccount { username: actual.clone(), token: device_token, role: role.clone() });
+    }
+    accounts.sort_by_key(|a| a.username.to_lowercase());
+    state.store.set_json(K_ACCOUNTS, &accounts)?;
+    state.log(format!("Downtify account added: \"{actual}\" ({role})"));
+    crate::folders::refresh_cache_quietly(state).await;
+    let mut reply = json!({"username": actual, "role": role, "primary": false});
+    let primary_role = state.store.get_setting(K_ROLE).unwrap_or_default();
+    if role == "admin" && primary_role.trim().eq_ignore_ascii_case("admin") {
+        let warning = "Downtify admin accounts share one Liked Songs list. Link a normal user account to get a separate liked folder.".to_string();
+        state.log(format!("Downtify account \"{actual}\": {warning}"));
+        reply["warning"] = json!(warning);
+    }
+    Ok(reply)
+}
+
+/// Remove a linked account. Its device token stays in Downtify until removed there.
+pub fn remove_account(state: &AppState, username: &str) -> Result<()> {
+    let wanted = username.trim();
+    if wanted.is_empty() {
+        bail!("Enter the linked Downtify account username to remove.");
+    }
+    let primary = crate::downtify::username(state);
+    if !primary.trim().is_empty() && primary.trim().eq_ignore_ascii_case(wanted) {
+        bail!("\"{wanted}\" is the primary Downtify account. Disconnect Downtify to remove it.");
+    }
+    let before = stored_accounts(state);
+    let after: Vec<DwnAccount> = before
+        .iter()
+        .filter(|a| !a.username.trim().eq_ignore_ascii_case(wanted))
+        .cloned()
+        .collect();
+    if after.len() == before.len() {
+        bail!("No linked Downtify account named \"{wanted}\".");
+    }
+    state.store.set_json(K_ACCOUNTS, &after)?;
+    state.log(format!("Downtify account removed: \"{wanted}\""));
+    Ok(())
+}
+
 pub fn last_error(state: &AppState) -> Option<String> {
     state.store.get_setting(K_LAST_ERROR).filter(|s| !s.trim().is_empty())
 }
@@ -388,7 +632,10 @@ pub async fn connect(state: &AppState, url: &str, username: &str, password: &str
         let snap = fetch_library(&state.http, &base, Some(&token))
             .await
             .map_err(|e| anyhow!("Could not read the Downtify library with this URL and token. {e}"))?;
-        return save_connected(state, &base, Some(&token), false, &username, snap).await;
+        let me = account_identity(state, &base, &token).await.ok();
+        let actual_user = me.as_ref().map(|(u, _)| u.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
+        let role = me.map(|(_, r)| r).unwrap_or_default();
+        return save_connected(state, &base, Some(&token), false, &actual_user, &role, snap).await;
     }
 
     // 2) Username and password: exchange them once for a device token.
@@ -414,7 +661,7 @@ pub async fn connect(state: &AppState, url: &str, username: &str, password: &str
             let snap = fetch_library(&state.http, &base, None)
                 .await
                 .map_err(|e| anyhow!("Downtify has no accounts turned on, and the open library could not be read. {e}"))?;
-            return save_connected(state, &base, None, true, "", snap).await;
+            return save_connected(state, &base, None, true, "", "", snap).await;
         }
         if !status.is_success() {
             let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -437,12 +684,15 @@ pub async fn connect(state: &AppState, url: &str, username: &str, password: &str
         let snap = fetch_library(&state.http, &base, Some(&new_token))
             .await
             .map_err(|e| anyhow!("Logged in to Downtify, but could not read its library. {e}"))?;
-        return save_connected(state, &base, Some(&new_token), false, &username, snap).await;
+        let me = account_identity(state, &base, &new_token).await.ok();
+        let actual_user = me.as_ref().map(|(u, _)| u.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
+        let role = me.map(|(_, r)| r).unwrap_or_default();
+        return save_connected(state, &base, Some(&new_token), false, &actual_user, &role, snap).await;
     }
 
     // 3) No credentials: try the open library (accounts turned off).
     match fetch_library(&state.http, &base, None).await {
-        Ok(snap) => save_connected(state, &base, None, true, "", snap).await,
+        Ok(snap) => save_connected(state, &base, None, true, "", "", snap).await,
         Err(err) => bail!("Enter the Downtify username and password, or a Downtify token. ({err})"),
     }
 }
@@ -453,6 +703,7 @@ async fn save_connected(
     token: Option<&str>,
     open: bool,
     username: &str,
+    role: &str,
     snap: DwnSnapshot,
 ) -> Result<DwnSnapshot> {
     state.store.set_setting(K_URL, base)?;
@@ -469,6 +720,11 @@ async fn save_connected(
         let _ = state.store.delete_setting(K_USER);
     } else {
         state.store.set_setting(K_USER, username)?;
+    }
+    if role.is_empty() {
+        let _ = state.store.delete_setting(K_ROLE);
+    } else {
+        state.store.set_setting(K_ROLE, role)?;
     }
     finish_connect(state, base.to_string(), username.to_string(), snap).await
 }
@@ -512,6 +768,12 @@ pub async fn fetch_directory(state: &AppState) -> Result<DwnDirectoryReply> {
     let token = auth_token(state);
     let auth = token.as_deref().filter(|t| !t.trim().is_empty());
     let mut users: Vec<String> = Vec::new();
+    for account in stored_accounts(state) {
+        let name = account.username.trim();
+        if !name.is_empty() {
+            users.push(name.to_string());
+        }
+    }
     let users_url = format!("{base}/api/users");
     let mut req = state.http.get(&users_url).timeout(DIRECTORY_TIMEOUT);
     if let Some(t) = auth {
@@ -555,7 +817,7 @@ pub async fn fetch_directory(state: &AppState) -> Result<DwnDirectoryReply> {
             }
         }
     }
-    let playlists = fetch_playlists(state).await?;
+    let playlists = fetch_all_playlists(state, &crate::playlists::liked_owner(state)).await?;
     Ok(DwnDirectoryReply { users, playlists })
 }
 
@@ -598,8 +860,10 @@ fn parse_playlists(text: &str) -> Result<Vec<DwnPlaylistInfo>> {
             owner,
             liked,
             manual,
+            mine,
             can_edit_tracks,
             track_ids,
+            ..Default::default()
         });
     }
     Ok(playlists)
@@ -608,14 +872,17 @@ fn parse_playlists(text: &str) -> Result<Vec<DwnPlaylistInfo>> {
 /// Read every playlist Downtify shows the saved account, including its track
 /// IDs, owner, liked flag and whether the account may edit its songs.
 pub async fn fetch_playlists(state: &AppState) -> Result<Vec<DwnPlaylistInfo>> {
+    fetch_all_playlists(state, &crate::playlists::liked_owner(state)).await
+}
+
+async fn fetch_playlists_for_token(state: &AppState, token: Option<&str>) -> Result<Vec<DwnPlaylistInfo>> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
     }
     let base = saved_url(state);
-    let token = auth_token(state);
     let playlists_url = format!("{base}/api/v1/playlists");
     let mut req = state.http.get(&playlists_url).timeout(DIRECTORY_TIMEOUT);
-    if let Some(t) = token.as_deref().filter(|t| !t.trim().is_empty()) {
+    if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
         req = req.header("Authorization", format!("Bearer {t}"));
     }
     let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
@@ -633,15 +900,146 @@ pub async fn fetch_playlists(state: &AppState) -> Result<Vec<DwnPlaylistInfo>> {
     parse_playlists(&text)
 }
 
-async fn write_request(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+/// Read `GET /api/v1/likes` for one token: the account's own liked track IDs.
+pub async fn fetch_liked_ids(state: &AppState, token: Option<&str>) -> Result<Vec<String>> {
+    let base = saved_url(state);
+    let url = format!("{base}/api/v1/likes");
+    let mut req = state.http.get(&url).timeout(DIRECTORY_TIMEOUT);
+    if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
+            "Downtify refused a linked account token. Add the account again on the Playlists tab.".to_string()
+        } else {
+            let snip = text.trim().chars().take(160).collect::<String>();
+            format!("Downtify likes returned HTTP {status}: {snip}")
+        };
+        bail!("{msg}");
+    }
+    let value: Value = serde_json::from_str(&text).context("Downtify likes reply is not valid JSON")?;
+    Ok(value
+        .get("track_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| match item {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Every playlist and Liked Songs list to mirror, plus errors from linked
+/// accounts that could not be read. The primary login sees every playlist it
+/// may open. Each linked non-admin account adds its own Liked Songs list and
+/// any manual playlists the primary login cannot see (Downtify keeps per-user
+/// likes behind each account's own token). Admin accounts share one liked
+/// list, so an extra admin account adds nothing when the primary login is an
+/// admin; that warning is returned in the error list.
+pub async fn fetch_all_playlists_with_errors(
+    state: &AppState,
+    primary_liked_owner: &str,
+) -> Result<(Vec<DwnPlaylistInfo>, Vec<String>)> {
+    let mut errors: Vec<String> = Vec::new();
+    let primary_token = auth_token(state);
+    let mut playlists = fetch_playlists_for_token(state, primary_token.as_deref()).await?;
+    let primary_name = username(state);
+    let primary_name = primary_name.trim().to_string();
+    let primary_role = state.store.get_setting(K_ROLE).unwrap_or_default();
+    let primary_admin = primary_role.trim().eq_ignore_ascii_case("admin");
+    let mut seen: HashSet<(String, String)> = playlists
+        .iter()
+        .map(|p| (p.owner.trim().to_lowercase(), p.name.trim().to_lowercase()))
+        .collect();
+    for pl in &mut playlists {
+        pl.account = primary_name.clone();
+        pl.account_admin = primary_admin;
+        if pl.liked {
+            if !primary_liked_owner.trim().is_empty() {
+                pl.owner = primary_liked_owner.trim().to_string();
+            }
+            if pl.track_ids.is_empty() {
+                pl.track_ids = fetch_liked_ids(state, primary_token.as_deref()).await.unwrap_or_default();
+            }
+        } else if pl.owner.trim().is_empty() && pl.mine && !primary_name.is_empty() {
+            pl.owner = primary_name.clone();
+        }
+    }
+    for acct in stored_accounts(state) {
+        let name = acct.username.trim();
+        if name.is_empty() || acct.token.trim().is_empty() {
+            continue;
+        }
+        let is_admin = acct.role.trim().eq_ignore_ascii_case("admin");
+        if is_admin && primary_admin {
+            errors.push(format!(
+                "Downtify account \"{name}\": admin accounts share one Liked Songs list. Link a normal user account for a separate liked folder."
+            ));
+            continue;
+        }
+        match fetch_playlists_for_token(state, Some(&acct.token)).await {
+            Ok(extra) => {
+                for mut pl in extra {
+                    pl.account = name.to_string();
+                    pl.account_admin = is_admin;
+                    if pl.liked {
+                        pl.owner = name.to_string();
+                        if pl.track_ids.is_empty() {
+                            pl.track_ids = match fetch_liked_ids(state, Some(&acct.token)).await {
+                                Ok(ids) => ids,
+                                Err(err) => {
+                                    errors.push(format!("Downtify account \"{name}\": {err:#}"));
+                                    continue;
+                                }
+                            };
+                        }
+                    } else if pl.owner.trim().is_empty() && pl.mine {
+                        pl.owner = name.to_string();
+                    }
+                    if pl.liked && pl.track_ids.is_empty() {
+                        continue;
+                    }
+                    if pl.owner.trim().is_empty() {
+                        continue;
+                    }
+                    let key = (pl.owner.trim().to_lowercase(), pl.name.trim().to_lowercase());
+                    if seen.insert(key) {
+                        playlists.push(pl);
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("Downtify account \"{name}\": {err:#}")),
+        }
+    }
+    Ok((playlists, errors))
+}
+
+pub async fn fetch_all_playlists(
+    state: &AppState,
+    primary_liked_owner: &str,
+) -> Result<Vec<DwnPlaylistInfo>> {
+    let (playlists, errors) = fetch_all_playlists_with_errors(state, primary_liked_owner).await?;
+    for err in errors {
+        state.log(format!("Downtify: {err}"));
+    }
+    Ok(playlists)
+}
+
+async fn write_request_for(state: &AppState, token: Option<&str>, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
     }
     let base = saved_url(state);
     let url = format!("{base}{path}");
-    let token = auth_token(state);
     let mut req = state.http.request(method, &url).timeout(REQUEST_TIMEOUT);
-    if let Some(t) = token.as_deref().filter(|t| !t.trim().is_empty()) {
+    if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
         req = req.header("Authorization", format!("Bearer {t}"));
     }
     if let Some(body) = body {
@@ -663,16 +1061,23 @@ async fn write_request(state: &AppState, method: reqwest::Method, path: &str, bo
     Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 
+async fn write_request(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let token = auth_token(state);
+    write_request_for(state, token.as_deref(), method, path, body).await
+}
+
 /// Create an empty manual Downtify playlist owned by the connected account.
 pub async fn create_playlist(state: &AppState, name: &str) -> Result<()> {
     write_request(state, reqwest::Method::POST, "/api/v1/playlists", Some(json!({ "name": name }))).await.map(|_| ())
 }
 
-/// Add or remove track IDs in a manual Downtify playlist, addressed by name.
-pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], remove: &[String]) -> Result<()> {
+/// Add or remove track IDs in a manual Downtify playlist, addressed by name,
+/// using the token of the account that can edit it.
+pub async fn edit_playlist_tracks_as(state: &AppState, account: &str, name: &str, add: &[String], remove: &[String]) -> Result<()> {
     if add.is_empty() && remove.is_empty() {
         return Ok(());
     }
+    let token = account_token(state, account)?;
     let mut body = serde_json::Map::new();
     body.insert("name".into(), json!(name));
     if !add.is_empty() {
@@ -681,12 +1086,23 @@ pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], 
     if !remove.is_empty() {
         body.insert("remove".into(), json!(remove));
     }
-    write_request(state, reqwest::Method::POST, "/api/v1/playlists/tracks", Some(Value::Object(body))).await.map(|_| ())
+    write_request_for(state, token.as_deref(), reqwest::Method::POST, "/api/v1/playlists/tracks", Some(Value::Object(body))).await.map(|_| ())
 }
 
-/// Like or unlike one track for the connected Downtify account.
+/// Add or remove track IDs in a manual Downtify playlist for the primary account.
+pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], remove: &[String]) -> Result<()> {
+    edit_playlist_tracks_as(state, "", name, add, remove).await
+}
+
+/// Like or unlike one track for one Downtify account.
+pub async fn set_like_as(state: &AppState, account: &str, track_id: &str, liked: bool) -> Result<()> {
+    let token = account_token(state, account)?;
+    write_request_for(state, token.as_deref(), reqwest::Method::PUT, "/api/v1/likes", Some(json!({ "track_id": track_id, "liked": liked }))).await.map(|_| ())
+}
+
+/// Like or unlike one track for the primary connected Downtify account.
 pub async fn set_like(state: &AppState, track_id: &str, liked: bool) -> Result<()> {
-    write_request(state, reqwest::Method::PUT, "/api/v1/likes", Some(json!({ "track_id": track_id, "liked": liked }))).await.map(|_| ())
+    set_like_as(state, "", track_id, liked).await
 }
 
 /// Read the live Downtify library and store it as the current snapshot.
@@ -768,6 +1184,8 @@ pub fn disconnect(state: &AppState) {
         K_TOKEN,
         K_OPEN,
         K_USER,
+        K_ROLE,
+        K_ACCOUNTS,
         K_SNAPSHOT,
         K_LAST_ERROR,
         "pending_uploads",

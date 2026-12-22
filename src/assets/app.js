@@ -32,7 +32,6 @@
     traceSeq: 0,
     activeTab: "dashboard",
     playlistBusy: false,
-    profileDirty: false,
   };
 
   const esc = (value) => String(value == null ? "" : value)
@@ -455,12 +454,20 @@
     else if (pl.auto) info.push(`Automatic every ${fmtDuration(interval)}`);
     else info.push("Automatic sync starts when auto sync is on, both accounts are connected and What-if is off");
     if (pl.last_run) info.push(`Last run ${fmtTime(pl.last_run)}${pl.last_trigger ? ` (${pl.last_trigger})` : ""}`);
-    if (pl.liked_owner) info.push(`Liked Songs folder owner: ${pl.liked_owner}${pl.profile_owner ? " (profile setting)" : " (connected login)"}`);
+    const accounts = pl.accounts || [];
+    if (accounts.length) info.push(`Downtify accounts: ${accounts.length}`);
     if (pl.running) info.push("Running now…");
     $("playlist-sync-info").textContent = info.join(" · ");
-    const profileInput = $("downtify-profile");
-    if (profileInput && !state.profileDirty && document.activeElement !== profileInput) {
-      profileInput.value = pl.profile_owner || "";
+    const accountsList = $("dwn-accounts-list");
+    if (accountsList) {
+      accountsList.innerHTML = accounts.map((a) => {
+        const name = a.username || "Downtify";
+        const role = a.role ? ` · ${esc(a.role)}` : "";
+        const action = a.primary
+          ? `<span class="muted small">primary</span>`
+          : `<button class="btn tiny dwn-account-remove" data-username="${esc(name)}" type="button">Remove</button>`;
+        return `<span class="badge account-chip">${esc(name)}${role} ${action}</span>`;
+      }).join(" ");
     }
     showError("playlist-sync-error", pl.last_error || "");
     const chips = [
@@ -1249,30 +1256,58 @@
     btn.addEventListener("click", () => showTab(btn.dataset.tab));
   });
 
-  $("downtify-profile").addEventListener("input", () => { state.profileDirty = true; });
-  $("downtify-profile").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      $("downtify-profile-save").click();
+  async function addDowntifyAccount() {
+    const btn = $("dwn-account-add");
+    const msg = $("dwn-account-msg");
+    const username = $("dwn-account-username").value.trim();
+    const password = $("dwn-account-password").value;
+    const token = $("dwn-account-token").value.trim();
+    if ((!username || !password) && !token) {
+      msg.textContent = "Enter the Downtify username and password, or a device token.";
+      return;
     }
-  });
-
-  $("downtify-profile-save").addEventListener("click", async () => {
-    const btn = $("downtify-profile-save");
-    const msg = $("downtify-profile-msg");
     btn.disabled = true;
-    msg.textContent = "Saving…";
+    msg.textContent = "Adding account…";
     try {
-      const value = $("downtify-profile").value.trim();
-      await api("/api/settings", { method: "POST", body: { downtify_profile: value } });
-      state.profileDirty = false;
-      msg.textContent = value
-        ? `Saved. Liked Songs folder owner is ${value}. Run Sync playlists now to move a linked liked playlist.`
-        : "Saved. Liked Songs uses the connected Downtify login. Run Sync playlists now to move a linked liked playlist.";
+      const body = token ? { username, token } : { username, password };
+      const data = await api("/api/downtify/accounts", { method: "POST", body });
+      const account = data.account || {};
+      $("dwn-account-password").value = "";
+      $("dwn-account-token").value = "";
+      msg.textContent = account.warning
+        ? `Added ${account.username || username}. ${account.warning}`
+        : `Added ${account.username || username}. Run Sync playlists now to copy their Liked Songs into their folder.`;
       await refreshStatus();
     } catch (err) {
       msg.textContent = err.message;
     } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $("dwn-account-add").addEventListener("click", addDowntifyAccount);
+  for (const id of ["dwn-account-username", "dwn-account-password", "dwn-account-token"]) {
+    $(id).addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addDowntifyAccount();
+      }
+    });
+  }
+  $("dwn-accounts-list").addEventListener("click", async (event) => {
+    const btn = event.target.closest(".dwn-account-remove");
+    if (!btn || btn.disabled) return;
+    const username = btn.dataset.username || "";
+    if (!username || !confirm(`Remove linked Downtify account "${username}"?`)) return;
+    const msg = $("dwn-account-msg");
+    btn.disabled = true;
+    msg.textContent = "Removing account…";
+    try {
+      await api("/api/downtify/accounts", { method: "DELETE", body: { username } });
+      msg.textContent = `Removed ${username}.`;
+      await refreshStatus();
+    } catch (err) {
+      msg.textContent = err.message;
       btn.disabled = false;
     }
   });

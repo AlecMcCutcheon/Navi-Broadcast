@@ -25,7 +25,9 @@ use std::time::Duration;
 
 pub const K_STATE: &str = "playlist_sync_state";
 pub const K_STATUS: &str = "playlist_sync_status";
-/// Downtify username that owns ownerless playlists (the Liked Songs row).
+/// Legacy Downtify username for the primary login's Liked Songs folder. Kept
+/// for setups saved before per-user linked accounts; new setups use each
+/// account's own username automatically.
 pub const K_PROFILE: &str = "downtify_profile";
 const LIKED_NAME: &str = "Downtify Liked Songs";
 
@@ -277,10 +279,26 @@ fn dwn_detail(lib: &Library, dwn_to_ib: &HashMap<String, i64>, ids: &[String]) -
         .collect()
 }
 
-/// Links the connected account can edit for a liked playlist's reverse sync.
-fn liked_owner_matches(state: &AppState, owner: &str) -> bool {
-    let user = crate::downtify::username(state);
-    user.trim().is_empty() || user.trim().eq_ignore_ascii_case(owner.trim())
+/// True when this playlist row came from the primary Downtify login.
+fn is_primary_account(state: &AppState, account: &str) -> bool {
+    let primary = crate::downtify::username(state);
+    account.trim().is_empty()
+        || (!primary.trim().is_empty() && primary.trim().eq_ignore_ascii_case(account.trim()))
+}
+
+/// Liked Songs can change Downtify likes only when the linked account owns
+/// that list. Admin accounts share one list, so another admin's list stays
+/// forward-only.
+fn liked_can_reverse(state: &AppState, pl: &DwnPlaylistInfo, owner: &str) -> bool {
+    let account = pl.account.trim();
+    if account.is_empty() || !account.eq_ignore_ascii_case(owner.trim()) {
+        return false;
+    }
+    if pl.account_admin {
+        let primary = crate::downtify::username(state);
+        return !primary.trim().is_empty() && primary.trim().eq_ignore_ascii_case(account);
+    }
+    true
 }
 
 struct ForwardPlan {
@@ -293,7 +311,7 @@ struct ForwardPlan {
     ib_cur: Vec<i64>,
     target: Vec<i64>,
     desired_ib: Vec<i64>,
-    desired_dwn: Vec<String>,
+    managed_dwn: Vec<String>,
     dwn_src_raw: Vec<String>,
     added: Vec<i64>,
     removed: Vec<i64>,
@@ -376,7 +394,7 @@ async fn forward_real(
     pair.ib_name = if pair.ib_name.trim().is_empty() { plan.ib_name.clone() } else { pair.ib_name.clone() };
     pair.base_dwn_src = plan.dwn_src_raw.clone();
     pair.base_ib_src = actual_ib;
-    pair.managed_dwn = plan.desired_dwn.clone();
+    pair.managed_dwn = plan.managed_dwn.clone();
     pair.last_sync = now_iso();
     pair.last_error = file_error;
     if created {
@@ -472,9 +490,13 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
         .map(|t| t.id.clone())
         .filter(|id| !id.is_empty())
         .collect();
-    let mut playlists = crate::downtify::fetch_playlists(state)
+    let (mut playlists, account_errors) = crate::downtify::fetch_all_playlists_with_errors(state, &liked_owner(state))
         .await
         .context("could not read Downtify playlists")?;
+    for err in account_errors {
+        state.log(format!("Playlists: {err}"));
+        report.errors.push(err);
+    }
     playlists.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     report.downtify_playlists = playlists.len();
 
@@ -533,9 +555,11 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
         let key = pair_key(&owner, &pl.name);
         let mut old_liked_key: Option<String> = None;
         let mut existing_pair = reverse_pair.or_else(|| ps.pairs.get(&key).cloned());
-        // When the profile setting changes the liked owner, keep the linked
-        // iBroadcast playlist and move it to the new owner's folder.
-        if existing_pair.is_none() && pl.liked {
+        // When the primary liked owner changes (legacy profile setting), keep
+        // the linked iBroadcast playlist and move it to the new owner's folder.
+        // Linked extra accounts get their own pair and never take another
+        // user's liked playlist.
+        if existing_pair.is_none() && pl.liked && is_primary_account(state, &pl.account) {
             if let Some((k, p)) = liked_migration_pair(&ps, &key, &pl.name, &lib) {
                 old_liked_key = Some(k);
                 existing_pair = Some(p);
@@ -732,6 +756,11 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                 }
                 continue;
             }
+            let managed_dwn: Vec<String> = dwn_src
+                .iter()
+                .filter(|d| dwn_to_ib.get(*d).map(|ib| target_i.contains(ib)).unwrap_or(false))
+                .cloned()
+                .collect();
             let plan = ForwardPlan {
                 downtify_name: pl.name.clone(),
                 owner: owner.clone(),
@@ -742,7 +771,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                 ib_cur: ib_cur_tracks.clone(),
                 target: target_i.clone(),
                 desired_ib: desired_ib.clone(),
-                desired_dwn: desired_dwn.clone(),
+                managed_dwn,
                 dwn_src_raw: dwn_src_raw.clone(),
                 added,
                 removed,
@@ -761,11 +790,11 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                     ps.pairs.insert(key, pair);
                 }
                 Err(err) => {
-                    let msg = format!("iBroadcast playlist \"{ib_name}\": {err}");
+                    let msg = format!("iBroadcast playlist \"{ib_name}\": {err:#}");
                     state.log(format!("Playlists: could not sync {msg}"));
                     report.errors.push(msg.clone());
                     if let Some(mut p) = existing_pair {
-                        p.last_error = Some(err.to_string());
+                        p.last_error = Some(format!("{err:#}"));
                         if let Some(old_key) = old_liked_key.as_deref() {
                             ps.pairs.remove(old_key);
                         }
@@ -795,7 +824,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                 }
             }
             if pl.liked {
-                if !liked_owner_matches(state, &owner) {
+                if !liked_can_reverse(state, pl, &owner) {
                     // Another Downtify user's liked list: forward sync only.
                     pair.base_ib_src = ib_cur_tracks.clone();
                     pair.base_dwn_src = dwn_src_raw.clone();
@@ -837,13 +866,13 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                 if needs {
                     let mut errors: Vec<String> = Vec::new();
                     for id in &add {
-                        if let Err(err) = crate::downtify::set_like(state, id, true).await {
-                            errors.push(err.to_string());
+                        if let Err(err) = crate::downtify::set_like_as(state, &pl.account, id, true).await {
+                            errors.push(format!("{err:#}"));
                         }
                     }
                     for id in &remove {
-                        if let Err(err) = crate::downtify::set_like(state, id, false).await {
-                            errors.push(err.to_string());
+                        if let Err(err) = crate::downtify::set_like_as(state, &pl.account, id, false).await {
+                            errors.push(format!("{err:#}"));
                         }
                     }
                     if errors.is_empty() {
@@ -938,7 +967,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                 continue;
             }
             if needs {
-                match crate::downtify::edit_playlist_tracks(state, &pl.name, &add, &remove).await {
+                match crate::downtify::edit_playlist_tracks_as(state, &pl.account, &pl.name, &add, &remove).await {
                     Ok(()) => {
                         report.dwn_updated += 1;
                         report.tracks_added += add.len();
@@ -973,10 +1002,10 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                         );
                     }
                     Err(err) => {
-                        let msg = format!("Downtify playlist \"{}\": {err}", pl.name);
+                        let msg = format!("Downtify playlist \"{}\": {err:#}", pl.name);
                         state.log(format!("Playlists: could not update {msg}"));
                         report.errors.push(msg);
-                        pair.last_error = Some(err.to_string());
+                        pair.last_error = Some(format!("{err:#}"));
                     }
                 }
             } else {
@@ -1272,7 +1301,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
 
     // Re-read Downtify after writes so the saved source lists match Downtify.
     if any_dwn_write {
-        match crate::downtify::fetch_playlists(state).await {
+        match crate::downtify::fetch_all_playlists(state, &liked_owner(state)).await {
             Ok(fresh) => {
                 let mut fresh_by_name: HashMap<String, Vec<DwnPlaylistInfo>> = HashMap::new();
                 for p in fresh {
@@ -1434,6 +1463,7 @@ pub fn status_json(state: &AppState) -> Value {
         "auto": auto,
         "profile_owner": profile_owner(state),
         "liked_owner": liked_owner(state),
+        "accounts": crate::downtify::account_list(state),
         "last_run": last_run,
         "last_result": last_result,
         "last_error": stored.last_error,

@@ -354,21 +354,25 @@ pub async fn sync_folders(state: &AppState, dry: bool, only: Option<(i64, String
                 }
                 continue;
             }
-            match state.ib.playlist_update(source_id, Some(&remaining), None, None).await {
-                Ok(()) => {
-                    if let Some(folder) = folders.get_mut(&source_id) {
-                        folder.children = remaining;
+            match empty_or_update_folder(state, source_id, &folders[&source_id].children, pid).await {
+                Ok(remaining) => {
+                    if remaining.is_empty() {
+                        folders.remove(&source_id);
+                        if managed.remove(&source_id).is_some() {
+                            managed_changed = true;
+                        }
                     }
                     wrote = true;
                     moved_from.push(source_name.clone());
                     state.log(format!(
-                        "Playlist folders: moved \"{name}\" out of folder \"{source_name}\""
+                        "Playlist folders: moved \"{name}\" out of folder \"{source_name}\"{}",
+                        if remaining.is_empty() { " (deleted the empty folder)" } else { "" }
                     ));
                 }
                 Err(err) => {
                     removal_failed = true;
                     let msg = format!(
-                        "could not remove playlist \"{name}\" from folder \"{source_name}\": {err}"
+                        "could not remove playlist \"{name}\" from folder \"{source_name}\": {err:#}"
                     );
                     state.log(format!("Playlist folders: {msg}"));
                     report.errors.push(msg);
@@ -533,6 +537,28 @@ pub async fn ensure_user_folder(state: &AppState, user: &str) -> Result<i64> {
     Ok(fid)
 }
 
+/// iBroadcast refuses `updateplaylist` with an empty `tracks` list. When the
+/// playlist is the last child, delete the now-empty folder instead; the child
+/// playlist stays in the library.
+async fn empty_or_update_folder(
+    state: &AppState,
+    folder_id: i64,
+    children: &[i64],
+    remove_playlist_id: i64,
+) -> Result<Vec<i64>> {
+    let remaining: Vec<i64> = children
+        .iter()
+        .copied()
+        .filter(|child| *child != remove_playlist_id)
+        .collect();
+    if remaining.is_empty() {
+        state.ib.playlist_delete(folder_id).await?;
+    } else {
+        state.ib.playlist_update(folder_id, Some(&remaining), None, None).await?;
+    }
+    Ok(remaining)
+}
+
 /// Remove a playlist from every managed folder except its target folder.
 /// Holds the folder lock so it cannot race with folder sync. Returns the
 /// names of the folders it was removed from.
@@ -559,12 +585,9 @@ pub async fn remove_from_other_managed_folders(
         if !children.contains(&playlist_id) {
             continue;
         }
-        let remaining: Vec<i64> = children.into_iter().filter(|c| *c != playlist_id).collect();
-        state
-            .ib
-            .playlist_update(folder_id, Some(&remaining), None, None)
+        empty_or_update_folder(state, folder_id, &children, playlist_id)
             .await
-            .map_err(|err| anyhow!("could not remove playlist {playlist_id} from folder \"{owner}\": {err}"))?;
+            .map_err(|err| anyhow!("could not remove playlist {playlist_id} from folder \"{owner}\": {err:#}"))?;
         moved_from.push(owner);
     }
     if !moved_from.is_empty() {
@@ -666,18 +689,18 @@ pub async fn cleanup_deleted_playlist(state: &AppState, playlist_id: i64) {
         if !children.contains(&playlist_id) {
             continue;
         }
-        let remaining: Vec<i64> = children.into_iter().filter(|child| *child != playlist_id).collect();
         let name = val_str(pl, "name");
-        match state.ib.playlist_update(folder_id, Some(&remaining), None, None).await {
-            Ok(()) => {
+        match empty_or_update_folder(state, folder_id, &children, playlist_id).await {
+            Ok(remaining) => {
                 wrote = true;
                 state.log(format!(
-                    "Playlist folders: removed deleted playlist {playlist_id} from folder \"{name}\""
+                    "Playlist folders: removed deleted playlist {playlist_id} from folder \"{name}\"{}",
+                    if remaining.is_empty() { " (deleted the empty folder)" } else { "" }
                 ));
             }
             Err(err) => {
                 state.log(format!(
-                    "Playlist folders: could not remove deleted playlist {playlist_id} from folder \"{name}\": {err}"
+                    "Playlist folders: could not remove deleted playlist {playlist_id} from folder \"{name}\": {err:#}"
                 ));
             }
         }
