@@ -446,7 +446,7 @@ pub fn setup_info(state: &AppState) -> Value {
     let step5_detail = if step5_done {
         "Download sync is on. New iBroadcast songs are downloaded on the schedule and with Sync now.".to_string()
     } else if !can_enable {
-        "Locked until steps 1 to 4 are done.".to_string()
+        "Locked until the steps above are done.".to_string()
     } else {
         "Turn on Enable download sync to start downloading new iBroadcast songs into the shared folder.".to_string()
     };

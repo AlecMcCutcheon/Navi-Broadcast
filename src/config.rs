@@ -27,6 +27,8 @@ pub struct Config {
     pub pending_upload_retry_seconds: u64,
     /// Base pause before retrying an iBroadcast API call that hit its rate limit.
     pub ib_rate_limit_pause_ms: u64,
+    /// Wait after a temporary iBroadcast token refresh failure before trying again.
+    pub ib_refresh_retry_ms: u64,
     pub client_name: String,
     pub version: String,
     pub device_name: String,
@@ -69,6 +71,7 @@ impl Default for Config {
             upload_confirm_interval_ms: 5_000,
             pending_upload_retry_seconds: 60,
             ib_rate_limit_pause_ms: 2500,
+            ib_refresh_retry_ms: 15_000,
             client_name: "navi-broadcast".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             device_name: env::var("HOSTNAME").unwrap_or_else(|_| "navi-broadcast".to_string()),
@@ -136,6 +139,7 @@ impl Config {
         cfg.upload_confirm_interval_ms = env_u64("NAVI_UPLOAD_CONFIRM_INTERVAL_SECONDS", 5).clamp(1, 300) * 1000;
         cfg.pending_upload_retry_seconds = env_u64("NAVI_PENDING_UPLOAD_RETRY_SECONDS", 60).min(3600);
         cfg.ib_rate_limit_pause_ms = env_u64("NAVI_IB_RATE_LIMIT_PAUSE_MS", 2500).clamp(50, 30_000);
+        cfg.ib_refresh_retry_ms = env_u64("NAVI_IB_REFRESH_RETRY_MS", 15_000).min(300_000);
         cfg.client_id = env_or("IBROADCAST_CLIENT_ID", "");
         cfg.client_secret = env_or("IBROADCAST_CLIENT_SECRET", "");
         cfg.sync_interval_seconds = env_u64("NAVI_SYNC_INTERVAL_SECONDS", 3600);

@@ -40,7 +40,7 @@
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
   async function api(path, options = {}) {
-    const opts = { credentials: "same-origin", headers: {}, ...options };
+    const opts = { credentials: "same-origin", cache: "no-store", headers: {}, ...options };
     if (opts.body !== undefined && typeof opts.body !== "string") {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
@@ -334,12 +334,13 @@
       ? "Repair & tag sync is ON: mapped local repairs, tag edits and cover changes are sent to iBroadcast when a sync runs, edits made in iBroadcast on mapped songs are applied to the local files, and new Downtify songs are uploaded. Pending uploads are retried automatically by the timer when download sync is on and What-if is off. What-if mode lists them without changing anything."
       : "Repair & tag sync is OFF: local repairs and tag edits stay local, iBroadcast edits are not applied to local files, and full sync does not upload new Downtify songs. Downloads from iBroadcast still continue; the Upload missing songs button still works and finishes pending uploads when pressed.";
     // Setup checklist and status view gating
+    const { lockedHint } = setupProgress(data.setup);
     $("sync-now").disabled = !(data.setup && data.setup.ready_for_sync);
-    $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : "Finish the setup checklist and turn on download sync first.";
+    $("sync-now").title = data.setup && data.setup.ready_for_sync ? "" : lockedHint;
     const readyNext = !!(data.setup && data.setup.ready_to_enable_download);
     $("sync-next").disabled = !readyNext || !!sync.running || state.nextBusy;
     $("sync-next").title = !readyNext
-      ? "Finish checklist steps 1 to 4 first."
+      ? lockedHint
       : (sync.running
         ? "Wait for the current sync to finish."
         : (dry
@@ -499,9 +500,21 @@
 
   // -- Setup checklist -------------------------------------------------------
 
+  function setupProgress(setup) {
+    const steps = (setup && setup.steps) || [];
+    const pendingIdx = steps.findIndex((s) => !s.done);
+    const pendingLabel = pendingIdx >= 0 ? steps[pendingIdx].title : "";
+    return {
+      steps,
+      pendingIdx,
+      pendingLabel,
+      lockedHint: pendingLabel ? `Locked. Next: ${pendingLabel}.` : "Locked until the setup checklist is done.",
+    };
+  }
+
   function renderSetup(setup, data) {
     if (!setup) return;
-    const steps = setup.steps || [];
+    const { steps, pendingIdx, lockedHint } = setupProgress(setup);
     $("checklist-steps").innerHTML = steps.map((s) => `
       <li class="check-step ${s.done ? "done" : ""}">
         <span class="mark">${s.done ? "✓" : "•"}</span>
@@ -509,12 +522,12 @@
       </li>`).join("");
     const next = setup.next_step;
     const badge = $("checklist-next");
-    if (next === "done") {
+    if (next === "done" || pendingIdx < 0) {
       badge.textContent = "All steps done";
       badge.className = "badge ok";
     } else {
       const idx = steps.findIndex((s) => s.id === next);
-      badge.textContent = `Next: step ${idx >= 0 ? idx + 1 : 1}`;
+      badge.textContent = `Next: step ${(idx >= 0 ? idx : pendingIdx) + 1}`;
       badge.className = "badge warn";
     }
     const d = setup.downtify || {};
@@ -524,6 +537,8 @@
     if (d.username && !state.downUrlDirty && document.activeElement !== $("downtify-username") && !$("downtify-username").value) {
       $("downtify-username").value = d.username;
     }
+    const downSetup = $("downtify-setup");
+    if (downSetup) downSetup.classList.toggle("hidden", !!d.connected);
     $("downtify-disconnect").classList.toggle("hidden", !d.connected);
     let downStatus = "Not connected.";
     if (d.connected) {
@@ -544,15 +559,15 @@
     }
     const both = !!(d.connected && data && data.ibroadcast && data.ibroadcast.connected);
     $("scan-link-btn").disabled = !both || state.scanBusy;
-    $("scan-link-btn").title = both ? "" : "Finish steps 1 and 2 first.";
+    $("scan-link-btn").title = both ? "" : lockedHint;
     const linked = both && !!setup.link;
     $("recheck-btn").disabled = !linked || state.recheckBusy;
-    $("recheck-btn").title = linked ? "" : "Run Scan & link first.";
+    $("recheck-btn").title = linked ? "" : lockedHint;
     const uploadRunning = !!(data && data.sync && data.sync.running);
     const uploadDry = !!(data && data.sync && data.sync.dry_run);
     $("fix-covers-btn").disabled = !linked || state.fixCoversBusy || uploadRunning;
     $("fix-covers-btn").title = !linked
-      ? "Finish checklist steps 1 to 3 first."
+      ? lockedHint
       : (uploadRunning
         ? "Wait for the current sync to finish."
         : (uploadDry
@@ -560,7 +575,7 @@
           : "Find Downtify songs with no cover art and add the iBroadcast cover."));
     $("upload-missing-btn").disabled = !linked || state.uploadBusy || uploadRunning;
     $("upload-missing-btn").title = !linked
-      ? "Finish checklist steps 1 to 3 first."
+      ? lockedHint
       : (uploadRunning
         ? "Wait for the current sync to finish."
         : (uploadDry
@@ -578,7 +593,7 @@
     } else if (canEnable) {
       $("download-sync-msg").textContent = "Ready. Turn this on to allow downloads from iBroadcast.";
     } else {
-      $("download-sync-msg").textContent = "Locked until steps 1 to 4 are done.";
+      $("download-sync-msg").textContent = lockedHint;
     }
   }
 

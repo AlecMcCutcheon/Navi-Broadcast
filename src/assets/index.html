@@ -71,25 +71,29 @@
           <ol id="checklist-steps" class="checklist"></ol>
           <div class="stack">
             <div id="step-downtify" class="step-body">
-              <h3>Step 1: Downtify API details</h3>
-              <p class="muted small">Downtify gives each song a stable track ID and serves its library at <code>/api/v1/library</code> (port 8000 by default). Enter the address this server can reach, for example <code>http://downtify:8000</code>. Username and password are used once to get a device token; the password is never stored. If Downtify has accounts turned off, leave both empty.</p>
-              <form id="downtify-form" class="stack">
-                <div class="row wrap">
-                  <label class="grow">Downtify URL<input id="downtify-url" autocomplete="off" placeholder="http://downtify:8000" required></label>
-                  <label>Username<input id="downtify-username" autocomplete="off" placeholder="Downtify login"></label>
-                  <label>Password<input id="downtify-password" type="password" autocomplete="off" placeholder="Never stored"></label>
-                </div>
-                <details><summary>Use a Downtify token instead</summary>
-                  <label>Token<input id="downtify-token" autocomplete="off" placeholder="dtfy_…"></label>
-                  <p class="muted small">A token from Downtify's <code>POST /api/auth/token</code>. Leave blank to use username and password.</p>
-                </details>
-                <p id="downtify-error" class="error hidden"></p>
-                <div class="row wrap gap">
-                  <button type="submit" class="btn primary">Connect Downtify</button>
-                  <button id="downtify-disconnect" type="button" class="btn danger hidden">Disconnect Downtify</button>
-                  <span id="downtify-status" class="muted small"></span>
-                </div>
-              </form>
+              <div id="downtify-setup" class="stack">
+                <h3>Step 1: Downtify API details</h3>
+                <p class="muted small">Downtify gives each song a stable track ID and serves its library at <code>/api/v1/library</code> (port 8000 by default). Enter the address this server can reach, for example <code>http://downtify:8000</code>. Username and password are used once to get a device token; the password is never stored. If Downtify has accounts turned off, leave both empty.</p>
+                <form id="downtify-form" class="stack">
+                  <div class="row wrap">
+                    <label class="grow">Downtify URL<input id="downtify-url" autocomplete="off" placeholder="http://downtify:8000" required></label>
+                    <label>Username<input id="downtify-username" autocomplete="off" placeholder="Downtify login"></label>
+                    <label>Password<input id="downtify-password" type="password" autocomplete="off" placeholder="Never stored"></label>
+                  </div>
+                  <details><summary>Use a Downtify token instead</summary>
+                    <label>Token<input id="downtify-token" autocomplete="off" placeholder="dtfy_…"></label>
+                    <p class="muted small">A token from Downtify's <code>POST /api/auth/token</code>. Leave blank to use username and password.</p>
+                  </details>
+                  <p id="downtify-error" class="error hidden"></p>
+                  <div class="row wrap gap">
+                    <button type="submit" class="btn primary">Connect Downtify</button>
+                  </div>
+                </form>
+              </div>
+              <div class="row wrap gap">
+                <button id="downtify-disconnect" type="button" class="btn danger hidden">Disconnect Downtify</button>
+                <span id="downtify-status" class="muted small"></span>
+              </div>
             </div>
             <div id="step-link" class="step-body stack">
               <div class="row wrap gap">
@@ -107,7 +111,7 @@
                 <button id="upload-missing-btn" type="button" class="btn primary">Upload missing songs to iBroadcast</button>
                 <span id="upload-missing-msg" class="muted small"></span>
               </div>
-              <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs steps 1 to 3 done. With What-if on it only previews. After each upload it waits up to 4 minutes for iBroadcast to list the song (searching by title, artist and length if needed), then uploads it again once if it still does not show. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on, and retry pending uploads by themselves when download sync is on and What-if is off.</span>
+              <span class="muted small">Uploads every Downtify song that has no iBroadcast match yet. Songs in the shared music folder are read from there; songs in Downtify's slskd/ext folder are read from Downtify. Songs already in iBroadcast with the same audio are skipped. Needs Downtify, iBroadcast and Scan &amp; link done. With What-if on it only previews. After each upload it waits up to 4 minutes for iBroadcast to list the song (searching by title, artist and length if needed), then uploads it again once if it still does not show. The timer and Sync now also upload new Downtify songs when Repair &amp; tag sync is on, and retry pending uploads by themselves when download sync is on and What-if is off.</span>
             </div>
             <div id="step-download" class="step-body stack">
               <label class="switch"><input id="download-sync-toggle" type="checkbox"><span class="slider"></span><span>Enable download sync from iBroadcast</span></label>
@@ -145,7 +149,7 @@
               </div>
               <p id="next-song-msg" class="muted small"></p>
             </form>
-            <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song. It needs checklist steps 1 to 4 (not step 5) and What-if off. <strong>Sync now</strong> runs one sync even while auto sync is paused. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
+            <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song. It needs Downtify, iBroadcast, Scan &amp; link and Recheck done (not step 5), and What-if off. <strong>Sync now</strong> runs one sync even while auto sync is paused. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
             <details open><summary>Recent log</summary><pre id="sync-logs" class="logs"></pre></details>
           </article>
 

@@ -119,6 +119,10 @@ struct Fake {
     rate_limit_remaining: usize,
     rate_limit_hits: usize,
     rate_limit_http_200: bool,
+    // Make OAuth refresh fail: status 503/400 and error text (empty = success).
+    refresh_fail_remaining: usize,
+    refresh_fail_status: u16,
+    refresh_fail_error: String,
     // Upload confirmation tests: hide new uploads from library reads, or reply
     // without an ID / with a wrong ID.
     hide_new_upload_checks: usize,
@@ -265,6 +269,12 @@ async fn fake_token(State(fake): State<FakeRef>, Form(form): Form<HashMap<String
             }
         }
         "refresh_token" => {
+            if data.refresh_fail_remaining > 0 {
+                data.refresh_fail_remaining -= 1;
+                let status = StatusCode::from_u16(data.refresh_fail_status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                let error = data.refresh_fail_error.clone();
+                return (status, Json(json!({"error": error, "error_description": error}))).into_response();
+            }
             data.token_counter += 1;
             let access = format!("access-{}", data.token_counter);
             data.valid_tokens.insert(access.clone());
@@ -1192,6 +1202,7 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     cfg.upload_confirm_interval_ms = 15;
     cfg.pending_upload_retry_seconds = 3600;
     cfg.ib_rate_limit_pause_ms = 100;
+    cfg.ib_refresh_retry_ms = 60;
     cfg.download_workers = 1;
     cfg.playlist_sync_interval_seconds = 0;
     tweak(&mut cfg);
@@ -1446,6 +1457,119 @@ async fn setup_login_api_key_and_pages() {
     let new_uri = subsonic_uri("ping", "admin", &new_key, &[]);
     let (_, value, _) = json_call(&ctx.app, "GET", &new_uri, None, &[]).await;
     assert_eq!(sub_body(&value)["status"], json!("ok"));
+}
+
+#[tokio::test]
+async fn ibroadcast_refresh_failure_keeps_login_unless_rejected() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["connected"], json!(true));
+    assert_eq!(st["setup"]["next_step"], json!("done"), "{st}");
+
+    // A temporary OAuth outage while refreshing must not clear the saved login.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.valid_tokens.clear();
+        f.refresh_fail_remaining = 1;
+        f.refresh_fail_status = 503;
+        f.refresh_fail_error = "temporarily_unavailable".into();
+    }
+    let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "temporary refresh failure: {failed}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["connected"], json!(true), "a temporary refresh failure must keep the account connected: {st}");
+    assert!(ctx.state.store.get_setting("ib_token").is_some(), "the saved token must stay");
+    assert_eq!(st["setup"]["next_step"], json!("done"), "the checklist must stay done: {st}");
+    assert_eq!(st["setup"]["ready_for_sync"], json!(true), "download sync must stay ready: {st}");
+
+    // A second call inside the retry cooldown fails fast and does not call OAuth.
+    let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "cooldown recheck: {failed}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["connected"], json!(true), "cooldown must keep the account connected: {st}");
+
+    // After the cooldown the refresh works again, so the account recovers without reconnecting.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (status, ok, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck after the outage: {ok}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["connected"], json!(true));
+    assert_eq!(st["library"]["tracks"], json!(3), "{st}");
+
+    // 4xx proxy/request errors, rate limits and odd 200 replies must all keep the saved login.
+    for (code, error) in [
+        (400, "invalid_request"),
+        (403, "forbidden"),
+        (404, "not_found"),
+        (429, "too_many_requests"),
+        (200, "temporarily_unavailable"),
+    ] {
+        {
+            let mut f = ctx.fake.lock().unwrap();
+            f.valid_tokens.clear();
+            f.refresh_fail_remaining = 1;
+            f.refresh_fail_status = code;
+            f.refresh_fail_error = error.into();
+        }
+        let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "refresh status {code}: {failed}");
+        let st = get_status(&ctx, &cookie).await;
+        assert_eq!(st["ibroadcast"]["connected"], json!(true), "refresh status {code} must keep the login: {st}");
+        assert!(ctx.state.store.get_setting("ib_token").is_some(), "refresh status {code} must keep the token");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (status, ok, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+        assert_eq!(status, StatusCode::OK, "recheck after refresh status {code}: {ok}");
+        let st = get_status(&ctx, &cookie).await;
+        assert_eq!(st["ibroadcast"]["connected"], json!(true), "{st}");
+    }
+
+    // An explicit dead-grant rejection from the OAuth server still disconnects the account.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.valid_tokens.clear();
+        f.refresh_fail_remaining = 1;
+        f.refresh_fail_status = 400;
+        f.refresh_fail_error = "invalid_grant".into();
+    }
+    let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "rejected refresh: {failed}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["connected"], json!(false), "a rejected refresh must disconnect: {st}");
+    assert!(ctx.state.store.get_setting("ib_token").is_none(), "a rejected token must be removed");
+    assert_eq!(st["setup"]["next_step"], json!("ibroadcast"), "{st}");
+    assert_eq!(st["setup"]["ready_for_sync"], json!(false), "{st}");
+}
+
+#[tokio::test]
+async fn device_start_keeps_saved_client_secret_when_left_blank() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/device/start", Some(json!({"client_id": "my-app-id", "client_secret": "my-secret"})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "device start: {started}");
+    assert_eq!(ctx.state.ib.client_creds().1, "my-secret");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["has_client_secret"], json!(true), "{st}");
+
+    // The optional secret field is blank in the form. Reconnecting the same app must keep it.
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/device/start", Some(json!({"client_id": "my-app-id", "client_secret": ""})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "device start without secret: {started}");
+    assert_eq!(ctx.state.ib.client_creds(), ("my-app-id".to_string(), "my-secret".to_string()));
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["has_client_secret"], json!(true), "{st}");
+
+    // A different app id must not reuse the old app's secret.
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/device/start", Some(json!({"client_id": "other-app", "client_secret": ""})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "device start for another app: {started}");
+    assert_eq!(ctx.state.ib.client_creds(), ("other-app".to_string(), String::new()));
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["ibroadcast"]["has_client_secret"], json!(false), "{st}");
 }
 
 #[tokio::test]

@@ -76,6 +76,14 @@ pub struct DevicePoll {
     pub interval: u64,
 }
 
+#[derive(Debug)]
+enum RefreshError {
+    /// The OAuth server rejected the saved login; the account must connect again.
+    Rejected(String),
+    /// Network, server or rate-limit trouble; keep the saved login and retry.
+    Temporary(String),
+}
+
 pub struct IBClient {
     pub cfg: Config,
     pub http: reqwest::Client,
@@ -93,6 +101,10 @@ pub struct IBClient {
     /// Successful calls since the last rate-limit reply; clears the extra gap
     /// after a steady run of normal replies.
     api_successes: AtomicU64,
+    /// Do not call OAuth again before this time after a temporary refresh failure.
+    refresh_retry_after: Mutex<Option<std::time::Instant>>,
+    /// Last temporary refresh error, so a cooldown skip still reports the reason.
+    refresh_last_error: Mutex<Option<String>>,
 }
 
 impl IBClient {
@@ -117,6 +129,8 @@ impl IBClient {
             api_next_allowed: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             api_gap_ms: AtomicU64::new(0),
             api_successes: AtomicU64::new(0),
+            refresh_retry_after: Mutex::new(None),
+            refresh_last_error: Mutex::new(None),
         }
     }
 
@@ -208,11 +222,15 @@ impl IBClient {
     fn save_token(&self, token: Token) {
         let _ = self.store.set_json(TKEY_TOKEN, &token);
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+        *self.refresh_retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.refresh_last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn clear_token(&self) {
         let _ = self.store.delete_setting(TKEY_TOKEN);
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.refresh_retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.refresh_last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn disconnect(&self) {
@@ -236,9 +254,9 @@ impl IBClient {
         Ok((status, data))
     }
 
-    async fn refresh_locked(&self, current: &Token) -> Result<Token> {
+    async fn refresh_locked(&self, current: &Token) -> std::result::Result<Token, RefreshError> {
         if current.refresh_token.is_empty() {
-            bail!("no refresh token");
+            return Err(RefreshError::Rejected("no refresh token".to_string()));
         }
         let (client_id, client_secret) = self.client_creds();
         let mut form: Vec<(&str, String)> = vec![
@@ -249,10 +267,40 @@ impl IBClient {
         if !client_secret.is_empty() {
             form.push(("client_secret", client_secret));
         }
-        let (status, data) = self.token_request(&form).await?;
+        let (status, data) = match self.token_request(&form).await {
+            Ok(reply) => reply,
+            Err(err) => return Err(RefreshError::Temporary(format!("{err:#}"))),
+        };
         let access = data.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
         if !status.is_success() || access.is_empty() {
-            bail!("{}", data.get("error_description").and_then(|v| v.as_str()).unwrap_or("token refresh rejected"));
+            let error_code = data
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let description = data
+                .get("error_description")
+                .or_else(|| data.get("error"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "token refresh rejected".to_string());
+            // Only an OAuth error that says the saved grant is dead may clear the
+            // saved login. Outages, timeouts, rate limits, proxy errors and other
+            // 4xx replies must keep the token so the account stays connected.
+            let dead_grant = matches!(
+                error_code.as_str(),
+                "invalid_grant" | "expired_token" | "invalid_token" | "access_denied"
+            );
+            return Err(if dead_grant
+                && !status.is_server_error()
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                && !Self::is_rate_limit_message(&description)
+            {
+                RefreshError::Rejected(description)
+            } else {
+                RefreshError::Temporary(description)
+            });
         }
         let refresh = data
             .get("refresh_token")
@@ -270,19 +318,46 @@ impl IBClient {
             bail!("iBroadcast account is not connected");
         };
         if force || token.expires_at <= now_unix() + 30 {
+            let retry_ms = self.cfg.ib_refresh_retry_ms;
+            if retry_ms > 0 {
+                let waiting = self
+                    .refresh_retry_after
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map(|until| std::time::Instant::now() < until)
+                    .unwrap_or(false);
+                if waiting {
+                    if !force && token.expires_at > now_unix() {
+                        return Ok(token.access_token);
+                    }
+                    let last = self
+                        .refresh_last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| "temporary failure".to_string());
+                    bail!("iBroadcast could not refresh the login recently; the saved account is kept for the next try ({last})");
+                }
+            }
             match self.refresh_locked(&token).await {
                 Ok(new_token) => {
                     let access = new_token.access_token.clone();
                     self.save_token(new_token);
                     return Ok(access);
                 }
-                Err(err) => {
-                    if token.expires_at <= now_unix() || force {
-                        self.clear_token();
-                        bail!("iBroadcast session expired, reconnect the account ({err})");
+                Err(RefreshError::Rejected(err)) => {
+                    self.clear_token();
+                    bail!("iBroadcast session expired, reconnect the account ({err})");
+                }
+                Err(RefreshError::Temporary(err)) => {
+                    *self.refresh_retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now() + Duration::from_millis(retry_ms));
+                    *self.refresh_last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                    if !force && token.expires_at > now_unix() {
+                        // Still valid for a few seconds; keep using it.
+                        return Ok(token.access_token);
                     }
-                    // Still valid for a few seconds; keep using it.
-                    return Ok(token.access_token);
+                    bail!("iBroadcast could not refresh the login right now; the saved account is kept for the next try ({err})");
                 }
             }
         }
@@ -499,16 +574,27 @@ impl IBClient {
 
     // -- OAuth device flow -------------------------------------------------
     pub async fn device_start(&self, client_id: &str, client_secret: &str) -> Result<DeviceStart> {
-        if client_id.trim().is_empty() {
+        let client_id = client_id.trim();
+        if client_id.is_empty() {
             bail!("Enter your iBroadcast app Client ID first");
         }
-        self.save_creds(client_id.trim(), client_secret.trim());
+        // The form never shows the saved secret. Keep it when the user leaves the
+        // optional secret field blank for the same app; only clear it for a new app.
+        let (saved_id, saved_secret) = self.client_creds();
+        let client_secret = if !client_secret.trim().is_empty() {
+            client_secret.trim().to_string()
+        } else if saved_id.trim() == client_id {
+            saved_secret
+        } else {
+            String::new()
+        };
+        self.save_creds(client_id, &client_secret);
         let scope = self.cfg.scopes.join(" ");
         let url = format!("{}/device/code", self.cfg.oauth_url);
         let resp = self
             .http
             .get(&url)
-            .query(&[("client_id", client_id.trim()), ("scope", scope.as_str())])
+            .query(&[("client_id", client_id), ("scope", scope.as_str())])
             .send()
             .await
             .context("contact iBroadcast OAuth server")?;
@@ -546,8 +632,8 @@ impl IBClient {
             interval,
             expires_at: now_unix() + expires_in as i64,
             last_poll: 0,
-            client_id: client_id.trim().to_string(),
-            client_secret: client_secret.trim().to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.clone(),
             state: "pending".to_string(),
             error: None,
         };

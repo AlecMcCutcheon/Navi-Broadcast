@@ -293,6 +293,7 @@ No connection details or map data are kept anywhere else in the container. The `
 | `NAVI_SYNC_WORKERS` | `3` | Number of parallel sync workers (1 to 8). They write local changes, send tag and cover changes to iBroadcast, and upload Downtify songs at the same time. Shared state is locked; audio replacements run one at a time so playlist updates stay consistent. |
 | `NAVI_SIDE_SYNC_INTERVAL_SECONDS` | `15` | How often the background sync pass checks for new songs and edits while downloads are running (0 turns it off). A queued Sync now request wakes it at once. |
 | `NAVI_IB_RATE_LIMIT_PAUSE_MS` | `2500` | Base pause in milliseconds before retrying an iBroadcast API call that hit its rate limit. Retries pause all sync workers for longer on each repeat, then widen the spacing between API calls. |
+| `NAVI_IB_REFRESH_RETRY_MS` | `15000` | Wait after a temporary iBroadcast login refresh failure before trying again. The saved account stays connected during outages and rate limits; only an explicit rejected login asks you to reconnect. |
 | `NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS` | `60` | Seconds between automatic two-way playlist syncs; `0` turns the playlist timer off. |
 | `NAVI_DOWNLOAD_QUALITY` | `orig` | `orig` or `128`. Can also be changed in the UI. |
 | `NAVI_DOWNTIFY_URL` | empty | Optional default Downtify URL (for example `http://downtify:8000`). The URL and login are normally entered in the setup checklist. |

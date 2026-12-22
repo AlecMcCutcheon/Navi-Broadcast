@@ -12,7 +12,7 @@ use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -234,8 +234,15 @@ fn with_cookie(status: StatusCode, cookie: String, body: Value) -> Response {
 
 // -- Static pages ---------------------------------------------------------------
 
-async fn index_html() -> Html<&'static str> {
-    Html(include_str!("assets/index.html"))
+async fn index_html() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("assets/index.html"),
+    )
+        .into_response()
 }
 
 async fn app_js() -> Response {
