@@ -429,24 +429,37 @@ fn parse_track(raw: &Value) -> Option<DwnTrack> {
     Some(track)
 }
 
-/// Connect to Downtify: token, username + password, or no login when the
-/// Downtify server has accounts turned off. The password is never stored.
-pub async fn connect(state: &AppState, url: &str, username: &str, password: &str, token: &str) -> Result<DwnSnapshot> {
-    let base = normalize_url(url);
-    if base.is_empty() {
-        bail!("Enter the Downtify URL, for example http://downtify:8000");
-    }
-    let token = token.trim().to_string();
-    let username = username.trim().to_string();
-    let password = password.to_string();
+struct ResolvedConnection {
+    base: String,
+    token: Option<String>,
+    open: bool,
+    username: String,
+    snap: DwnSnapshot,
+}
 
+/// Check one Downtify URL and login and read its library. Nothing is saved
+/// until the login and the library read both work.
+async fn resolve_connection(
+    state: &AppState,
+    base: &str,
+    username: &str,
+    password: &str,
+    token: &str,
+    saved_token: Option<&str>,
+) -> Result<ResolvedConnection> {
     // 1) Explicit token.
     if !token.is_empty() {
-        let snap = fetch_library(&state.http, &base, Some(&token))
+        let snap = fetch_library(&state.http, base, Some(token))
             .await
             .map_err(|e| anyhow!("Could not read the Downtify library with this URL and token. {e}"))?;
-        let actual_user = account_username(state, &base, &token).await.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
-        return save_connected(state, &base, Some(&token), false, &actual_user, snap).await;
+        let actual_user = account_username(state, base, token).await.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
+        return Ok(ResolvedConnection {
+            base: base.to_string(),
+            token: Some(token.to_string()),
+            open: false,
+            username: actual_user,
+            snap,
+        });
     }
 
     // 2) Username and password: exchange them once for a device token.
@@ -469,10 +482,16 @@ pub async fn connect(state: &AppState, url: &str, username: &str, password: &str
         let text = resp.text().await.unwrap_or_default();
         if status.as_u16() == 409 {
             // Accounts are turned off on this Downtify server: connect without a token.
-            let snap = fetch_library(&state.http, &base, None)
+            let snap = fetch_library(&state.http, base, None)
                 .await
                 .map_err(|e| anyhow!("Downtify has no accounts turned on, and the open library could not be read. {e}"))?;
-            return save_connected(state, &base, None, true, "", snap).await;
+            return Ok(ResolvedConnection {
+                base: base.to_string(),
+                token: None,
+                open: true,
+                username: String::new(),
+                snap,
+            });
         }
         if !status.is_success() {
             let msg = if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -492,54 +511,112 @@ pub async fn connect(state: &AppState, url: &str, username: &str, password: &str
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("Downtify login reply has no token"))?;
-        let snap = fetch_library(&state.http, &base, Some(&new_token))
+        let snap = fetch_library(&state.http, base, Some(&new_token))
             .await
             .map_err(|e| anyhow!("Logged in to Downtify, but could not read its library. {e}"))?;
-        let actual_user = account_username(state, &base, &new_token).await.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
-        return save_connected(state, &base, Some(&new_token), false, &actual_user, snap).await;
+        let actual_user = account_username(state, base, &new_token).await.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
+        return Ok(ResolvedConnection {
+            base: base.to_string(),
+            token: Some(new_token),
+            open: false,
+            username: actual_user,
+            snap,
+        });
     }
 
-    // 3) No credentials: try the open library (accounts turned off).
-    match fetch_library(&state.http, &base, None).await {
-        Ok(snap) => save_connected(state, &base, None, true, "", snap).await,
+    // 3) Saved token: lets a credential update change the URL or username
+    // without entering the password again.
+    if let Some(saved) = saved_token.map(str::trim).filter(|t| !t.is_empty()) {
+        let snap = fetch_library(&state.http, base, Some(saved)).await.map_err(|e| {
+            anyhow!("Could not read the Downtify library with the saved login. Enter the Downtify password or a new token. {e}")
+        })?;
+        let actual_user = account_username(state, base, saved).await.ok().filter(|u| !u.is_empty()).unwrap_or_else(|| username.to_string());
+        return Ok(ResolvedConnection {
+            base: base.to_string(),
+            token: Some(saved.to_string()),
+            open: false,
+            username: actual_user,
+            snap,
+        });
+    }
+
+    // 4) No credentials: try the open library (accounts turned off).
+    match fetch_library(&state.http, base, None).await {
+        Ok(snap) => Ok(ResolvedConnection {
+            base: base.to_string(),
+            token: None,
+            open: true,
+            username: String::new(),
+            snap,
+        }),
         Err(err) => bail!("Enter the Downtify username and password, or a Downtify token. ({err})"),
     }
 }
 
-async fn save_connected(
-    state: &AppState,
-    base: &str,
-    token: Option<&str>,
-    open: bool,
-    username: &str,
-    snap: DwnSnapshot,
-) -> Result<DwnSnapshot> {
-    state.store.set_setting(K_URL, base)?;
-    match token {
-        Some(t) if !t.is_empty() => {
+/// Connect to Downtify: token, username + password, or no login when the
+/// Downtify server has accounts turned off. The password is never stored.
+pub async fn connect(state: &AppState, url: &str, username: &str, password: &str, token: &str) -> Result<DwnSnapshot> {
+    let base = normalize_url(url);
+    if base.is_empty() {
+        bail!("Enter the Downtify URL, for example http://downtify:8000");
+    }
+    let conn = resolve_connection(state, &base, username.trim(), password, token.trim(), None).await?;
+    save_connected(state, conn, true).await
+}
+
+/// Update the saved Downtify URL and login without disconnecting. Track IDs,
+/// playlist links, the checklist and download sync stay as they are. The new
+/// login must work first, so a wrong password never replaces a working one.
+/// With no new password or token, the saved token is reused.
+pub async fn update_credentials(state: &AppState, url: &str, username: &str, password: &str, token: &str) -> Result<DwnSnapshot> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Use Connect Downtify first.");
+    }
+    let base = if url.trim().is_empty() { saved_url(state) } else { normalize_url(url) };
+    if base.is_empty() {
+        bail!("Enter the Downtify URL, for example http://downtify:8000");
+    }
+    let saved = auth_token(state);
+    let conn = resolve_connection(state, &base, username.trim(), password, token.trim(), saved.as_deref()).await?;
+    save_connected(state, conn, false).await
+}
+
+async fn save_connected(state: &AppState, conn: ResolvedConnection, fresh_connection: bool) -> Result<DwnSnapshot> {
+    state.store.set_setting(K_URL, &conn.base)?;
+    match conn.token.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) => {
             state.store.set_setting(K_TOKEN, t)?;
         }
-        _ => {
+        None => {
             let _ = state.store.delete_setting(K_TOKEN);
         }
     }
-    state.store.set_setting(K_OPEN, if open { "true" } else { "false" })?;
-    if username.is_empty() {
+    state.store.set_setting(K_OPEN, if conn.open { "true" } else { "false" })?;
+    if conn.username.is_empty() {
         let _ = state.store.delete_setting(K_USER);
     } else {
-        state.store.set_setting(K_USER, username)?;
+        state.store.set_setting(K_USER, &conn.username)?;
     }
-    finish_connect(state, base.to_string(), username.to_string(), snap).await
+    finish_connect(state, conn.base, conn.username, conn.snap, fresh_connection).await
 }
 
-async fn finish_connect(state: &AppState, base: String, username: String, snap: DwnSnapshot) -> Result<DwnSnapshot> {
+async fn finish_connect(
+    state: &AppState,
+    base: String,
+    username: String,
+    snap: DwnSnapshot,
+    fresh_connection: bool,
+) -> Result<DwnSnapshot> {
     let _ = state.store.delete_setting(K_LAST_ERROR);
-    crate::setup::invalidate_connection(state, true);
+    if fresh_connection {
+        crate::setup::invalidate_connection(state, true);
+    }
     save_snapshot(state, &snap)?;
     let check = crate::setup::check_and_save_folder(state, &snap).await?;
     let who = if username.is_empty() { "open server" } else { username.as_str() };
+    let action = if fresh_connection { "connected" } else { "credentials updated" };
     state.log(format!(
-        "Downtify connected ({base}, {who}): {} track(s) in its library",
+        "Downtify {action} ({base}, {who}): {} track(s) in its library",
         snap.tracks.len()
     ));
     if check.ok {

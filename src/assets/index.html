@@ -84,13 +84,16 @@
                     <label>Token<input id="downtify-token" autocomplete="off" placeholder="dtfy_…"></label>
                     <p class="muted small">A token from Downtify's <code>POST /api/auth/token</code>. Leave blank to use username and password.</p>
                   </details>
+                  <p class="muted small">Already connected? Change the URL or login here and press <strong>Update credentials</strong>. Track IDs stay in place. Leave the password and token empty to keep the saved login.</p>
                   <p id="downtify-error" class="error hidden"></p>
                   <div class="row wrap gap">
-                    <button type="submit" class="btn primary">Connect Downtify</button>
+                    <button id="downtify-submit" type="submit" class="btn primary">Connect Downtify</button>
+                    <button id="downtify-cancel" type="button" class="btn hidden">Cancel</button>
                   </div>
                 </form>
               </div>
               <div class="row wrap gap">
+                <button id="downtify-update" type="button" class="btn hidden">Update Downtify credentials</button>
                 <button id="downtify-disconnect" type="button" class="btn danger hidden">Disconnect Downtify</button>
                 <span id="downtify-status" class="muted small"></span>
               </div>

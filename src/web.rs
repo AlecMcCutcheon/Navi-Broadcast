@@ -70,6 +70,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ibroadcast/device/status", get(api_device_status))
         .route("/api/ibroadcast/disconnect", post(api_disconnect))
         .route("/api/downtify/connect", post(api_downtify_connect))
+        .route("/api/downtify/update", post(api_downtify_update))
         .route("/api/downtify/disconnect", post(api_downtify_disconnect))
         .route("/api/library/scan-link", post(api_library_scan_link))
         .route("/api/library/recheck", post(api_library_recheck))
@@ -569,6 +570,32 @@ async fn api_downtify_connect(
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
     let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
     let snap = crate::downtify::connect(&state, &url, username, password, token)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("{e}")))?;
+    Ok(Json(json!({
+        "ok": true,
+        "tracks": snap.tracks.len(),
+        "setup": crate::setup::setup_info(&state)
+    })))
+}
+
+/// Update the saved Downtify URL and login without disconnecting or
+/// removing Downtify track IDs from the sync map.
+async fn api_downtify_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    // A running sync must not see its Downtify URL or login change under it.
+    let _busy = sync::acquire_busy(&state)
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e}")))?;
+    let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let url = if raw_url.is_empty() { crate::downtify::saved_url(&state) } else { raw_url };
+    let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let snap = crate::downtify::update_credentials(&state, &url, username, password, token)
         .await
         .map_err(|e| ApiError::bad_request(format!("{e}")))?;
     Ok(Json(json!({

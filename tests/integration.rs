@@ -99,6 +99,9 @@ struct Fake {
     dwn_users: Vec<String>,
     dwn_usernames_enabled: bool,
     dwn_playlists: Vec<Value>,
+    // Current Downtify login; tests rotate these to check credential updates.
+    dwn_password: String,
+    dwn_token: String,
     dwn_open: bool,
     dwn_accounts_off: bool,
     // Fake Downtify library sync: refresh=true rescans the music folder.
@@ -792,21 +795,30 @@ async fn fake_artwork_upload(State(fake): State<FakeRef>, headers: HeaderMap, mu
 }
 
 async fn fake_dwn_token(State(fake): State<FakeRef>, Json(body): Json<Value>) -> Response {
-    if fake.lock().unwrap().dwn_accounts_off {
+    let (accounts_off, expected_password, token) = {
+        let f = fake.lock().unwrap();
+        (f.dwn_accounts_off, f.dwn_password.clone(), f.dwn_token.clone())
+    };
+    if accounts_off {
         return (StatusCode::CONFLICT, Json(json!({"error": "accounts are turned off"}))).into_response();
     }
     let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    match (username, password) {
-        ("admin", "dwn-pass") => (StatusCode::OK, Json(json!({"token": "dtfy_test_token", "server": "test", "user": {"username": "admin", "role": "admin"}}))).into_response(),
-        _ => (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response(),
+    if username == "admin" && password == expected_password {
+        (StatusCode::OK, Json(json!({"token": token, "server": "test", "user": {"username": "admin", "role": "admin"}}))).into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad credentials"}))).into_response()
     }
 }
 
-async fn fake_dwn_me(headers: HeaderMap) -> Response {
+async fn fake_dwn_me(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
-    if token != "dtfy_test_token" {
+    let ok = {
+        let f = fake.lock().unwrap();
+        f.dwn_open || f.dwn_accounts_off || token == f.dwn_token
+    };
+    if !ok {
         return (StatusCode::UNAUTHORIZED, Json(json!({"detail": "login required"}))).into_response();
     }
     (StatusCode::OK, Json(json!({"user": {"id": 1, "username": "admin", "role": "admin"}}))).into_response()
@@ -921,7 +933,7 @@ async fn fake_dwn_library(
     let since = q.get("since").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
     let want_refresh = q.get("refresh").map(|v| v == "true" || v == "1").unwrap_or(false);
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     if want_refresh {
@@ -962,7 +974,7 @@ async fn fake_dwn_users(State(fake): State<FakeRef>, headers: HeaderMap) -> Resp
 async fn fake_dwn_usernames(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     if f.dwn_usernames_enabled {
@@ -976,7 +988,7 @@ async fn fake_dwn_media(State(fake): State<FakeRef>, headers: HeaderMap, AxPath(
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let key = rest.trim_start_matches('/').to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     f.dwn_media_calls.push(key.clone());
@@ -990,7 +1002,7 @@ async fn fake_dwn_playlists(State(fake): State<FakeRef>, headers: HeaderMap) -> 
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let token = auth.strip_prefix("Bearer ").unwrap_or("");
     let f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && token != "dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && token != f.dwn_token.as_str() {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     (StatusCode::OK, Json(Value::Array(f.dwn_playlists.clone()))).into_response()
@@ -1003,7 +1015,7 @@ async fn fake_dwn_playlist_create(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -1046,7 +1058,7 @@ async fn fake_dwn_playlist_tracks(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1099,7 +1111,7 @@ async fn fake_dwn_delete_batch(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     let files: Vec<String> = body
@@ -1148,7 +1160,7 @@ async fn fake_dwn_delete_batch(
 async fn fake_dwn_reconcile(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     f.dwn_events.push("reconcile".to_string());
@@ -1158,7 +1170,7 @@ async fn fake_dwn_reconcile(State(fake): State<FakeRef>, headers: HeaderMap) -> 
 async fn fake_dwn_likes(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     Json(json!({"track_ids": f.dwn_likes})).into_response()
@@ -1171,7 +1183,7 @@ async fn fake_dwn_likes_set(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut f = fake.lock().unwrap();
-    if !f.dwn_open && !f.dwn_accounts_off && auth != "Bearer dtfy_test_token" {
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
     let track_id = body.get("track_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1308,6 +1320,8 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     std::fs::create_dir_all(&music_dir).unwrap();
 
     let fake: FakeRef = Arc::new(Mutex::new(Fake {
+        dwn_password: "dwn-pass".to_string(),
+        dwn_token: "dtfy_test_token".to_string(),
         next_playlist_id: 500,
         next_track_id: 2000,
         next_artist_id: 50,
@@ -4917,10 +4931,13 @@ async fn downtify_checklist_map_and_library_status() {
     assert!(html.contains("Setup checklist"));
     assert!(html.contains("Library &amp; sync status"));
     assert!(html.contains("fix-covers-btn"));
+    assert!(html.contains("downtify-update"));
+    assert!(html.contains("downtify-cancel"));
     let (_, js, _) = call(&ctx.app, "GET", "/static/app.js", None, None, &[]).await;
     let js = String::from_utf8_lossy(&js);
     assert!(js.contains("/api/library/status"));
     assert!(js.contains("/api/library/fix-covers"));
+    assert!(js.contains("/api/downtify/update"));
 
     connect_ib(&ctx, &cookie).await;
     let st = get_status(&ctx, &cookie).await;
@@ -5199,6 +5216,194 @@ async fn downtify_checklist_map_and_library_status() {
     }
     let (status, error, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
     assert_eq!(status, StatusCode::CONFLICT, "sync after Downtify disconnect must fail: {error}");
+}
+
+#[tokio::test]
+async fn downtify_update_credentials_keeps_track_ids_and_checklist() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+
+    // Updating before any Downtify connection is refused.
+    let (status, error, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": format!("{}/downtify", ctx.fake_base), "username": "admin", "password": "dwn-pass"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "update without a connection: {error}");
+    assert!(error["error"].as_str().unwrap().contains("not connected"), "{error}");
+
+    // One Downtify track matches the pre-existing file so the map gets a Downtify ID.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![dwn_track(
+            "dwn101",
+            "The Band/First Album/The Band - Server Song.wav",
+            "Server Song",
+            "The Band",
+            "First Album",
+            2.0,
+        )];
+    }
+    complete_checklist(&ctx, &cookie).await;
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert_eq!(ctx.state.store.count_linked_downtify(), 1);
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"));
+    assert!(ctx.state.store.get_setting("downtify_link_report").is_some());
+    assert!(ctx.state.store.get_setting("downtify_recheck_report").is_some());
+    ctx.state.store
+        .set_json(
+            "pending_uploads",
+            &json!({"dwn101": {"new_id": 9001, "old_ids": [], "file": "The Band/First Album/The Band - Server Song.wav"}}),
+        )
+        .unwrap();
+    ctx.state.store.set_json("downtify_playlist_folders", &json!({"keep": "folder"})).unwrap();
+    ctx.state.store.set_json("playlist_sync_state", &json!({"keep": "playlist"})).unwrap();
+
+    let url = format!("{}/downtify", ctx.fake_base);
+
+    // The Downtify login changes on its server. A wrong password must not replace the working one.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_password = "new-pass".to_string();
+        f.dwn_token = "dtfy_new_token".to_string();
+    }
+    let (status, error, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "username": "admin", "password": "wrong"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong Downtify password on update: {error}");
+    assert!(error["error"].as_str().unwrap().contains("refused"), "{error}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_test_token"), "a failed update must keep the old token");
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"));
+    assert!(ctx.state.store.get_setting("downtify_link_report").is_some());
+
+    // A working password saves the new token and leaves the map, checklist and sync switch alone.
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "username": "admin", "password": "new-pass"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update Downtify credentials: {value}");
+    assert_eq!(value["tracks"], json!(1), "{value}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_new_token"));
+    assert!(ctx.state.store.get_setting("downtify_password").is_none());
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101", "update must keep the Downtify track ID");
+    assert_eq!(ctx.state.store.count_linked_downtify(), 1);
+    assert!(ctx.state.store.get_setting("downtify_link_report").is_some(), "link report must stay");
+    assert!(ctx.state.store.get_setting("downtify_recheck_report").is_some(), "recheck report must stay");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some(), "pending uploads must stay");
+    assert_eq!(
+        ctx.state.store.get_json::<Value>("downtify_playlist_folders"),
+        Some(json!({"keep": "folder"})),
+        "linked iBroadcast folders must stay"
+    );
+    assert_eq!(
+        ctx.state.store.get_json::<Value>("playlist_sync_state"),
+        Some(json!({"keep": "playlist"})),
+        "playlist sync state must stay"
+    );
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"), "download sync must stay on");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["setup"]["ready_for_sync"], json!(true), "{st}");
+    assert_eq!(st["setup"]["next_step"], json!("done"), "{st}");
+    assert_eq!(st["setup"]["downtify"]["connected"], json!(true));
+    assert_eq!(st["setup"]["downtify"]["username"], json!("admin"));
+    assert_eq!(st["setup"]["downtify"]["linked"], json!(1));
+
+    // Leaving password and token empty reuses the saved token (URL-only change).
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": format!("{url}/"), "username": "", "password": "", "token": ""})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "URL-only update with saved login: {value}");
+    assert_eq!(ctx.state.store.get_setting("downtify_url").as_deref(), Some(url.as_str()));
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_new_token"));
+    assert_eq!(ctx.state.store.get_setting("downtify_username").as_deref(), Some("admin"), "username must come back from the saved login");
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"));
+
+    // A new token can replace the login directly, with no password.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_token = "dtfy_token_three".to_string();
+    }
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": "", "username": "", "password": "", "token": "dtfy_token_three"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "token update: {value}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_token_three"));
+    assert_eq!(ctx.state.store.get_setting("downtify_url").as_deref(), Some(url.as_str()));
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"));
+
+    // A wrong token is refused and leaves the working login in place.
+    let (status, error, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "token": "dtfy_wrong_token"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong Downtify token on update: {error}");
+    assert!(error["error"].as_str().unwrap().contains("Could not read the Downtify library"), "{error}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_token_three"));
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some());
+
+    // The checklist reports the connection and the saved login still works for sync.
+    let (status, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lib_status["status"]["summary"]["linked"], json!(1), "{lib_status}");
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+
+    // With Downtify accounts turned off, a login update still works and keeps the IDs.
+    ctx.fake.lock().unwrap().dwn_accounts_off = true;
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "username": "admin", "password": "new-pass"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "open-mode update: {value}");
+    assert_eq!(ctx.state.store.get_setting("downtify_open").as_deref(), Some("true"));
+    assert_eq!(ctx.state.store.get_setting("downtify_token"), None);
+    assert_eq!(ctx.state.store.get_sync_map("101").unwrap().downtify_id, "dwn101");
+    assert_eq!(ctx.state.store.get_setting("download_sync_enabled").as_deref(), Some("true"));
+    assert!(ctx.state.store.get_setting("pending_uploads").is_some());
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["setup"]["downtify"]["connected"], json!(true));
+    assert_eq!(st["setup"]["downtify"]["open"], json!(true));
+    assert_eq!(st["setup"]["downtify"]["has_token"], json!(false));
+    assert_eq!(st["setup"]["next_step"], json!("done"), "{st}");
+    assert_eq!(st["setup"]["ready_for_sync"], json!(true), "{st}");
+    ctx.fake.lock().unwrap().dwn_accounts_off = false;
 }
 
 #[tokio::test]

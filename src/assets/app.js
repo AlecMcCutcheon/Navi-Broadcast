@@ -18,6 +18,7 @@
     twoWayBusy: false,
     libraryData: null,
     downUrlDirty: false,
+    downEditing: false,
     scanBusy: false,
     recheckBusy: false,
     downBusy: false,
@@ -538,9 +539,14 @@
     if (d.username && !state.downUrlDirty && document.activeElement !== $("downtify-username") && !$("downtify-username").value) {
       $("downtify-username").value = d.username;
     }
+    if (!d.connected) state.downEditing = false;
+    const editingDown = !!d.connected && state.downEditing;
     const downSetup = $("downtify-setup");
-    if (downSetup) downSetup.classList.toggle("hidden", !!d.connected);
-    $("downtify-disconnect").classList.toggle("hidden", !d.connected);
+    if (downSetup) downSetup.classList.toggle("hidden", !!d.connected && !editingDown);
+    $("downtify-update").classList.toggle("hidden", !d.connected || editingDown);
+    $("downtify-disconnect").classList.toggle("hidden", !d.connected || editingDown);
+    $("downtify-cancel").classList.toggle("hidden", !editingDown);
+    $("downtify-submit").textContent = editingDown ? "Update credentials" : "Connect Downtify";
     let downStatus = "Not connected.";
     if (d.connected) {
       downStatus = `Connected to ${d.url}${d.username ? " as " + d.username : " (no login)"} · ${d.tracks} track(s) · ${d.linked} linked`;
@@ -1197,9 +1203,20 @@
     $(id).addEventListener("input", () => { state.downUrlDirty = true; });
   }
 
+  function resetDowntifyFields() {
+    $("downtify-password").value = "";
+    $("downtify-token").value = "";
+    state.downUrlDirty = false;
+    const d = (state.status && state.status.setup && state.status.setup.downtify) || {};
+    $("downtify-url").value = d.url || "";
+    $("downtify-username").value = d.username || "";
+  }
+
   $("downtify-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     showError("downtify-error", "");
+    const d = (state.status && state.status.setup && state.status.setup.downtify) || {};
+    const updating = !!d.connected && state.downEditing;
     const body = {
       url: $("downtify-url").value.trim(),
       username: $("downtify-username").value.trim(),
@@ -1207,11 +1224,16 @@
       token: $("downtify-token").value.trim(),
     };
     try {
-      const data = await api("/api/downtify/connect", { method: "POST", body });
+      const data = await api(updating ? "/api/downtify/update" : "/api/downtify/connect", { method: "POST", body });
       $("downtify-password").value = "";
       $("downtify-token").value = "";
       state.downUrlDirty = false;
-      $("scan-link-msg").textContent = `Downtify library read: ${data.tracks} track(s).`;
+      if (updating) {
+        state.downEditing = false;
+        $("scan-link-msg").textContent = `Downtify credentials updated: ${data.tracks} track(s) in its library. Track IDs were kept.`;
+      } else {
+        $("scan-link-msg").textContent = `Downtify library read: ${data.tracks} track(s).`;
+      }
       await refreshStatus();
       await refreshLibrary();
       await refreshPreview();
@@ -1220,11 +1242,27 @@
     }
   });
 
+  $("downtify-update").addEventListener("click", () => {
+    state.downEditing = true;
+    showError("downtify-error", "");
+    if (state.status) renderSetup(state.status.setup, state.status);
+    $("downtify-setup").scrollIntoView({ block: "nearest" });
+    $("downtify-password").focus();
+  });
+
+  $("downtify-cancel").addEventListener("click", () => {
+    state.downEditing = false;
+    resetDowntifyFields();
+    showError("downtify-error", "");
+    if (state.status) renderSetup(state.status.setup, state.status);
+  });
+
   $("downtify-disconnect").addEventListener("click", async () => {
     if (!confirm("Disconnect Downtify? Track IDs are removed from the map and the checklist starts over.")) return;
     try {
       await api("/api/downtify/disconnect", { method: "POST" });
       state.downUrlDirty = false;
+      state.downEditing = false;
       $("scan-link-msg").textContent = "";
       $("recheck-msg").textContent = "";
       await refreshStatus();

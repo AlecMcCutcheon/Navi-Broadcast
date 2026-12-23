@@ -121,6 +121,8 @@ The web UI shows a checklist at the top. Finish the steps in order; **Sync now**
 
 Changing the Downtify or iBroadcast connection clears the checklist (and Downtify IDs on disconnect) so the steps run again. Scan & link and Recheck are refused while a sync is running.
 
+To change the saved Downtify URL or login without disconnecting, press **Update Downtify credentials** (or call `POST /api/downtify/update`). Navi-Broadcast checks the new login and reads the Downtify library first, then saves it. A wrong password or token leaves the old working connection in place. A successful update keeps the checklist, the download sync setting, pending uploads, playlist sync state, linked iBroadcast folders and all Downtify track IDs in the map. It refreshes the Downtify library snapshot, the folder check and the cached Downtify user list. Leave the password and token empty to keep the saved login, for example to change only the URL. **Disconnect Downtify** is still the full reset and removes the track IDs.
+
 Downtify's track IDs survive in-place re-tagging, moves and renames. If a file is moved and re-tagged in the same Downtify scan, Downtify gives it a new ID; the old ID appears in its deleted list. Scan & link or Recheck clears the stale ID and matches the song again by title, artist and length (a change to the title or artist tag itself needs a manual check, because that no longer matches the iBroadcast song).
 
 ### API key
