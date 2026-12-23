@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     status: null,
+    lastStatus: null,
     preview: null,
     flowId: null,
     flowTimer: null,
@@ -13,7 +14,8 @@
     lastSyncRun: null,
     lastPreviewAt: 0,
     inputsDirty: false,
-    settingsDirty: false,
+    scheduleDirty: false,
+    engineDirty: false,
     dryBusy: false,
     twoWayBusy: false,
     libraryData: null,
@@ -89,6 +91,22 @@
     return rm ? `${h}h ${rm}m` : `${h}h`;
   }
 
+  function updateScheduleSummary() {
+    const el = $("set-schedule-summary");
+    if (!el) return;
+    const full = Number($("set-sync-interval").value);
+    const pl = Number($("set-playlist-interval").value);
+    const side = Number($("set-side-interval").value);
+    const retry = Number($("set-pending-retry").value);
+    const bits = [
+      full > 0 ? `Full sync every ${fmtDuration(full)}` : "Full sync timer off",
+      pl > 0 ? `playlists every ${fmtDuration(pl)}` : "playlist timer off",
+      side > 0 ? `background pass every ${fmtDuration(side)}` : "background pass off",
+      retry > 0 ? `pending upload retry after ${fmtDuration(retry)}` : "pending upload retry: 5 s or more",
+    ];
+    el.textContent = bits.join(" · ");
+  }
+
   async function copyText(text, button) {
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -135,7 +153,8 @@
     show("app-view");
     showTab(state.activeTab || "dashboard");
     state.statusLoadedOnce = false;
-    state.settingsDirty = false;
+    state.scheduleDirty = false;
+    state.engineDirty = false;
     await refreshStatus();
     await refreshPreview();
     await refreshLibrary();
@@ -219,7 +238,43 @@
       throw err;
     }
     state.status = data;
+    state.lastStatus = data;
     renderStatus(data);
+  }
+
+  function applySettingsFields(data) {
+    const sync = data.sync || {};
+    const set = data.settings || {};
+    if (!state.scheduleDirty) {
+      const scheduleFields = [
+        ["set-sync-interval", set.sync_interval_seconds ?? sync.interval_seconds ?? 1800],
+        ["set-playlist-interval", set.playlist_sync_interval_seconds ?? (data.playlists && data.playlists.interval_seconds) ?? 60],
+        ["set-side-interval", set.side_sync_interval_seconds ?? 15],
+        ["set-pending-retry", set.pending_upload_retry_seconds ?? 60],
+      ];
+      for (const [id, value] of scheduleFields) {
+        const el = $(id);
+        if (el && document.activeElement !== el) el.value = value;
+      }
+      const q = $("set-sync-quality");
+      if (q && document.activeElement !== q) q.value = set.download_quality ?? sync.quality ?? "orig";
+    }
+    if (!state.engineDirty) {
+      const engineFields = [
+        ["set-download-workers", set.download_workers ?? sync.download_workers ?? 3],
+        ["set-sync-workers", set.sync_workers ?? sync.sync_workers ?? 3],
+        ["set-upload-timeout", set.upload_confirm_timeout_seconds ?? 240],
+        ["set-upload-interval", set.upload_confirm_interval_seconds ?? 5],
+        ["set-dwn-attempts", set.downtify_confirm_attempts ?? 10],
+        ["set-dwn-delay", set.downtify_confirm_delay_ms ?? 1000],
+        ["set-library-ttl", set.library_ttl_seconds ?? 120],
+      ];
+      for (const [id, value] of engineFields) {
+        const el = $(id);
+        if (el && document.activeElement !== el) el.value = value;
+      }
+    }
+    updateScheduleSummary();
   }
 
   function renderStatus(data) {
@@ -256,10 +311,7 @@
 
     // Sync settings + state
     const sync = data.sync || {};
-    if (!state.settingsDirty && document.activeElement !== $("sync-interval") && document.activeElement !== $("sync-quality")) {
-      $("sync-interval").value = sync.interval_seconds ?? 3600;
-      $("sync-quality").value = sync.quality || "orig";
-    }
+    applySettingsFields(data);
     $("music-dir").textContent = sync.music_dir || "/music";
     $("data-dir").textContent = (data.server && data.server.data_dir) || "/data";
     const phase = $("sync-phase");
@@ -267,36 +319,12 @@
     const resultText = sync.last_result || "";
     phase.className = "badge" + (sync.running ? (sync.stopping ? " bad" : " warn") : (resultText.indexOf("failed") === 0 ? " bad" : (sync.last_error ? " bad" : (resultText === "stopped" ? " warn" : ""))));
 
-    // Auto sync controls
-    const autoPaused = !!sync.auto_paused;
-    const autoActive = !!sync.auto_active;
-    const autoBadge = $("auto-sync-badge");
-    autoBadge.textContent = autoPaused ? "Auto sync: PAUSED" : (autoActive ? "Auto sync: ON" : "Auto sync: waiting for setup");
-    autoBadge.className = "badge " + (autoPaused ? "warn" : (autoActive ? "ok" : ""));
-    let autoInfo = "";
-    if (sync.running) {
-      autoInfo = sync.stopping ? `Stopping: ${sync.phase || "working"}…` : `Sync running: ${sync.phase || "working"}…`;
-    } else if (autoPaused) {
-      autoInfo = "Automatic runs are off. Sync now still runs one sync.";
-    } else if (autoActive) {
-      const next = sync.auto_next_run_seconds;
-      autoInfo = (typeof next === "number" ? `Next run in ${fmtDuration(next)}. ` : "") + `Runs at container startup and every ${fmtDuration(sync.interval_seconds)}.`;
-    } else if (!sync.download_sync_enabled) {
-      autoInfo = "Auto sync runs after the setup checklist is done and Enable download sync is on.";
-    } else {
-      autoInfo = "Auto sync starts when iBroadcast is connected and the checklist is done.";
-    }
-    $("auto-sync-info").textContent = autoInfo;
-    $("auto-sync-start").disabled = state.autoBusy || !autoPaused;
-    $("auto-sync-start").title = autoPaused ? "Turn automatic sync on and start a sync now." : "Auto sync is already on. Use Sync now to run one sync.";
-    const canStop = autoActive || !!sync.running || !!sync.stopping;
-    $("auto-sync-stop").disabled = state.autoBusy || !canStop;
-    $("auto-sync-stop").title = canStop ? "Pause automatic sync and stop a running sync after the current step." : "Automatic sync is already paused and no sync is running.";
+    // Auto sync controls (Dashboard and Settings show the same state)
+    renderAutoSyncControls(sync);
     const total = sync.total || 0;
     const processed = sync.processed || 0;
     const pct = sync.running && total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
     $("sync-bar").style.width = (sync.running ? (total > 0 ? pct : 15) : 0) + "%";
-    $("sync-msg").textContent = "";
     if (sync.running) {
       $("sync-summary").textContent = total > 0 ? `${processed}/${total} tracks` : "working…";
     } else {
@@ -364,6 +392,10 @@
 
   function showTab(name) {
     const tab = TAB_IDS.includes(name) ? name : "dashboard";
+    if (state.activeTab === "settings" && tab !== "settings") {
+      state.scheduleDirty = false;
+      state.engineDirty = false;
+    }
     state.activeTab = tab;
     for (const id of TAB_IDS) {
       const panel = $("panel-" + id);
@@ -374,6 +406,60 @@
       btn.classList.toggle("active", on);
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
+    if (tab === "settings" && state.lastStatus) applySettingsFields(state.lastStatus);
+  }
+
+  function renderAutoSyncControls(sync) {
+    const autoPaused = !!sync.auto_paused;
+    const autoActive = !!sync.auto_active;
+    const interval = Number(sync.interval_seconds) || 0;
+    let label;
+    let badgeClass;
+    if (autoPaused) {
+      label = "Auto sync: PAUSED";
+      badgeClass = "warn";
+    } else if (interval === 0) {
+      label = "Auto sync: OFF (interval 0)";
+      badgeClass = "warn";
+    } else if (autoActive) {
+      label = "Auto sync: ON";
+      badgeClass = "ok";
+    } else {
+      label = "Auto sync: waiting for setup";
+      badgeClass = "";
+    }
+    let info = "";
+    if (sync.running) {
+      info = sync.stopping ? `Stopping: ${sync.phase || "working"}…` : `Sync running: ${sync.phase || "working"}…`;
+    } else if (autoPaused) {
+      info = "All automatic timers are off. Sync now and Sync playlists now still run.";
+    } else if (interval === 0) {
+      info = "The full sync interval is 0, so no scheduled full syncs run. Set one above 0 in Settings.";
+    } else if (autoActive) {
+      const next = sync.auto_next_run_seconds;
+      info = (typeof next === "number" ? `Next run in ${fmtDuration(next)}. ` : "") + `Runs at container startup and every ${fmtDuration(interval)}.`;
+    } else if (!sync.download_sync_enabled) {
+      info = "Auto sync runs after the setup checklist is done and Enable download sync is on.";
+    } else {
+      info = "Auto sync starts when iBroadcast is connected and the checklist is done.";
+    }
+    const canStop = autoActive || !!sync.running || !!sync.stopping;
+    for (const [badgeId, infoId, startId, stopId] of [
+      ["auto-sync-badge", "auto-sync-info", "auto-sync-start", "auto-sync-stop"],
+      ["settings-auto-badge", "settings-auto-info", "settings-auto-start", "settings-auto-stop"],
+    ]) {
+      const badge = $(badgeId);
+      if (!badge) continue;
+      badge.textContent = label;
+      badge.className = "badge " + badgeClass;
+      $(infoId).textContent = info;
+      const start = $(startId);
+      start.disabled = state.autoBusy || !autoPaused;
+      start.title = autoPaused ? "Turn automatic sync on and start a sync now." : "Auto sync is already on. Use Sync now to run one sync.";
+      const stop = $(stopId);
+      stop.disabled = state.autoBusy || !canStop;
+      stop.title = canStop ? "Pause automatic sync and stop a running sync after the current step." : "Automatic sync is already paused and no sync is running.";
+    }
   }
 
   // -- Parallel work and playlist sync ---------------------------------------
@@ -381,8 +467,9 @@
   function renderParallel(data) {
     const sync = data.sync || {};
     const pl = data.playlists || {};
-    const workers = Math.max(1, Number(sync.download_workers) || 1);
-    const syncWorkers = Math.max(1, Number(sync.sync_workers) || 1);
+    const set = data.settings || {};
+    const workers = Math.max(1, Number(set.download_workers ?? sync.download_workers) || 1);
+    const syncWorkers = Math.max(1, Number(set.sync_workers ?? sync.sync_workers) || 1);
     const active = Math.max(0, Math.min(workers, Number(sync.active_downloads) || 0));
     const running = !!sync.running;
     const total = Number(sync.total) || 0;
@@ -492,12 +579,6 @@
         <span class="item-tag ${p.last_error ? "warn" : "skip"}">${p.last_error ? "needs attention" : "linked"}</span>
       </div>`;
     }).join("") : `<div class="empty">No playlists are linked yet. Run Sync playlists now or wait for automatic sync.</div>`;
-    const workers = $("settings-workers");
-    if (workers) workers.textContent = String(Math.max(1, Number((data.sync || {}).download_workers) || 1));
-    const syncWorkers = $("settings-sync-workers");
-    if (syncWorkers) syncWorkers.textContent = String(Math.max(1, Number((data.sync || {}).sync_workers) || 1));
-    const timer = $("settings-playlist-interval");
-    if (timer) timer.textContent = interval > 0 ? `${interval} seconds` : "off";
   }
 
   // -- Setup checklist -------------------------------------------------------
@@ -764,21 +845,60 @@
 
   // -- Settings, sync, API key -------------------------------------------------
 
-  $("sync-interval").addEventListener("input", () => { state.settingsDirty = true; });
-  $("sync-quality").addEventListener("change", () => { state.settingsDirty = true; });
+  function flashMessage(id, text) {
+    $(id).textContent = text;
+    setTimeout(() => { if ($(id).textContent === text) $(id).textContent = ""; }, 3000);
+  }
 
-  $("sync-form").addEventListener("submit", async (event) => {
+  for (const id of ["set-sync-interval", "set-playlist-interval", "set-side-interval", "set-pending-retry"]) {
+    $(id).addEventListener("input", () => {
+      state.scheduleDirty = true;
+      updateScheduleSummary();
+    });
+  }
+  $("set-sync-quality").addEventListener("change", () => { state.scheduleDirty = true; });
+
+  $("schedule-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const interval = Number($("sync-interval").value);
-    const quality = $("sync-quality").value;
+    const body = {
+      sync_interval_seconds: Number($("set-sync-interval").value),
+      playlist_sync_interval_seconds: Number($("set-playlist-interval").value),
+      side_sync_interval_seconds: Number($("set-side-interval").value),
+      pending_upload_retry_seconds: Number($("set-pending-retry").value),
+      download_quality: $("set-sync-quality").value,
+    };
     try {
-      await api("/api/settings", { method: "POST", body: { sync_interval_seconds: interval, download_quality: quality } });
-      state.settingsDirty = false;
-      $("sync-msg").textContent = "Saved.";
-      setTimeout(() => { if ($("sync-msg").textContent === "Saved.") $("sync-msg").textContent = ""; }, 2500);
+      await api("/api/settings", { method: "POST", body });
+      state.scheduleDirty = false;
+      flashMessage("schedule-msg", "Saved. The new timers apply now.");
       await refreshStatus();
     } catch (err) {
-      $("sync-msg").textContent = err.message;
+      $("schedule-msg").textContent = err.message;
+    }
+  });
+
+  for (const id of ["set-download-workers", "set-sync-workers", "set-upload-timeout", "set-upload-interval", "set-dwn-attempts", "set-dwn-delay", "set-library-ttl"]) {
+    $(id).addEventListener("input", () => { state.engineDirty = true; });
+  }
+
+  $("engine-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = {
+      download_workers: Number($("set-download-workers").value),
+      sync_workers: Number($("set-sync-workers").value),
+      upload_confirm_timeout_seconds: Number($("set-upload-timeout").value),
+      upload_confirm_interval_seconds: Number($("set-upload-interval").value),
+      downtify_confirm_attempts: Number($("set-dwn-attempts").value),
+      downtify_confirm_delay_ms: Number($("set-dwn-delay").value),
+      library_ttl_seconds: Number($("set-library-ttl").value),
+    };
+    try {
+      await api("/api/settings", { method: "POST", body });
+      state.engineDirty = false;
+      flashMessage("engine-msg", "Saved.");
+      await refreshStatus();
+    } catch (err) {
+      $("engine-msg").textContent = err.message;
     }
   });
 
@@ -793,37 +913,42 @@
     }
   });
 
-  $("auto-sync-start").addEventListener("click", async () => {
+  async function startAutoSync(msgId) {
     if (state.autoBusy) return;
     state.autoBusy = true;
-    $("auto-sync-msg").textContent = "Starting auto sync…";
+    $(msgId).textContent = "Starting auto sync…";
     try {
       const data = await api("/api/sync/start", { method: "POST" });
-      $("auto-sync-msg").textContent = data.message || "Auto sync started.";
+      $(msgId).textContent = data.message || "Auto sync started.";
     } catch (err) {
-      $("auto-sync-msg").textContent = err.message;
+      $(msgId).textContent = err.message;
     } finally {
       state.autoBusy = false;
       await refreshStatus().catch(() => {});
       await refreshTrace(false).catch(() => {});
     }
-  });
+  }
 
-  $("auto-sync-stop").addEventListener("click", async () => {
+  async function stopAutoSync(msgId) {
     if (state.autoBusy) return;
     state.autoBusy = true;
-    $("auto-sync-msg").textContent = "Stopping…";
+    $(msgId).textContent = "Stopping…";
     try {
       const data = await api("/api/sync/stop", { method: "POST" });
-      $("auto-sync-msg").textContent = data.message || "Auto sync paused.";
+      $(msgId).textContent = data.message || "Auto sync paused.";
     } catch (err) {
-      $("auto-sync-msg").textContent = err.message;
+      $(msgId).textContent = err.message;
     } finally {
       state.autoBusy = false;
       await refreshStatus().catch(() => {});
       await refreshTrace(false).catch(() => {});
     }
-  });
+  }
+
+  $("auto-sync-start").addEventListener("click", () => { startAutoSync("auto-sync-msg"); });
+  $("settings-auto-start").addEventListener("click", () => { startAutoSync("settings-auto-msg"); });
+  $("auto-sync-stop").addEventListener("click", () => { stopAutoSync("auto-sync-msg"); });
+  $("settings-auto-stop").addEventListener("click", () => { stopAutoSync("settings-auto-msg"); });
 
   $("sync-next").addEventListener("click", async () => {
     if (state.nextBusy) return;

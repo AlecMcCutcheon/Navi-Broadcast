@@ -622,9 +622,9 @@ impl LibraryService {
         self.snapshot()
     }
 
-    pub async fn force(&self, ib: &IBClient, ttl: u64) {
+    pub async fn force(&self, ib: &IBClient) {
         if ib.connected() {
-            let _ = self.refresh(ib, true, ttl).await;
+            let _ = self.refresh(ib, true, 0).await;
         }
     }
 }

@@ -63,7 +63,7 @@ impl AppState {
 
     /// Cached library, refreshed from iBroadcast when the cache is older than the TTL.
     pub async fn current_library(&self) -> Arc<Library> {
-        self.library.ensure(&self.ib, self.cfg.library_ttl_seconds).await
+        self.library.ensure(&self.ib, crate::settings::library_ttl_seconds(self)).await
     }
 
     pub fn log(&self, message: impl AsRef<str>) {

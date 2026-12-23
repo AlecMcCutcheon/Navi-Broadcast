@@ -104,7 +104,7 @@ pub async fn serve(cfg: crate::config::Config) -> Result<()> {
         tokio::spawn(async move {
             if let Err(err) = refresh_state
                 .library
-                .refresh(&refresh_state.ib, true, refresh_state.cfg.library_ttl_seconds)
+                .refresh(&refresh_state.ib, true, crate::settings::library_ttl_seconds(&refresh_state))
                 .await
             {
                 refresh_state.log(format!("Startup library refresh failed: {err}"));
@@ -383,16 +383,16 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     let (client_id, client_secret) = state.ib.client_creds();
     let lib = state.library.snapshot();
     let (tracks, albums, artists, playlists) = lib.counts();
-    let interval = state
-        .store
-        .get_setting("sync_interval_seconds")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(state.cfg.sync_interval_seconds);
+    let interval = crate::settings::sync_interval_seconds(&state);
     let quality = effective_quality(&state);
     let dry = dry_run_enabled(&state);
     let (auto_paused, auto_active, auto_next_run_seconds) = sync::auto_sync_state(&state);
     let mut sync_status = state.sync.status();
     sync_status.dry_run = dry;
+    if !sync_status.running {
+        sync_status.download_workers = crate::settings::download_workers(&state);
+        sync_status.sync_workers = crate::settings::sync_workers(&state);
+    }
     let mirror_events = state.store.recent_mirror_events(25);
     let preview_playlists: Vec<Value> = state
         .store
@@ -462,6 +462,7 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "music_dir": state.cfg.music_dir.to_string_lossy(),
         },
         "setup": crate::setup::setup_info(&state),
+        "settings": crate::settings::json(&state),
         "api_key": state.store.get_setting("api_key").unwrap_or_default(),
         "subsonic": {
             "rest_path": "/rest",
@@ -527,7 +528,7 @@ async fn api_device_status(State(state): State<Arc<AppState>>, headers: HeaderMa
                 refresh_state.log("iBroadcast connected; loading library");
                 match refresh_state
                     .library
-                    .refresh(&refresh_state.ib, true, refresh_state.cfg.library_ttl_seconds)
+                    .refresh(&refresh_state.ib, true, crate::settings::library_ttl_seconds(&refresh_state))
                     .await
                 {
                     Ok(_) => {
@@ -743,6 +744,8 @@ async fn api_sync_start(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         (false, "Auto sync is on, but iBroadcast is not connected yet.".to_string())
     } else if let Err(msg) = &ready {
         (false, format!("Auto sync is on, but a sync cannot run yet: {msg}"))
+    } else if crate::settings::sync_interval_seconds(&state) == 0 {
+        (false, "Auto sync is on, but the full sync interval is 0. Set an interval above 0 in Settings.".to_string())
     } else if running {
         (false, "Auto sync is on. A sync is already running.".to_string())
     } else {
@@ -839,26 +842,16 @@ async fn api_trace_clear(State(state): State<Arc<AppState>>, headers: HeaderMap)
 
 async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    if let Some(interval) = body.get("sync_interval_seconds") {
-        let Some(value) = interval.as_u64() else {
-            return Err(ApiError::bad_request("sync_interval_seconds must be a number"));
-        };
-        if value > 7 * 24 * 3600 {
-            return Err(ApiError::bad_request("sync_interval_seconds must be 7 days or less"));
-        }
-        state
-            .store
-            .set_setting("sync_interval_seconds", &value.to_string())
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    // Refuse a checklist conflict before any timer or worker value is saved.
+    if body.get("download_sync_enabled").and_then(|v| v.as_bool()) == Some(true) {
+        crate::setup::ready_to_enable(&state).map_err(|msg| ApiError::new(StatusCode::CONFLICT, msg))?;
     }
-    if let Some(quality) = body.get("download_quality").and_then(|v| v.as_str()) {
-        if quality != "orig" && quality != "128" {
-            return Err(ApiError::bad_request("download_quality must be 'orig' or '128'"));
-        }
-        state
-            .store
-            .set_setting("download_quality", quality)
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not save setting: {e}")))?;
+    let changed = crate::settings::apply(&state, &body).map_err(|err| match err {
+        crate::settings::SettingsError::Invalid(msg) => ApiError::bad_request(msg),
+        crate::settings::SettingsError::Save(msg) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    })?;
+    if !changed.is_empty() {
+        state.log(format!("Sync settings updated: {}", changed.join(", ")));
     }
     if let Some(dry) = body.get("dry_run").and_then(|v| v.as_bool()) {
         let was_dry = dry_run_enabled(&state);
@@ -891,13 +884,16 @@ async fn api_settings(State(state): State<Arc<AppState>>, headers: HeaderMap, Js
         crate::setup::set_download_sync(&state, enabled)
             .map_err(|msg| ApiError::new(StatusCode::CONFLICT, msg))?;
     }
+    // Saved timers and workers take effect at once: wake the schedulers.
+    state.sync.notify_settings_changed();
     Ok(Json(json!({
         "ok": true,
         "download_sync_enabled": crate::setup::download_sync_enabled(&state),
-        "sync_interval_seconds": state.store.get_setting("sync_interval_seconds").and_then(|v| v.parse::<u64>().ok()).unwrap_or(state.cfg.sync_interval_seconds),
+        "sync_interval_seconds": crate::settings::sync_interval_seconds(&state),
         "download_quality": effective_quality(&state),
         "dry_run": dry_run_enabled(&state),
-        "two_way_sync": two_way_enabled(&state)
+        "two_way_sync": two_way_enabled(&state),
+        "settings": crate::settings::json(&state)
     })))
 }
 

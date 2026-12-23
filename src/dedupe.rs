@@ -650,7 +650,7 @@ pub async fn preview(state: &Arc<AppState>) -> Result<DedupePlan, String> {
     let lib = if state.ib.connected() {
         if let Err(err) = state
             .library
-            .refresh(&state.ib, true, state.cfg.library_ttl_seconds)
+            .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
             .await
         {
             state.log(format!("Duplicate preview: could not refresh the iBroadcast library: {err}"));
@@ -819,7 +819,7 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
     state.sync.update(|s| s.phase = "refreshing library".to_string());
     state
         .library
-        .refresh(&state.ib, true, state.cfg.library_ttl_seconds)
+        .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
         .await
         .context("iBroadcast library could not be read")?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());

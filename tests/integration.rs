@@ -5661,8 +5661,8 @@ async fn sync_retries_until_downtify_lists_download() {
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(log_text.contains("Downtify has not listed the new file yet (1/3)"), "log: {log_text}");
     let events = ctx.fake.lock().unwrap().dwn_events.clone();
+    assert!(log_text.contains("Downtify has not listed the new file yet (1/3)"), "log: {log_text}\nevents: {events:?}");
     let stream_ids: Vec<&str> = events.iter().filter_map(|e| e.strip_prefix("stream:")).collect();
     let first_id = *stream_ids.first().expect("first song streamed");
     let second_id = *stream_ids.iter().find(|id| **id != first_id).expect("second song streamed");
@@ -5954,7 +5954,7 @@ async fn playlist_folders_preview_in_what_if_and_sync_button_creates_them() {
             folder: false,
         });
     }
-    ctx.state.library.force(&ctx.state.ib, ctx.state.cfg.library_ttl_seconds).await;
+    ctx.state.library.force(&ctx.state.ib).await;
     let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
     assert_eq!(status, StatusCode::OK);
     let (status, value, _) = json_call(&ctx.app, "POST", "/api/mirror/folders", None, &ch).await;
@@ -6229,6 +6229,154 @@ async fn startup_sync_runs_immediately_when_enabled_and_respects_pause() {
     let st = wait_new_run(&ctx, &cookie, Value::Null, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
     assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+}
+
+#[tokio::test]
+async fn sync_settings_apply_live_and_validate() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    // Effective settings are reported with the status, using the test config defaults.
+    let st = get_status(&ctx, &cookie).await;
+    let s = &st["settings"];
+    assert_eq!(s["sync_interval_seconds"], json!(3600), "{st}");
+    assert_eq!(s["download_quality"], json!("orig"), "{st}");
+    assert_eq!(s["download_workers"], json!(1), "{st}");
+    assert_eq!(s["sync_workers"], json!(3), "{st}");
+    assert_eq!(s["playlist_sync_interval_seconds"], json!(0), "{st}");
+    assert_eq!(s["side_sync_interval_seconds"], json!(15), "{st}");
+    assert_eq!(s["pending_upload_retry_seconds"], json!(3600), "{st}");
+    assert_eq!(s["upload_confirm_timeout_seconds"], json!(1), "{st}");
+    assert_eq!(s["downtify_confirm_attempts"], json!(3), "{st}");
+    assert_eq!(st["sync"]["download_workers"], json!(1), "idle status shows the configured workers: {st}");
+    assert_eq!(st["sync"]["sync_workers"], json!(3), "{st}");
+
+    // Save every exposed setting through the API; the response and status show the new values at once.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({
+        "sync_interval_seconds": 900,
+        "download_quality": "128",
+        "download_workers": 2,
+        "sync_workers": 4,
+        "side_sync_interval_seconds": 0,
+        "playlist_sync_interval_seconds": 30,
+        "pending_upload_retry_seconds": 20,
+        "upload_confirm_timeout_seconds": 10,
+        "upload_confirm_interval_seconds": 2,
+        "downtify_confirm_attempts": 2,
+        "downtify_confirm_delay_ms": 150,
+        "library_ttl_seconds": 60
+    })), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let s = &value["settings"];
+    assert_eq!(s["sync_interval_seconds"], json!(900), "{value}");
+    assert_eq!(s["download_quality"], json!("128"), "{value}");
+    assert_eq!(s["download_workers"], json!(2), "{value}");
+    assert_eq!(s["sync_workers"], json!(4), "{value}");
+    assert_eq!(s["side_sync_interval_seconds"], json!(0), "{value}");
+    assert_eq!(s["playlist_sync_interval_seconds"], json!(30), "{value}");
+    assert_eq!(s["pending_upload_retry_seconds"], json!(20), "{value}");
+    assert_eq!(s["upload_confirm_timeout_seconds"], json!(10), "{value}");
+    assert_eq!(s["upload_confirm_interval_seconds"], json!(2), "{value}");
+    assert_eq!(s["downtify_confirm_attempts"], json!(2), "{value}");
+    assert_eq!(s["downtify_confirm_delay_ms"], json!(150), "{value}");
+    assert_eq!(s["library_ttl_seconds"], json!(60), "{value}");
+    assert_eq!(value["sync_interval_seconds"], json!(900), "{value}");
+    assert_eq!(value["download_quality"], json!("128"), "{value}");
+    assert_eq!(value["download_sync_enabled"], json!(true), "{value}");
+
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["interval_seconds"], json!(900), "{st}");
+    assert_eq!(st["sync"]["quality"], json!("128"), "{st}");
+    assert_eq!(st["sync"]["download_workers"], json!(2), "{st}");
+    assert_eq!(st["sync"]["sync_workers"], json!(4), "{st}");
+    assert_eq!(st["playlists"]["interval_seconds"], json!(30), "{st}");
+    assert_eq!(st["settings"], value["settings"], "status and save reply agree: {st}");
+
+    // The helpers the sync engine reads return the saved values.
+    assert_eq!(navi_broadcast::settings::sync_interval_seconds(&ctx.state), 900);
+    assert_eq!(navi_broadcast::settings::download_quality(&ctx.state), "128");
+    assert_eq!(navi_broadcast::settings::download_workers(&ctx.state), 2);
+    assert_eq!(navi_broadcast::settings::sync_workers(&ctx.state), 4);
+    assert_eq!(navi_broadcast::settings::side_sync_interval_seconds(&ctx.state), 0);
+    assert_eq!(navi_broadcast::settings::playlist_sync_interval_seconds(&ctx.state), 30);
+    assert_eq!(navi_broadcast::settings::pending_upload_retry_seconds(&ctx.state), 20);
+    assert_eq!(navi_broadcast::settings::upload_confirm_timeout_ms(&ctx.state), 10_000);
+    assert_eq!(navi_broadcast::settings::upload_confirm_interval_ms(&ctx.state), 2_000);
+    assert_eq!(navi_broadcast::settings::downtify_confirm_attempts(&ctx.state), 2);
+    assert_eq!(navi_broadcast::settings::downtify_confirm_delay_ms(&ctx.state), 150);
+    assert_eq!(navi_broadcast::settings::library_ttl_seconds(&ctx.state), 60);
+
+    // Out-of-range or wrong-type values are refused with a clear message.
+    for (body, expect) in [
+        (json!({"sync_interval_seconds": 604801}), "7 days"),
+        (json!({"sync_interval_seconds": "60"}), "number"),
+        (json!({"download_quality": "320"}), "orig"),
+        (json!({"download_quality": 5}), "orig"),
+        (json!({"download_workers": 0}), "download_workers"),
+        (json!({"download_workers": 9}), "download_workers"),
+        (json!({"sync_workers": 0}), "sync_workers"),
+        (json!({"side_sync_interval_seconds": 3601}), "side_sync_interval_seconds"),
+        (json!({"playlist_sync_interval_seconds": 86401}), "playlist_sync_interval_seconds"),
+        (json!({"pending_upload_retry_seconds": 4}), "pending_upload_retry_seconds"),
+        (json!({"upload_confirm_timeout_seconds": 0}), "upload_confirm_timeout_seconds"),
+        (json!({"upload_confirm_interval_seconds": 301}), "upload_confirm_interval_seconds"),
+        (json!({"downtify_confirm_attempts": 121}), "downtify_confirm_attempts"),
+        (json!({"downtify_confirm_delay_ms": 50}), "downtify_confirm_delay_ms"),
+        (json!({"library_ttl_seconds": 5}), "library_ttl_seconds"),
+    ] {
+        let (status, err, _) = json_call(&ctx.app, "POST", "/api/settings", Some(body.clone()), &ch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {err}");
+        assert!(err["error"].as_str().unwrap_or("").contains(expect), "{body}: {err}");
+    }
+
+    // A body with one bad field saves none of its fields.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({
+        "sync_interval_seconds": 120,
+        "download_workers": 99
+    })), &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["settings"]["sync_interval_seconds"], json!(900), "interval must stay: {st}");
+    assert_eq!(st["settings"]["download_workers"], json!(2), "workers must stay: {st}");
+}
+
+#[tokio::test]
+async fn changing_sync_interval_applies_without_restart() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    // Interval 0: auto sync is on, but no scheduled full sync runs.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"sync_interval_seconds": 0})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["sync"]["auto_paused"], json!(false), "{st}");
+    assert_eq!(st["sync"]["auto_active"], json!(false), "interval 0: {st}");
+    assert_eq!(st["sync"]["auto_next_run_seconds"], Value::Null, "interval 0: {st}");
+    // Start auto sync explains that the interval must be above 0.
+    let (status, started, _) = json_call(&ctx.app, "POST", "/api/sync/start", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["started"], json!(false), "{started}");
+    assert!(started["message"].as_str().unwrap_or("").contains("interval"), "{started}");
+    assert_eq!(get_status(&ctx, &cookie).await["sync"]["last_run"], Value::Null, "no sync ran");
+
+    // Raising the interval applies to the running scheduler without a restart.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"sync_interval_seconds": 1})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let st = wait_new_run(&ctx, &cookie, Value::Null, "completed").await;
+    assert_eq!(st["sync"]["auto_active"], json!(true), "{st}");
+    assert_eq!(st["sync"]["interval_seconds"], json!(1), "{st}");
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert!(st["logs"].as_array().unwrap().iter().any(|l| {
+        l.as_str().unwrap_or("").contains("Sync settings updated: sync_interval_seconds")
+    }), "settings change logged: {}", st["logs"]);
 }
 
 #[tokio::test]

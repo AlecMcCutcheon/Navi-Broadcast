@@ -1,6 +1,7 @@
 use crate::app::AppState;
 use crate::downtify::{DwnSnapshot, DwnTrack};
 use crate::library::Library;
+use crate::settings;
 use crate::setup::{LinkReport, RecheckReport};
 use crate::store::{AudioProps, DownloadRow, LocalMeta, RemoteMeta, SyncMapRow, TrackMeta};
 use crate::util::{
@@ -61,6 +62,10 @@ pub struct SyncManager {
     status: Mutex<SyncStatus>,
     logs: Mutex<VecDeque<String>>,
     pub(crate) notify: Notify,
+    /// Wakes the background pass during downloads when a sync is queued.
+    pub(crate) side_notify: Notify,
+    /// Wakes the schedulers when sync settings are saved in the web UI.
+    pub(crate) settings_notify: Notify,
     pub(crate) pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
@@ -76,6 +81,8 @@ impl SyncManager {
             status: Mutex::new(SyncStatus { phase: "idle".to_string(), ..Default::default() }),
             logs: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
+            side_notify: Notify::new(),
+            settings_notify: Notify::new(),
             pending: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
@@ -144,6 +151,11 @@ impl SyncManager {
         *self.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Wake the schedulers after sync settings changed so new timers apply now.
+    pub fn notify_settings_changed(&self) {
+        self.settings_notify.notify_waiters();
+    }
+
     /// Seconds until the next automatic sync (0 when it is due now); None when
     /// automatic sync is paused, not ready, or the interval is 0.
     pub fn next_run_seconds(&self, interval: u64) -> Option<u64> {
@@ -167,19 +179,11 @@ impl SyncManager {
 }
 
 fn effective_interval(state: &AppState) -> u64 {
-    state
-        .store
-        .get_setting("sync_interval_seconds")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(state.cfg.sync_interval_seconds)
+    settings::sync_interval_seconds(state)
 }
 
 pub fn effective_quality(state: &AppState) -> String {
-    match state.store.get_setting("download_quality").as_deref() {
-        Some("128") => "128".to_string(),
-        Some("orig") => "orig".to_string(),
-        _ => state.cfg.download_quality.clone(),
-    }
+    settings::download_quality(state)
 }
 
 pub fn dry_run_enabled(state: &AppState) -> bool {
@@ -229,6 +233,9 @@ pub fn trigger_sync(state: &Arc<AppState>) -> bool {
         .update(|s| s.queued = s.running || s.queued);
     state.sync.pending.store(true, Ordering::SeqCst);
     state.sync.notify.notify_one();
+    // Wake a background pass that is already running beside downloads. This
+    // does not store a permit, so a queued request cannot trigger a later pass.
+    state.sync.side_notify.notify_waiters();
     true
 }
 
@@ -242,7 +249,15 @@ pub fn start_scheduler(state: Arc<AppState>) {
         let mut first_pass = true;
         loop {
             if !first_pass {
-                let _ = tokio::time::timeout(Duration::from_secs(5), state.sync.notify.notified()).await;
+                // Poll fast enough for short intervals, and wake at once when
+                // a sync is queued or sync settings change in the web UI.
+                let interval = effective_interval(&state);
+                let poll = if interval == 0 || interval >= 5 { 5 } else { interval };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(poll)) => {}
+                    _ = state.sync.notify.notified() => {}
+                    _ = state.sync.settings_notify.notified() => {}
+                }
             }
             let was_first = first_pass;
             first_pass = false;
@@ -299,7 +314,7 @@ pub fn start_scheduler(state: Arc<AppState>) {
                     && !dry_run_enabled(&state)
                     && state.store.get_setting(K_PENDING_UPLOADS).is_some()
                     && match elapsed {
-                        Some(e) => e >= state.cfg.pending_upload_retry_seconds as i64,
+                        Some(e) => e >= settings::pending_upload_retry_seconds(&state) as i64,
                         None => true,
                     };
                 (due, retry_pending)
@@ -338,8 +353,8 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
-        s.download_workers = state.cfg.download_workers.clamp(1, 8);
-        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
+        s.download_workers = settings::download_workers(state);
+        s.sync_workers = settings::sync_workers(state);
         s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = dry;
@@ -500,7 +515,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         return Ok(("stopped".to_string(), None));
     }
     state.sync.update(|s| s.phase = "refreshing library".to_string());
-    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.library.refresh(&state.ib, true, settings::library_ttl_seconds(state)).await?;
     {
         let counts = state.library.snapshot().counts();
         state.trace.record(
@@ -752,7 +767,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     if !stopped_for_dry && !stopped_by_user {
         state.sync.update(|s| s.phase = "downloading".to_string());
         let queue: Vec<PlanItem> = plan.items.iter().filter(|i| i.action == "download").cloned().collect();
-        let worker_count = state.cfg.download_workers.clamp(1, 8);
+        let worker_count = settings::download_workers(state);
         state.sync.update(|s| s.download_workers = worker_count);
         if !queue.is_empty() {
             let worker_count = worker_count.min(queue.len());
@@ -787,11 +802,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 stop: AtomicBool::new(false),
                 wake: tokio::sync::Notify::new(),
             });
-            let side_handle = if state.cfg.side_sync_interval_seconds > 0 {
-                Some(tokio::spawn(download_side_sync_loop(state.clone(), side_shared.clone())))
-            } else {
-                None
-            };
+            let side_handle = Some(tokio::spawn(download_side_sync_loop(state.clone(), side_shared.clone())));
             let mut handles = Vec::new();
             for _ in 0..worker_count {
                 let state = state.clone();
@@ -943,7 +954,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             state.sync.set_background_stop(false);
             // A final background pass catches changes that arrived during short
             // downloads, when the periodic loop had no time to run.
-            if state.cfg.side_sync_interval_seconds > 0
+            if settings::side_sync_interval_seconds(state) > 0
                 && fatal_err.is_none()
                 && !state.sync.stop_requested()
                 && !dry_run_enabled(state)
@@ -1034,21 +1045,41 @@ struct DownloadSideShared {
 }
 
 async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<DownloadSideShared>) {
-    let interval = state.cfg.side_sync_interval_seconds.max(1);
     let mut first = true;
+    let mut last_pass = tokio::time::Instant::now();
     loop {
         if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
             break;
         }
-        if first && state.sync.pending.load(Ordering::SeqCst) {
-            // A sync was queued before this pass began: handle it at once.
-            first = false;
-        } else {
-            first = false;
+        // Read the interval each pass so a Settings change applies at once.
+        let interval = settings::side_sync_interval_seconds(&state);
+        if interval == 0 {
+            // Background pass is off. Wait for a settings change or the end
+            // of the downloads; it resumes if turned back on.
+            first = true;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-                _ = state.sync.notify.notified() => {}
+                _ = state.sync.settings_notify.notified() => {}
                 _ = shared.wake.notified() => break,
+            }
+            continue;
+        }
+        // A sync queued before this pass began is handled at once.
+        let run_now = first && state.sync.pending.load(Ordering::SeqCst);
+        if first {
+            first = false;
+            if !run_now {
+                last_pass = tokio::time::Instant::now();
+            }
+        }
+        if !run_now {
+            let due_in = Duration::from_secs(interval).saturating_sub(last_pass.elapsed());
+            if !due_in.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(due_in) => {}
+                    _ = state.sync.side_notify.notified() => {}
+                    _ = state.sync.settings_notify.notified() => { continue; }
+                    _ = shared.wake.notified() => break,
+                }
             }
         }
         if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
@@ -1057,6 +1088,7 @@ async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<DownloadSideS
         if let Err(err) = run_download_side_pass(&state, &shared).await {
             state.sync.log(format!("Background sync during downloads failed: {err:#}"));
         }
+        last_pass = tokio::time::Instant::now();
     }
 }
 
@@ -1138,7 +1170,7 @@ async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShar
     let force_library = state.sync.pending.load(Ordering::SeqCst);
     if let Err(err) = state
         .library
-        .refresh(&state.ib, force_library, state.cfg.library_ttl_seconds.min(30))
+        .refresh(&state.ib, force_library, settings::library_ttl_seconds(state).min(30))
         .await
     {
         state.sync.log(format!("Background iBroadcast library check during downloads failed: {err}"));
@@ -1571,7 +1603,7 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
         bail!("What-if mode is on. Turn What-if off to download the next song for real.");
     }
     state.sync.update(|s| s.phase = "refreshing library".to_string());
-    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.library.refresh(&state.ib, true, settings::library_ttl_seconds(state)).await?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
     let mut dwn_snapshot = crate::downtify::refresh_snapshot(state)
         .await
@@ -2310,8 +2342,8 @@ async fn repair_extensions_and_refresh(
         return Ok(0);
     }
     state.sync.log(format!("Fixed extensions on {} downloaded file(s)", renamed.len()));
-    let attempts = state.cfg.downtify_confirm_attempts.max(1);
-    let delay_ms = state.cfg.downtify_confirm_delay_ms;
+    let attempts = settings::downtify_confirm_attempts(state);
+    let delay_ms = settings::downtify_confirm_delay_ms(state);
     let mut complete = false;
     let mut last_err: Option<String> = None;
     for attempt in 1..=attempts {
@@ -4329,8 +4361,8 @@ async fn confirm_download_in_downtify(
         Stopped,
         NotListed(Option<String>),
     }
-    let attempts = state.cfg.downtify_confirm_attempts.max(1);
-    let delay_ms = state.cfg.downtify_confirm_delay_ms;
+    let attempts = settings::downtify_confirm_attempts(state);
+    let delay_ms = settings::downtify_confirm_delay_ms(state);
     let mut outcome = Outcome::NotListed(None);
     for attempt in 1..=attempts {
         if state.sync.stop_requested() {
@@ -7177,8 +7209,8 @@ async fn upload_one_downtify(
         .ok_or_else(|| format!("file is not valid audio: {file}"))?;
     let name = if item.artist.is_empty() { "unknown artist".to_string() } else { item.artist.clone() };
     let title = if item.title.is_empty() { file.clone() } else { item.title.clone() };
-    let timeout_ms = state.cfg.upload_confirm_timeout_ms;
-    let interval_ms = state.cfg.upload_confirm_interval_ms;
+    let timeout_ms = settings::upload_confirm_timeout_ms(state);
+    let interval_ms = settings::upload_confirm_interval_ms(state);
     let limit = wait_limit_text(timeout_ms);
     let mut waits = 0usize;
     let mut entry = match existing {
@@ -7461,7 +7493,7 @@ async fn run_upload_tasks(
 pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool, link_map: bool) -> UploadReport {
     let mut report = UploadReport { dry_run: dry, ..Default::default() };
     let mut attempted: HashSet<String> = HashSet::new();
-    let workers = state.cfg.sync_workers.clamp(1, 8);
+    let workers = settings::sync_workers(state);
     let mut stopped_for_dry = false;
     let mut remote_md5s: Option<Arc<HashSet<String>>> = None;
     let mut claims: Option<Arc<Mutex<UploadClaims>>> = None;
@@ -7763,7 +7795,7 @@ pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<Uploa
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
-        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
+        s.sync_workers = settings::sync_workers(state);
         s.last_error = None;
         s.dry_run = dry;
     });
@@ -7833,7 +7865,7 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
         bail!("iBroadcast account is not connected");
     }
     state.sync.update(|s| s.phase = "refreshing library".to_string());
-    state.library.refresh(&state.ib, true, state.cfg.library_ttl_seconds).await?;
+    state.library.refresh(&state.ib, true, settings::library_ttl_seconds(state)).await?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
     let snap = crate::downtify::refresh_snapshot(state)
         .await
@@ -7991,7 +8023,7 @@ async fn apply_update_plan(
         stopped_by_user: false,
         last_error: None,
     };
-    let workers = state.cfg.sync_workers.clamp(1, 8);
+    let workers = settings::sync_workers(state);
     let mut failed_pull_tracks: HashSet<String> = HashSet::new();
     let mut had_pull_items = false;
     // First bring iBroadcast edits into the local files. Sync workers write
@@ -8368,7 +8400,7 @@ pub async fn fix_missing_covers(state: &Arc<AppState>) -> Result<CoverFixReport,
         s.update_failed = 0;
         s.uploaded_to_ibroadcast = 0;
         s.upload_failed = 0;
-        s.sync_workers = state.cfg.sync_workers.clamp(1, 8);
+        s.sync_workers = settings::sync_workers(state);
         s.active_downloads = 0;
         s.last_error = None;
         s.dry_run = dry;
@@ -8550,7 +8582,7 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
     state.sync.update(|s| s.phase = "refreshing library".to_string());
     state
         .library
-        .refresh(&state.ib, true, state.cfg.library_ttl_seconds)
+        .refresh(&state.ib, true, settings::library_ttl_seconds(state))
         .await
         .context("Could not refresh the iBroadcast library")?;
     let lib = state.library.snapshot();

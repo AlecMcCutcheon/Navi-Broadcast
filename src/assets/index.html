@@ -139,20 +139,13 @@
               <div class="progress"><div id="sync-bar" class="progress-fill"></div></div>
               <p id="sync-last" class="muted small">No sync has run yet.</p>
             </div>
-            <form id="sync-form" class="stack">
-              <div class="row wrap">
-                <label class="grow">Check for new songs every (seconds)<input id="sync-interval" type="number" min="0" max="604800" step="1" required></label>
-                <label>Quality<select id="sync-quality"><option value="orig">Original file (fallback 128 kbps MP3)</option><option value="128">128 kbps MP3</option></select></label>
-              </div>
-              <div class="row gap wrap">
-                <button type="submit" class="btn">Save settings</button>
-                <button id="sync-now" type="button" class="btn primary">Sync now</button>
-                <button id="sync-next" type="button" class="btn">Sync next song</button>
-                <span id="sync-msg" class="muted small"></span>
-              </div>
-              <p id="next-song-msg" class="muted small"></p>
-            </form>
-            <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song. It needs Downtify, iBroadcast, Scan &amp; link and Recheck done (not step 5), and What-if off. <strong>Sync now</strong> runs one sync even while auto sync is paused. <strong>Stop sync</strong> pauses automatic runs and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic runs back on and starts a sync now. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
+            <div class="row gap wrap">
+              <button id="sync-now" type="button" class="btn primary">Sync now</button>
+              <button id="sync-next" type="button" class="btn">Sync next song</button>
+              <span id="sync-msg" class="muted small"></span>
+            </div>
+            <p id="next-song-msg" class="muted small"></p>
+            <p class="muted small">Sync next song downloads and confirms only the next new iBroadcast song. It needs Downtify, iBroadcast, Scan &amp; link and Recheck done (not step 5), and What-if off. <strong>Sync now</strong> runs one sync even while auto sync is paused, and includes the playlist and upload steps. <strong>Stop sync</strong> pauses automatic timers and stops a running sync after the current step. <strong>Start auto sync</strong> turns automatic timers back on and starts a sync now. The full sync interval, quality, automatic timers and workers are in the <strong>Settings</strong> tab and apply while the service runs. The same controls are at <code>POST /api/sync/stop</code> and <code>POST /api/sync/start</code>.</p>
             <details open><summary>Recent log</summary><pre id="sync-logs" class="logs"></pre></details>
           </article>
 
@@ -167,7 +160,7 @@
             <div class="plan-summary" id="parallel-summary"></div>
             <div class="worker-grid" id="parallel-workers"></div>
             <p id="parallel-note" class="muted small"></p>
-            <p class="muted small">Set download workers with <code>NAVI_DOWNLOAD_WORKERS</code> and sync/upload workers with <code>NAVI_SYNC_WORKERS</code> (1 to 8, default 3). Set how often the background sync pass runs during downloads with <code>NAVI_SIDE_SYNC_INTERVAL_SECONDS</code> (default 15, 0 turns it off). Set how often playlists sync by themselves with <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (default 60, 0 turns it off).</p>
+            <p class="muted small">Download workers and sync/upload workers (1 to 8, default 3), the background sync pass interval during downloads (default 15 s, 0 turns it off) and the playlist and full sync timers are in the <strong>Settings</strong> tab. Changes apply while the service runs; new worker counts apply to work that starts after you save.</p>
           </article>
         </div>
 
@@ -235,7 +228,7 @@
           <div class="card-head">
             <div>
               <h2>Two-way playlist sync</h2>
-              <p class="muted">Downtify playlists are copied to iBroadcast playlists in a folder named after their owner. Playlists added to a user's iBroadcast folder are copied back to Downtify as manual playlists. Liked Songs lists are not synced because Downtify does not give the admin login each user's own liked songs. Old Liked Songs playlists already in iBroadcast stay there but are no longer updated. Only mapped songs are copied: unmapped songs are ignored until they get a map entry, then added on a later pass. When both sides changed, Downtify wins. Automatic playlist sync runs every <span id="playlist-interval-label">60</span> s beside downloads while auto sync is on and What-if is off.</p>
+              <p class="muted">Downtify playlists are copied to iBroadcast playlists in a folder named after their owner. Playlists added to a user's iBroadcast folder are copied back to Downtify as manual playlists. Liked Songs lists are not synced because Downtify does not give the admin login each user's own liked songs. Old Liked Songs playlists already in iBroadcast stay there but are no longer updated. Only mapped songs are copied: unmapped songs are ignored until they get a map entry, then added on a later pass. When both sides changed, Downtify wins. Automatic playlist sync runs every <span id="playlist-interval-label">60</span> s beside downloads while auto sync is on, the checklist is done and What-if is off. Change the interval in the Settings tab (0 turns it off).</p>
             </div>
             <button id="playlists-sync-btn" class="btn primary" type="button">Sync playlists now</button>
           </div>
@@ -357,15 +350,64 @@
             <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
           </article>
 
+          <article class="card" id="auto-sync-settings-card">
+            <h2>Automatic sync</h2>
+            <p class="muted small">Auto sync is one switch for all automatic work. While it is on and setup is done, Navi-Broadcast runs full syncs, playlist syncs and pending upload retries by the timers below. While it is off (paused), no timer runs, but <strong>Sync now</strong>, <strong>Sync next song</strong> and <strong>Sync playlists now</strong> still work. A full sync also runs playlist sync and the upload steps itself. Values saved here are kept in the app data folder and win over the container environment defaults. Changes apply live; a sync that is already running finishes its current steps.</p>
+            <div class="auto-sync-row">
+              <span id="settings-auto-badge" class="badge">Auto sync</span>
+              <span id="settings-auto-info" class="muted small"></span>
+              <span class="spacer"></span>
+              <button id="settings-auto-start" type="button" class="btn tiny primary">Start auto sync</button>
+              <button id="settings-auto-stop" type="button" class="btn tiny danger">Stop sync</button>
+            </div>
+            <p id="settings-auto-msg" class="muted small"></p>
+            <form id="schedule-form" class="stack">
+              <div class="row wrap">
+                <label class="grow">Full sync interval (seconds)<input id="set-sync-interval" type="number" min="0" max="604800" step="1" required></label>
+                <label class="grow">Playlist sync interval (seconds)<input id="set-playlist-interval" type="number" min="0" max="86400" step="1" required></label>
+              </div>
+              <div class="row wrap">
+                <label class="grow">Background pass during downloads (seconds)<input id="set-side-interval" type="number" min="0" max="3600" step="1" required></label>
+                <label class="grow">Pending upload retry after last sync (seconds)<input id="set-pending-retry" type="number" min="5" max="3600" step="1" required></label>
+              </div>
+              <div class="row wrap">
+                <label class="grow">Download quality<select id="set-sync-quality"><option value="orig">Original file (fallback 128 kbps MP3)</option><option value="128">128 kbps MP3</option></select></label>
+              </div>
+              <p id="set-schedule-summary" class="muted small"></p>
+              <div class="row gap wrap">
+                <button type="submit" class="btn primary">Save automatic sync settings</button>
+                <span id="schedule-msg" class="muted small"></span>
+              </div>
+              <p class="muted small">0 turns a timer off. Defaults: full sync 1800 (30 min), playlist sync 60 s, background pass 15 s, pending upload retry 60 s (5 to 3600), quality orig. Changing a timer applies at once; a paused auto sync stays paused until you press <strong>Start auto sync</strong>. Changing the full sync interval from 0 to a number above 0 starts the timer again.</p>
+            </form>
+          </article>
+
           <article class="card" id="service-info-card">
             <h2>Sync engine</h2>
             <p class="muted small">Downloads in iBroadcast are saved under <code id="music-dir">/music</code>. Map that to the same host folder that Downtify and Navidrome use. Connections, tokens, the track map, playlist pairs and the cached library are kept in one app data folder: <code id="data-dir">/data</code>. Map that folder to the host so everything survives container restarts.</p>
             <p class="muted small">Each downloaded file gets the current iBroadcast tags (title, artist, album, album artist, genre, year, track number, and ISRC custom metadata) and cover art. After each download, Navi-Broadcast waits for Downtify's API to list the new file and saves its Downtify ID in the map. With several workers, downloads overlap and Downtify confirmations run one at a time.</p>
-            <dl class="facts">
-              <dt>Download workers</dt><dd><span id="settings-workers">3</span> <span class="muted small">· <code>NAVI_DOWNLOAD_WORKERS</code> (1 to 8)</span></dd>
-              <dt>Sync and upload workers</dt><dd><span id="settings-sync-workers">3</span> <span class="muted small">· <code>NAVI_SYNC_WORKERS</code> (1 to 8)</span></dd>
-              <dt>Playlist sync timer</dt><dd><span id="settings-playlist-interval">60 seconds</span> <span class="muted small">· <code>NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS</code> (0 turns it off)</span></dd>
-            </dl>
+            <form id="engine-form" class="stack">
+              <div class="row wrap">
+                <label class="grow">Download workers (1 to 8, default 3)<input id="set-download-workers" type="number" min="1" max="8" step="1" required></label>
+                <label class="grow">Sync and upload workers (1 to 8, default 3)<input id="set-sync-workers" type="number" min="1" max="8" step="1" required></label>
+              </div>
+              <div class="row wrap">
+                <label class="grow">Upload confirmation wait (seconds, default 240)<input id="set-upload-timeout" type="number" min="1" max="3600" step="1" required></label>
+                <label class="grow">Upload confirmation check every (seconds, default 5)<input id="set-upload-interval" type="number" min="1" max="300" step="1" required></label>
+              </div>
+              <div class="row wrap">
+                <label class="grow">Downtify confirmation checks (default 10)<input id="set-dwn-attempts" type="number" min="1" max="120" step="1" required></label>
+                <label class="grow">Downtify check delay (ms, default 1000)<input id="set-dwn-delay" type="number" min="100" max="60000" step="50" required></label>
+              </div>
+              <div class="row wrap">
+                <label class="grow">Library cache lifetime (seconds, default 120)<input id="set-library-ttl" type="number" min="10" max="86400" step="1" required></label>
+              </div>
+              <div class="row gap wrap">
+                <button type="submit" class="btn">Save engine settings</button>
+                <span id="engine-msg" class="muted small"></span>
+              </div>
+              <p class="muted small">These are the same options as <code>NAVI_DOWNLOAD_WORKERS</code>, <code>NAVI_SYNC_WORKERS</code>, <code>NAVI_UPLOAD_CONFIRM_TIMEOUT_SECONDS</code>, <code>NAVI_UPLOAD_CONFIRM_INTERVAL_SECONDS</code>, <code>NAVI_DOWNTIFY_CONFIRM_ATTEMPTS</code>, <code>NAVI_DOWNTIFY_CONFIRM_DELAY_MS</code> and <code>NAVI_LIBRARY_TTL_SECONDS</code>; values saved here win. New worker counts apply to work that starts after you save. The other values apply at once.</p>
+            </form>
           </article>
         </div>
       </section>

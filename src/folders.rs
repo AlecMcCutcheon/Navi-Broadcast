@@ -467,7 +467,7 @@ pub async fn sync_folders(state: &AppState, dry: bool, only: Option<(i64, String
         }
     }
     if wrote {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
     }
     if only.is_none() {
         let suffix = if report.errors.is_empty() {
@@ -530,7 +530,7 @@ pub async fn ensure_user_folder(state: &AppState, user: &str) -> Result<i64> {
         return Ok(id);
     }
     let fid = state.ib.playlist_create_folder(user).await?;
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     managed.insert(fid.to_string(), user.to_string());
     state.store.set_json(K_FOLDERS, &managed)?;
     state.log(format!("Playlist folders: created iBroadcast folder \"{user}\""));
@@ -591,7 +591,7 @@ pub async fn remove_from_other_managed_folders(
         moved_from.push(owner);
     }
     if !moved_from.is_empty() {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
     }
     Ok(moved_from)
 }
@@ -706,7 +706,7 @@ pub async fn cleanup_deleted_playlist(state: &AppState, playlist_id: i64) {
         }
     }
     if wrote {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
     }
 }
 

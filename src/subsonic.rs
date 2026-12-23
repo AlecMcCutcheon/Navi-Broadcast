@@ -760,7 +760,7 @@ async fn create_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
                 .playlist_update(real_id, Some(&ids), name_param.as_deref(), None)
                 .await
                 .map_err(|e| SubError::new(0, format!("iBroadcast playlist update failed: {e}")))?;
-            state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+            state.library.force(&state.ib).await;
             state.store.add_mirror_event(
                 "replaced",
                 &new_name,
@@ -814,7 +814,7 @@ async fn create_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
         .playlist_create(&name, &ids, "", false)
         .await
         .map_err(|e| SubError::new(0, format!("iBroadcast playlist create failed: {e}")))?;
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     let pid = created_id.to_string();
     state.store.add_mirror_event("created", &name, &pid, ids.len() as i64, ids.len() as i64, unmatched as i64, false, &json!(track_detail(lib, &ids)));
     crate::folders::after_playlist_saved(state, created_id, &name).await;
@@ -903,7 +903,7 @@ async fn update_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
     if let Some(public) = public_param {
         let _ = state.ib.playlist_set_public(real_id, public).await;
     }
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     state.store.add_mirror_event(
         "updated",
         &new_name,
@@ -948,7 +948,7 @@ async fn delete_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
         .playlist_delete(real_id)
         .await
         .map_err(|e| SubError::new(0, format!("iBroadcast playlist delete failed: {e}")))?;
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     state.store.add_mirror_event("deleted", &name, &pid, 0, 0, 0, false, &json!([]));
     crate::folders::cleanup_deleted_playlist(state, real_id).await;
     Ok(json!({}))
@@ -977,7 +977,7 @@ async fn set_rating(state: &Arc<AppState>, lib: &Library, params: &Params, dry: 
         .rate_track(real_id, rating_to_ib(rating))
         .await
         .map_err(|e| SubError::new(0, format!("iBroadcast rating failed: {e}")))?;
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     Ok(json!({}))
 }
 
@@ -995,7 +995,7 @@ async fn set_star(state: &Arc<AppState>, lib: &Library, params: &Params, dry: bo
         }
     }
     if !dry && !p_all(params, "id").is_empty() {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
     }
     Ok(json!({}))
 }

@@ -83,7 +83,7 @@ impl Default for Config {
                 "user.account:read".to_string(),
                 "user.upload".to_string(),
             ],
-            sync_interval_seconds: 3600,
+            sync_interval_seconds: 1800,
             download_quality: "orig".to_string(),
             library_ttl_seconds: 120,
             download_workers: 3,
@@ -142,7 +142,7 @@ impl Config {
         cfg.ib_refresh_retry_ms = env_u64("NAVI_IB_REFRESH_RETRY_MS", 15_000).min(300_000);
         cfg.client_id = env_or("IBROADCAST_CLIENT_ID", "");
         cfg.client_secret = env_or("IBROADCAST_CLIENT_SECRET", "");
-        cfg.sync_interval_seconds = env_u64("NAVI_SYNC_INTERVAL_SECONDS", 3600);
+        cfg.sync_interval_seconds = env_u64("NAVI_SYNC_INTERVAL_SECONDS", 1800);
         let quality = env_or("NAVI_DOWNLOAD_QUALITY", "orig");
         cfg.download_quality = if quality == "128" { "128".to_string() } else { "orig".to_string() };
         cfg.library_ttl_seconds = env_u64("NAVI_LIBRARY_TTL_SECONDS", 120);
@@ -151,5 +151,15 @@ impl Config {
         cfg.side_sync_interval_seconds = env_u64("NAVI_SIDE_SYNC_INTERVAL_SECONDS", 15).min(3600);
         cfg.playlist_sync_interval_seconds = env_u64("NAVI_PLAYLIST_SYNC_INTERVAL_SECONDS", 60).min(86_400);
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sync_interval_is_thirty_minutes() {
+        assert_eq!(Config::default().sync_interval_seconds, 1800);
     }
 }

@@ -122,7 +122,7 @@ fn load_state(state: &AppState) -> PlaylistSyncState {
 }
 
 pub fn interval_seconds(state: &AppState) -> u64 {
-    state.cfg.playlist_sync_interval_seconds
+    crate::settings::playlist_sync_interval_seconds(state)
 }
 
 fn default_ib_name(pl: &DwnPlaylistInfo) -> String {
@@ -295,7 +295,7 @@ async fn forward_real(
         filed = true;
     }
     if created || updated {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
     }
     let lib_after = state.library.snapshot();
     let actual_ib = lib_after
@@ -397,7 +397,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
     }
     let dry = report.dry_run || crate::sync::dry_run_enabled(state);
     report.dry_run = dry;
-    state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+    state.library.force(&state.ib).await;
     let mut lib = state.library.snapshot();
     let snap = crate::downtify::refresh_snapshot(state)
         .await
@@ -823,7 +823,7 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
     // Refresh the library after iBroadcast writes, then reconcile the saved
     // iBroadcast source lists with what iBroadcast actually lists.
     if any_ib_write {
-        state.library.force(&state.ib, state.cfg.library_ttl_seconds).await;
+        state.library.force(&state.ib).await;
         lib = state.library.snapshot();
         for pair in ps.pairs.values_mut() {
             if let Ok(pid) = pair.ib_playlist_id.parse::<i64>() {
@@ -1258,29 +1258,40 @@ pub fn status_json(state: &AppState) -> Value {
 
 /// Start the periodic playlist sync. It runs beside downloads when automatic
 /// sync is on, both accounts are connected and the checklist is complete. In
-/// What-if mode it stays off (full sync still previews playlists).
+/// What-if mode it stays off (full sync still previews playlists). The saved
+/// interval is read again as it runs, so a Settings change applies at once.
 pub fn start_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut last_check = tokio::time::Instant::now();
         loop {
             let interval = interval_seconds(&state);
             if interval == 0 {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                continue;
+                last_check = tokio::time::Instant::now();
+            } else if last_check.elapsed() >= Duration::from_secs(interval) {
+                last_check = tokio::time::Instant::now();
+                let eligible = !RUNNING.load(Ordering::SeqCst)
+                    && crate::downtify::is_connected(&state)
+                    && state.ib.connected()
+                    && !crate::sync::dry_run_enabled(&state)
+                    && !crate::sync::auto_sync_paused(&state)
+                    && crate::setup::download_sync_ready(&state).is_ok();
+                if eligible {
+                    sync_playlists(&state, "schedule").await;
+                }
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
-            if RUNNING.load(Ordering::SeqCst) {
-                continue;
+            let elapsed = last_check.elapsed();
+            let wait = if interval == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(interval)
+                    .saturating_sub(elapsed)
+                    .clamp(Duration::from_millis(100), Duration::from_secs(5))
+            };
+            // Wake at once when the interval changes in the Settings tab.
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = state.sync.settings_notify.notified() => {}
             }
-            if !crate::downtify::is_connected(&state) || !state.ib.connected() {
-                continue;
-            }
-            if crate::sync::dry_run_enabled(&state) || crate::sync::auto_sync_paused(&state) {
-                continue;
-            }
-            if crate::setup::download_sync_ready(&state).is_err() {
-                continue;
-            }
-            sync_playlists(&state, "schedule").await;
         }
     });
 }
