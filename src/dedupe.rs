@@ -1095,7 +1095,9 @@ pub async fn preview(state: &Arc<AppState>) -> Result<DedupePlan, String> {
     } else {
         None
     };
-    let snap = downtify::refresh_snapshot(state)
+    let snap = state
+        .watch_downtify
+        .refresh()
         .await
         .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
     let dead_ids = dead_downtify_ids(state);
@@ -1285,7 +1287,9 @@ pub async fn prefixed_duplicate_preview(state: &Arc<AppState>) -> Result<Prefixe
         .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
         .await
         .map_err(|err| format!("iBroadcast library could not be read: {err:#}"))?;
-    let snap = downtify::refresh_snapshot(state)
+    let snap = state
+        .watch_downtify
+        .refresh()
         .await
         .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
     let likes: HashSet<String> = downtify::fetch_likes(state)
@@ -1364,7 +1368,9 @@ pub async fn clean_prefixed_duplicates(state: &Arc<AppState>) -> Result<Prefixed
         .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
         .await
         .map_err(|err| format!("iBroadcast library could not be read: {err:#}"))?;
-    let snap = downtify::refresh_snapshot(state)
+    let snap = state
+        .watch_downtify
+        .refresh()
         .await
         .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
     let likes: HashSet<String> = downtify::fetch_likes(state)
@@ -1462,7 +1468,7 @@ pub async fn clean_prefixed_duplicates(state: &Arc<AppState>) -> Result<Prefixed
         if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
             report.errors.push(format!("could not refresh iBroadcast after cleanup: {err:#}"));
         }
-        match downtify::rescan_snapshot(state).await {
+        match state.watch_downtify.refresh_scan().await {
             Ok(fresh) => {
                 let _map = state.sync_map_lock.lock().await;
                 crate::sync::apply_downtify_map(state, &fresh);
@@ -1657,7 +1663,9 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
         .await
         .context("iBroadcast library could not be read")?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
-    let snap = downtify::refresh_snapshot(state)
+    let snap = state
+        .watch_downtify
+        .refresh()
         .await
         .context("Downtify library could not be read")?;
     let lib = state.library.snapshot();
@@ -1956,7 +1964,7 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
             state.sync.log(msg.clone());
             report.errors.push(msg);
         }
-        if let Err(err) = downtify::refresh_snapshot(state).await {
+        if let Err(err) = state.watch_downtify.refresh().await {
             let msg = format!("could not refresh the Downtify snapshot after duplicate cleanup: {err:#}");
             state.sync.log(msg.clone());
             report.errors.push(msg);

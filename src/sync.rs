@@ -448,11 +448,10 @@ struct UploadStep {
 /// that are already in the shared folder are uploaded before bulk downloads
 /// start. A failed rescan keeps the saved snapshot and does not stop the sync.
 async fn rescan_downtify_before_uploads(state: &Arc<AppState>, snap: &mut DwnSnapshot) {
-    match crate::downtify::poll_library_changes(state, snap.cursor).await {
-        Ok(change) => {
+    match state.watch_downtify.poll().await {
+        Ok(latest) => {
             let before = snap.tracks.len();
-            crate::downtify::apply_library_changes(snap, change);
-            let _ = crate::downtify::save_snapshot(state, snap);
+            *snap = latest;
             state.trace.record(
                 "run",
                 format!("Downtify rescan before uploads: {} track(s) listed", snap.tracks.len()),
@@ -531,7 +530,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     }
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
     // Downtify is required: without its track IDs the sync cannot keep the map correct.
-    let mut dwn_snapshot = crate::downtify::refresh_snapshot(state)
+    let mut dwn_snapshot = state.watch_downtify.refresh()
         .await
         .context("Downtify library could not be read; sync stopped")?;
     state.trace.record(
@@ -1200,11 +1199,10 @@ async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShar
         }
         let snap = {
             let mut snap = shared.dwn_shared.lock().await;
-            match crate::downtify::poll_library_changes(state, snap.cursor).await {
-                Ok(change) => {
+            match state.watch_downtify.poll().await {
+                Ok(latest) => {
                     let before = snap.tracks.len();
-                    crate::downtify::apply_library_changes(&mut snap, change);
-                    let _ = crate::downtify::save_snapshot(state, &snap);
+                    *snap = latest;
                     if let Ok(mut ids) = shared.known_dwn.write() {
                         ids.clear();
                         ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
@@ -1597,6 +1595,7 @@ async fn run_download_confirmer(
     let mut consecutive_unconfirmed = 0usize;
     let mut rx_closed = false;
     let mut next_poll = tokio::time::Instant::now();
+    let mut wait_guard: Option<crate::watch::downtify::DowntifyWaitGuard> = None;
 
     loop {
         if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
@@ -1610,6 +1609,7 @@ async fn run_download_confirmer(
             break;
         }
         if waiting.is_empty() {
+            wait_guard = None;
             if rx_closed {
                 break;
             }
@@ -1627,6 +1627,7 @@ async fn run_download_confirmer(
                 }
             }
         }
+        wait_guard.get_or_insert_with(|| state.watch_downtify.begin_wait());
         // Wait for the next shared poll, taking new files as they arrive.
         while tokio::time::Instant::now() < next_poll {
             if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
@@ -1663,10 +1664,9 @@ async fn run_download_confirmer(
                 continue;
             }
             let mut snap = shared.dwn_shared.lock().await;
-            match crate::downtify::poll_library_changes(&state, snap.cursor).await {
-                Ok(change) => {
-                    crate::downtify::apply_library_changes(&mut snap, change);
-                    let _ = crate::downtify::save_snapshot(&state, &snap);
+            match state.watch_downtify.poll().await {
+                Ok(latest) => {
+                    *snap = latest;
                     if let Ok(mut ids) = shared.known_dwn.write() {
                         ids.clear();
                         ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
@@ -2071,7 +2071,7 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
     state.sync.update(|s| s.phase = "refreshing library".to_string());
     state.library.refresh(&state.ib, true, settings::library_ttl_seconds(state)).await?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
-    let mut dwn_snapshot = crate::downtify::refresh_snapshot(state)
+    let mut dwn_snapshot = state.watch_downtify.refresh()
         .await
         .context("Downtify library could not be read; sync stopped")?;
     folder_guard(state, &dwn_snapshot, "Sync next song", false).await?;
@@ -3005,9 +3005,9 @@ async fn repair_extensions_and_refresh(
         if state.sync.stop_requested() {
             break;
         }
-        match crate::downtify::poll_library_changes(state, dwn_snapshot.cursor).await {
-            Ok(change) => {
-                crate::downtify::apply_library_changes(dwn_snapshot, change);
+        match state.watch_downtify.poll().await {
+            Ok(latest) => {
+                *dwn_snapshot = latest;
                 complete = renamed.iter().all(|(_, new_rel)| {
                     crate::downtify::track_id_for_file(dwn_snapshot, new_rel).is_some()
                 });
@@ -3030,7 +3030,6 @@ async fn repair_extensions_and_refresh(
             ));
         }
     }
-    let _ = crate::downtify::save_snapshot(state, dwn_snapshot);
     // Point each repaired map row at the Downtify track for its new path. This
     // also works when Downtify keeps the old missing track in its library.
     let map = state.store.all_sync_map();
@@ -5396,6 +5395,7 @@ async fn confirm_download_in_downtify(
     }
     let attempts = settings::downtify_confirm_attempts(state);
     let delay_ms = settings::downtify_confirm_delay_ms(state);
+    let _wait = state.watch_downtify.begin_wait();
     let mut outcome = Outcome::NotListed(None);
     for attempt in 1..=attempts {
         if state.sync.stop_requested() {
@@ -5406,20 +5406,20 @@ async fn confirm_download_in_downtify(
             outcome = Outcome::DryRun;
             break;
         }
-        match crate::downtify::poll_library_changes(state, snap.cursor).await {
-            Ok(change) => {
+        match state.watch_downtify.poll().await {
+            Ok(latest) => {
                 let known_files: HashSet<String> = snap
                     .tracks
                     .iter()
                     .map(|t| crate::downtify::normalize_rel(&t.file))
                     .collect();
-                let new_tracks: Vec<DwnTrack> = change
+                let new_tracks: Vec<DwnTrack> = latest
                     .tracks
                     .iter()
                     .filter(|t| !known_files.contains(&crate::downtify::normalize_rel(&t.file)))
                     .cloned()
                     .collect();
-                crate::downtify::apply_library_changes(snap, change);
+                *snap = latest;
                 let (found, reason, candidates) = evaluate_downloaded_track(snap, &new_tracks, relpath, title, artist, duration);
                 let data = json!({
                     "relpath": relpath,
@@ -5474,7 +5474,6 @@ async fn confirm_download_in_downtify(
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
-    crate::downtify::save_snapshot(state, snap)?;
     match outcome {
         Outcome::Found(id) => Ok(ConfirmWait::Found(id)),
         Outcome::DryRun => Ok(ConfirmWait::DryRun),
@@ -5559,7 +5558,7 @@ async fn scan_and_link_inner(state: &Arc<AppState>) -> Result<LinkReport> {
         .refresh(&state.ib, true, 0)
         .await
         .context("Could not refresh the iBroadcast library")?;
-    let snap = crate::downtify::refresh_snapshot(state)
+    let snap = state.watch_downtify.refresh()
         .await
         .context("Could not read the Downtify library")?;
     folder_guard(state, &snap, "Scan & link", true).await?;
@@ -5631,7 +5630,7 @@ async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
         .refresh(&state.ib, true, 0)
         .await
         .context("Could not refresh the iBroadcast library")?;
-    let snap = crate::downtify::refresh_snapshot(state)
+    let snap = state.watch_downtify.refresh()
         .await
         .context("Could not read the Downtify library")?;
     folder_guard(state, &snap, "Recheck", true).await?;
@@ -8620,6 +8619,7 @@ async fn wait_for_uploaded_track(
     state
         .sync
         .log(format!("Waiting up to {limit} for iBroadcast to show {artist} - {title} ({})", pending.file));
+    let _wait = state.library.begin_wait();
     let mut last_refresh_error: Option<String> = None;
     let mut library_read = false;
     let mut first_library_poll = true;
@@ -9560,7 +9560,7 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
     state.sync.update(|s| s.phase = "refreshing library".to_string());
     state.library.refresh(&state.ib, true, settings::library_ttl_seconds(state)).await?;
     state.sync.update(|s| s.phase = "reading Downtify library".to_string());
-    let snap = crate::downtify::refresh_snapshot(state)
+    let snap = state.watch_downtify.refresh()
         .await
         .context("Downtify library could not be read")?;
     let lib = state.library.snapshot();
@@ -10367,7 +10367,7 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
         .context("Could not refresh the iBroadcast library")?;
     let lib = state.library.snapshot();
     let mut snap = if crate::downtify::is_connected(state) {
-        match crate::downtify::rescan_snapshot(state).await {
+        match state.watch_downtify.refresh_scan().await {
             Ok(snap) => snap,
             Err(err) => match crate::downtify::stored_snapshot(state) {
                 Some(snap) => {

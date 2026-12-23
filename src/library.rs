@@ -3,14 +3,14 @@ use crate::store::DownloadRow;
 use crate::util::{
     sanitize_component, suffix_for_mime, val_f64, val_i64, val_id, val_str, val_truthy,
 };
+use crate::watch::library::{LibraryWaitGuard, LibraryWatch, PublishedLibrary};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
 
 pub fn decode_collection(value: &Value) -> HashMap<String, Value> {
     let mut out = HashMap::new();
@@ -533,10 +533,7 @@ pub struct LibraryInner {
 
 pub struct LibraryService {
     inner: RwLock<LibraryInner>,
-    refresh_lock: tokio::sync::Mutex<()>,
-    /// Start time of the last successful fetch. Forced callers reuse a fetch
-    /// only when it started after they asked, so read-after-write stays fresh.
-    last_fetch_started: Mutex<Option<Instant>>,
+    watch: LibraryWatch,
     generation: AtomicU64,
     path: PathBuf,
 }
@@ -544,15 +541,17 @@ pub struct LibraryService {
 impl LibraryService {
     pub fn new(data_dir: &PathBuf) -> Self {
         let path = data_dir.join("library.json");
-        let lib = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .map(Library::from_raw)
-            .unwrap_or_default();
+        let lib = Arc::new(
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .map(Library::from_raw)
+                .unwrap_or_default(),
+        );
+        let watch = LibraryWatch::new(lib.clone(), 0, None, None);
         Self {
-            inner: RwLock::new(LibraryInner { lib: Arc::new(lib), updated_at: None, last_error: None }),
-            refresh_lock: tokio::sync::Mutex::new(()),
-            last_fetch_started: Mutex::new(None),
+            inner: RwLock::new(LibraryInner { lib, updated_at: None, last_error: None }),
+            watch,
             generation: AtomicU64::new(0),
             path,
         }
@@ -581,60 +580,80 @@ impl LibraryService {
 
     pub fn clear(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.lib = Arc::new(Library::default());
+        let empty = Arc::new(Library::default());
+        inner.lib = empty.clone();
         inner.updated_at = None;
         inner.last_error = None;
+        drop(inner);
         let _ = std::fs::remove_file(&self.path);
+        self.watch.publish(self.generation.load(Ordering::SeqCst), empty, None, None);
     }
 
-    pub async fn refresh(&self, ib: &IBClient, force: bool, ttl: u64) -> Result<bool> {
-        let asked = Instant::now();
-        let _guard = self.refresh_lock.lock().await;
-        if force {
-            let last = *self.last_fetch_started.lock().unwrap_or_else(|e| e.into_inner());
-            if last.map(|started| started > asked).unwrap_or(false) {
-                return Ok(false);
-            }
-        } else {
-            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(updated) = inner.updated_at {
-                let age = (Utc::now() - updated).num_seconds().max(0) as u64;
-                if age < ttl {
-                    return Ok(false);
-                }
-            }
+    /// Subscribe to each new library snapshot published by the watcher.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<PublishedLibrary> {
+        self.watch.subscribe()
+    }
+
+    /// Keep the watcher polling fast while this guard is alive.
+    pub fn begin_wait(&self) -> LibraryWaitGuard {
+        self.watch.begin_wait()
+    }
+
+    pub(crate) fn watch(&self) -> &LibraryWatch {
+        &self.watch
+    }
+
+    pub(crate) fn snapshot_age_seconds(&self) -> Option<u64> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .updated_at
+            .map(|updated| (Utc::now() - updated).num_seconds().max(0) as u64)
+    }
+
+    pub(crate) async fn install_fetched(&self, raw: Value, lib: Arc<Library>) -> u64 {
+        let path = self.path.clone();
+        let write_result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let data_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            std::fs::create_dir_all(&data_dir)?;
+            let tmp = data_dir.join(".library.json.tmp");
+            std::fs::write(&tmp, serde_json::to_string(&raw)?)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })
+        .await;
+        if let Ok(Err(err)) = write_result {
+            eprintln!("warning: could not save library cache: {err}");
         }
-        let fetch_started = Instant::now();
-        match ib.fetch_library().await {
-            Ok(raw) => {
-                let lib = Arc::new(Library::from_raw(raw.clone()));
-                let path = self.path.clone();
-                let write_result = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let data_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                    std::fs::create_dir_all(&data_dir)?;
-                    let tmp = data_dir.join(".library.json.tmp");
-                    std::fs::write(&tmp, serde_json::to_string(&raw)?)?;
-                    std::fs::rename(&tmp, &path)?;
-                    Ok(())
-                })
-                .await;
-                if let Ok(Err(err)) = write_result {
-                    eprintln!("warning: could not save library cache: {err}");
-                }
-                let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-                inner.lib = lib;
-                inner.updated_at = Some(Utc::now());
-                inner.last_error = None;
-                *self.last_fetch_started.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetch_started);
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                Ok(true)
-            }
-            Err(err) => {
-                let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-                inner.last_error = Some(err.to_string());
-                Err(err)
-            }
+        let updated_at = Utc::now();
+        let updated_text = updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            inner.lib = lib.clone();
+            inner.updated_at = Some(updated_at);
+            inner.last_error = None;
         }
+        self.watch.publish(generation, lib, Some(updated_text), None);
+        generation
+    }
+
+    pub(crate) fn note_error(&self, message: String) {
+        let (lib, updated_at) = {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            inner.last_error = Some(message.clone());
+            (
+                inner.lib.clone(),
+                inner
+                    .updated_at
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            )
+        };
+        self.watch
+            .publish(self.generation.load(Ordering::SeqCst), lib, updated_at, Some(message));
+    }
+
+    pub async fn refresh(&self, _ib: &IBClient, force: bool, ttl: u64) -> Result<bool> {
+        self.watch.refresh(force, ttl).await
     }
 
     pub async fn ensure(&self, ib: &IBClient, ttl: u64) -> Arc<Library> {

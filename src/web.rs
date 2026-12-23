@@ -632,7 +632,7 @@ async fn api_downtify_update(
 
 async fn api_downtify_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    crate::downtify::disconnect(&state);
+    crate::downtify::disconnect(&state).await;
     Ok(Json(json!({"ok": true, "setup": crate::setup::setup_info(&state)})))
 }
 

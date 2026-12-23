@@ -6317,6 +6317,46 @@ async fn concurrent_forced_library_refreshes_share_a_fetch() {
 }
 
 #[tokio::test]
+async fn watchers_publish_snapshots_and_own_snapshot_writes() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+    let mut lib_rx = ctx.state.library.subscribe();
+    let mut dwn_rx = ctx.state.watch_downtify.subscribe();
+    let base_lib_gen = lib_rx.borrow().generation;
+    assert_eq!(lib_rx.borrow().library.counts().0, 3);
+    let base_dwn_gen = dwn_rx.borrow().generation;
+    let initial = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("stored downtify snapshot");
+    assert_eq!(dwn_rx.borrow().snapshot.cursor, initial.cursor);
+
+    ctx.state.library.force(&ctx.state.ib).await;
+    assert!(lib_rx.changed().await.is_ok(), "library watcher publishes a new snapshot");
+    let lib = lib_rx.borrow_and_update().clone();
+    assert!(lib.generation > base_lib_gen);
+    assert_eq!(lib.generation, ctx.state.library.generation());
+    assert_eq!(lib.library.counts().0, 3);
+
+    let file = ctx
+        .music_dir
+        .join("Watcher Artist")
+        .join("Watcher Album")
+        .join("Watcher Artist - New Song.wav");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, make_wav(1, 500.0)).unwrap();
+    let latest = ctx.state.watch_downtify.poll().await.expect("downtify poll");
+    assert!(latest.tracks.iter().any(|t| t.file.ends_with("Watcher Artist - New Song.wav")), "new track listed");
+    assert!(latest.cursor > initial.cursor, "watcher advances the cursor");
+    assert!(dwn_rx.has_changed().unwrap(), "downtify watcher publishes the poll");
+    let dwn = dwn_rx.borrow_and_update().clone();
+    assert!(dwn.generation > base_dwn_gen);
+    assert_eq!(dwn.snapshot.cursor, latest.cursor);
+    let stored = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("stored snapshot after poll");
+    assert_eq!(stored.cursor, latest.cursor);
+    assert_eq!(stored.tracks.len(), latest.tracks.len());
+}
+
+#[tokio::test]
 async fn scan_link_during_stopping_sync_leaves_stop_set() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
