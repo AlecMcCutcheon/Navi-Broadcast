@@ -6012,6 +6012,83 @@ async fn hidden_download_does_not_stop_other_downloads() {
 }
 
 #[tokio::test]
+async fn hidden_download_does_not_take_another_tracks_file() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 2;
+        cfg.downtify_confirm_attempts = 3;
+        cfg.downtify_confirm_delay_ms = 200;
+        cfg.side_sync_interval_seconds = 0;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    // A second song with the same title and length as track 102, by an artist
+    // whose name starts with "Second Artist".
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(4, "Second Artist & Guest".to_string());
+        f.albums.insert(
+            4,
+            FAlbum { id: 4, name: "Second Album".into(), artist_id: 4, year: 2021, tracks: vec![104], rating: 0 },
+        );
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Orig Song".into(),
+            artist_id: 4,
+            album_id: 4,
+            track: 3,
+            length: 1,
+            genre: "Pop".into(),
+            year: 2021,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/dup/104".into(),
+            uploaded_on: "2024-08-01".into(),
+            uploaded_time: "10:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(1, 880.0));
+    }
+    complete_checklist(&ctx, &cookie).await;
+    let hidden = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.hidden_dwn_files.insert(hidden.to_string());
+        f.stream_delay_ms = 80;
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    assert_eq!(st["sync"]["downloaded"], json!(3), "all three files download: {st}");
+    assert_eq!(st["sync"]["failed"], json!(1), "only the hidden file is not confirmed: {st}");
+    let row102 = ctx.state.store.get_sync_map("102").expect("map row 102");
+    let row104 = ctx.state.store.get_sync_map("104").expect("map row 104");
+    assert_eq!(row102.downtify_id, "", "track 102 must stay unlinked: {row102:?}");
+    assert_eq!(row102.relpath, hidden, "track 102 keeps its own path: {row102:?}");
+    assert!(ctx.music_dir.join(&row102.relpath).is_file(), "track 102 keeps its own file");
+    assert!(!row104.downtify_id.is_empty(), "track 104 must link its own file: {row104:?}");
+    assert_ne!(row102.relpath, row104.relpath, "each track keeps its own file");
+    let snap = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("snapshot saved");
+    let d104 = snap.tracks.iter().find(|t| t.id == row104.downtify_id).expect("104 in snapshot");
+    assert_eq!(d104.file, row104.relpath, "track 104 links the matching Downtify file");
+
+    // Once Downtify lists track 102's file, the next sync links it to its own file.
+    ctx.fake.lock().unwrap().hidden_dwn_files.clear();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "saved files are not downloaded again: {st}");
+    let row102 = ctx.state.store.get_sync_map("102").expect("map row 102");
+    let row104 = ctx.state.store.get_sync_map("104").expect("map row 104");
+    assert!(!row102.downtify_id.is_empty(), "track 102 links on the next sync: {row102:?}");
+    let snap = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("snapshot saved");
+    let d102 = snap.tracks.iter().find(|t| t.id == row102.downtify_id).expect("102 in snapshot");
+    assert_eq!(d102.file, hidden, "track 102 links its own file: {d102:?}");
+    let d104 = snap.tracks.iter().find(|t| t.id == row104.downtify_id).expect("104 in snapshot");
+    assert_eq!(d104.file, row104.relpath, "track 104 keeps its own Downtify file link: {d104:?}");
+}
+
+#[tokio::test]
 async fn unconfirmed_download_circuit_breaker_stops_downloads() {
     let ctx = setup_ctx_with(|cfg| {
         cfg.download_workers = 1;

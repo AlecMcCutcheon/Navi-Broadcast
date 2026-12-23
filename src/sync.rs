@@ -1602,7 +1602,29 @@ async fn run_download_confirmer(
                                 .filter(|file| !file.is_empty()),
                         );
                     }
+                    // Files that belong to another track in the sync map must
+                    // never be linked to this download.
+                    let map_owners: HashMap<String, HashSet<String>> = {
+                        let _map = state.sync_map_lock.lock().await;
+                        let mut owners: HashMap<String, HashSet<String>> = HashMap::new();
+                        for row in state.store.all_sync_map().into_values() {
+                            let rel = crate::downtify::normalize_rel(&row.relpath);
+                            if !rel.is_empty() {
+                                owners.entry(rel).or_default().insert(row.track_id);
+                            }
+                        }
+                        owners
+                    };
+                    let blocked_for = |track_id: &str| -> HashSet<String> {
+                        map_owners
+                            .iter()
+                            .filter(|(_, ids)| ids.iter().any(|id| id != track_id))
+                            .map(|(rel, _)| rel.clone())
+                            .collect()
+                    };
                     let mut keep = Vec::new();
+                    let mut exact_missed: Vec<(WaitingDownload, Vec<DwnTrack>, HashSet<String>)> = Vec::new();
+                    // First pass: match every waiting file by its exact path.
                     for mut w in waiting.drain(..) {
                         w.attempts += 1;
                         let new_tracks: Vec<DwnTrack> = snap
@@ -1616,13 +1638,72 @@ async fn run_download_confirmer(
                             .filter(|t| !claimed_ids.contains(&t.id))
                             .cloned()
                             .collect();
-                        let (found_raw, reason, candidates) = evaluate_downloaded_track(
-                            &snap,
+                        let blocked = blocked_for(&w.prepared.track_id);
+                        let wanted = crate::downtify::normalize_rel(&w.prepared.relpath);
+                        let exact_id = if blocked.contains(&wanted) {
+                            None
+                        } else {
+                            snap.tracks
+                                .iter()
+                                .find(|t| {
+                                    !t.id.is_empty()
+                                        && !claimed_ids.contains(&t.id)
+                                        && !crate::downtify::is_incomplete_path(&t.file)
+                                        && !blocked.contains(&crate::downtify::normalize_rel(&t.file))
+                                        && crate::downtify::normalize_rel(&t.file) == wanted
+                                })
+                                .map(|t| t.id.clone())
+                        };
+                        let Some(id) = exact_id else {
+                            exact_missed.push((w, new_tracks, blocked));
+                            continue;
+                        };
+                        claimed_ids.insert(id.clone());
+                        let (_, reason, candidates) = evaluate_downloaded_track_choice(
                             &new_tracks,
-                            &w.prepared.relpath,
                             &w.prepared.title,
                             &w.prepared.artist,
                             w.prepared.duration,
+                            &blocked,
+                            Some(&id),
+                        );
+                        let data = json!({
+                            "relpath": w.prepared.relpath,
+                            "query": {
+                                "title": w.prepared.title,
+                                "artist": w.prepared.artist,
+                                "expected_duration_seconds": w.prepared.duration,
+                            },
+                            "attempt": w.attempts,
+                            "max_attempts": attempts_limit,
+                            "new_downtify_tracks": new_tracks.len(),
+                            "candidates": candidates,
+                            "chosen": &id,
+                        });
+                        state.trace.record(
+                            "match",
+                            format!(
+                                "Downtify confirmed download \"{} - {}\" -> {id}",
+                                w.prepared.artist, w.prepared.title
+                            ),
+                            Some(&reason),
+                            data,
+                        );
+                        confirmed.push((w.prepared, id));
+                    }
+                    // Second pass: try title, artist and length for the rest.
+                    for (w, new_tracks, blocked) in exact_missed {
+                        let available: Vec<DwnTrack> = new_tracks
+                            .into_iter()
+                            .filter(|t| !claimed_ids.contains(&t.id))
+                            .collect();
+                        let (found_raw, reason, candidates) = evaluate_downloaded_track_choice(
+                            &available,
+                            &w.prepared.title,
+                            &w.prepared.artist,
+                            w.prepared.duration,
+                            &blocked,
+                            None,
                         );
                         let found = found_raw.filter(|id| !claimed_ids.contains(id));
                         let data = json!({
@@ -1634,7 +1715,7 @@ async fn run_download_confirmer(
                             },
                             "attempt": w.attempts,
                             "max_attempts": attempts_limit,
-                            "new_downtify_tracks": new_tracks.len(),
+                            "new_downtify_tracks": available.len(),
                             "candidates": candidates,
                             "chosen": &found,
                         });
@@ -4846,6 +4927,21 @@ fn evaluate_downloaded_track(
             exact = None;
         }
     }
+    let no_blocked = HashSet::new();
+    evaluate_downloaded_track_choice(new_tracks, title, artist, duration, &no_blocked, exact.as_deref())
+}
+
+/// Choose a new Downtify track for one downloaded file. `exact` is an ID
+/// already found by exact file path, if any. Files in `blocked_files` belong
+/// to another track in the sync map and are skipped.
+fn evaluate_downloaded_track_choice(
+    new_tracks: &[DwnTrack],
+    title: &str,
+    artist: &str,
+    duration: f64,
+    blocked_files: &HashSet<String>,
+    exact: Option<&str>,
+) -> (Option<String>, String, Vec<Value>) {
     let title_keys = crate::dedupe::title_match_keys(artist, "", title);
     let artist_norm = norm_text(artist);
     let mut rows: Vec<(String, Value)> = Vec::new();
@@ -4853,6 +4949,9 @@ fn evaluate_downloaded_track(
     if !title_keys.is_empty() {
         for t in new_tracks {
             if crate::downtify::is_incomplete_path(&t.file) {
+                continue;
+            }
+            if blocked_files.contains(&crate::downtify::normalize_rel(&t.file)) {
                 continue;
             }
             let track_title_keys = crate::dedupe::title_match_keys(&t.artist, &t.album_artist, &t.title);
@@ -4891,9 +4990,9 @@ fn evaluate_downloaded_track(
             }
         }
     };
-    let decision = if let Some(id) = exact.clone() {
-        mark(&mut rows, &id, "chosen: exact downloaded file path");
-        (Some(id), "Downtify lists the downloaded file at its exact path.".to_string())
+    let decision = if let Some(id) = exact {
+        mark(&mut rows, id, "chosen: exact downloaded file path");
+        (Some(id.to_string()), "Downtify lists the downloaded file at its exact path.".to_string())
     } else if title_keys.is_empty() {
         (None, "The downloaded song has no title to search with.".to_string())
     } else if eligible.len() == 1 {
