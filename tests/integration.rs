@@ -4467,6 +4467,113 @@ async fn stale_downtify_tags_do_not_hide_an_upload_from_the_plan() {
 }
 
 #[tokio::test]
+async fn upload_skips_song_already_in_ibroadcast_with_clean_tag_and_repeated_artist_prefix() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    let rel = "Kory_Drake/W@YZ/Desk Music EP/W@YZ - Beats of the Night Shift.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(3, 570.0)).unwrap();
+    // Leave the artist tag empty: the local folder scan must not link the
+    // Downtify copy, so the upload duplicate guard is tested on its own. The
+    // upload fills the empty artist from Downtify before the song check.
+    edit_tags(&abs, |tag| {
+        tag.set_title("W@YZ - W@YZ - Beats of the Night Shift [Clean]".to_string());
+        tag.set_album("Desk Music EP".to_string());
+        tag.set_genre("Electronic".to_string());
+        tag.set_year(2020);
+        tag.set_track(7);
+    });
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(4, "W@YZ".to_string());
+        f.albums.insert(
+            4,
+            FAlbum {
+                id: 4,
+                name: "Desk Music EP".into(),
+                artist_id: 4,
+                year: 2020,
+                tracks: vec![104, 105],
+                rating: 0,
+            },
+        );
+        // Two iBroadcast copies make link_pass ambiguous, so the upload
+        // duplicate guard has to catch this new Downtify copy.
+        for (id, title, track, file) in [
+            (104, "W@YZ - Beats of the Night Shift", 8, "/128/wyz/9004"),
+            (105, "Beats of the Night Shift (Clean)", 9, "/128/wyz/9005"),
+        ] {
+            f.tracks.push(FTrack {
+                id,
+                title: title.into(),
+                artist_id: 4,
+                album_id: 4,
+                track,
+                length: 3,
+                genre: "Electronic".into(),
+                year: 2020,
+                plays: 0,
+                rating: 0,
+                artwork_id: 0,
+                mime: "audio/wav".into(),
+                file: file.into(),
+                uploaded_on: "2024-08-01".into(),
+                uploaded_time: "12:00:00".into(),
+                trashed: false,
+                size: 1000,
+            });
+            f.orig.insert(id, make_wav(3, 500.0 + id as f32));
+        }
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track(
+            "t_wyz",
+            rel,
+            "W@YZ - W@YZ - Beats of the Night Shift [Clean]",
+            "W@YZ",
+            "Desk Music EP",
+            3.0,
+        )]);
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    let up = &preview["uploads"];
+    assert_eq!(up["enabled"], json!(true), "{up}");
+    assert_eq!(up["duplicates_skipped"], json!(1), "{up}");
+    assert_eq!(up["items"].as_array().unwrap().len(), 0, "{up}");
+
+    ctx.state
+        .store
+        .set_json(
+            "pending_uploads",
+            &json!({
+                "t_wyz": { "new_id": 99999, "old_ids": [], "file": rel }
+            }),
+        )
+        .unwrap();
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "{report}");
+    assert_eq!(report["report"]["already_in_ibroadcast"], json!(1), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(report["report"]["remaining"], json!(0), "{report}");
+    assert_eq!(report["report"]["duplicates_skipped"], json!(1), "{report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 0, "the W@YZ copy must not be uploaded again");
+    assert_eq!(
+        ctx.state.store.get_setting("pending_uploads"),
+        None,
+        "pending entry cleared after the song duplicate skip"
+    );
+}
+
+#[tokio::test]
 async fn upload_skips_same_run_audio_duplicate() {
     let ctx = setup_ctx_with(|cfg| {
         cfg.sync_workers = 3;
@@ -8317,6 +8424,154 @@ async fn artist_prefix_upload_duplicate_guard_matches_plain_title() {
     assert_eq!(report["report"]["uploaded"], json!(0), "upload: {report}");
     assert_eq!(report["report"]["failed"], json!(0), "upload: {report}");
     assert!(ctx.fake.lock().unwrap().upload_calls.is_empty(), "tag duplicate must not be uploaded");
+}
+
+#[tokio::test]
+async fn download_plan_matches_clean_title_and_repeated_artist_prefix_in_folder() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
+    write_tagged_wav(
+        &ctx,
+        "Second Artist/Second Album/Second Artist - Orig Song.wav",
+        1,
+        550.0,
+        "Second Artist - Second Artist - Orig Song",
+        "Second Artist",
+        "Second Album",
+        "Pop",
+        2021,
+        2,
+    );
+    write_tagged_wav(
+        &ctx,
+        "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+        1,
+        660.0,
+        "Low Only Song",
+        "Low Artist",
+        "Low Album",
+        "Jazz",
+        2022,
+        1,
+    );
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().title = "Orig Song [Clean]".into();
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track(
+                "t3",
+                "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+                "Low Only Song",
+                "Low Artist",
+                "Low Album",
+                1.0,
+            ),
+        ];
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    assert_eq!(preview["plan"]["to_download"], json!(0), "preview: {preview}");
+    let item = preview["plan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["track_id"] == "102")
+        .unwrap_or_else(|| panic!("missing plan item 102: {preview}"));
+    assert_eq!(item["action"], json!("skip"), "{item}");
+    assert_eq!(item["reason"], json!("already_in_folder"), "{item}");
+    assert_eq!(
+        item["matched_file"],
+        json!("Second Artist/Second Album/Second Artist - Orig Song.wav"),
+        "{item}"
+    );
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "sync: {st}");
+    assert!(
+        !ctx.fake.lock().unwrap().stream_calls.iter().any(|c| c.ends_with("/9002")),
+        "the clean title song must not be downloaded again"
+    );
+}
+
+#[tokio::test]
+async fn download_plan_skips_clean_title_duplicate_already_in_downtify() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
+    write_tagged_wav(
+        &ctx,
+        "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+        1,
+        660.0,
+        "Low Only Song",
+        "Low Artist",
+        "Low Album",
+        "Jazz",
+        2022,
+        1,
+    );
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.iter_mut().find(|t| t.id == 102).unwrap().title = "Orig Song [Clean]".into();
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track(
+                "t3",
+                "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+                "Low Only Song",
+                "Low Artist",
+                "Low Album",
+                1.0,
+            ),
+            dwn_track(
+                "t_clean",
+                "Kory_Drake/Second Artist/Second Album/Second Artist - Orig Song (feat. Guest).mp3",
+                "Orig Song (feat. Guest)",
+                "Second Artist",
+                "Second Album",
+                1.0,
+            ),
+        ];
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    assert_eq!(preview["plan"]["to_download"], json!(0), "preview: {preview}");
+    let item = preview["plan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["track_id"] == "102")
+        .unwrap_or_else(|| panic!("missing plan item 102: {preview}"));
+    assert_eq!(item["action"], json!("skip"), "{item}");
+    assert_eq!(item["reason"], json!("duplicate_of_downtify"), "{item}");
+    assert_eq!(
+        item["matched_file"],
+        json!("Kory_Drake/Second Artist/Second Album/Second Artist - Orig Song (feat. Guest).mp3"),
+        "{item}"
+    );
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "sync: {st}");
+    assert!(
+        !ctx.fake.lock().unwrap().stream_calls.iter().any(|c| c.ends_with("/9002")),
+        "the song already in Downtify must not be downloaded"
+    );
 }
 
 #[tokio::test]

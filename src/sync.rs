@@ -2660,12 +2660,19 @@ fn plan_from(
     // iBroadcast track through a current Downtify file must not be downloaded
     // again. The duplicate cleanup command removes it from iBroadcast.
     let mut linked_live_songs: Vec<(String, f64, String, String)> = Vec::new();
+    let mut live_downtify_songs: Vec<(String, f64, String)> = Vec::new();
     if let Some(snap) = crate::downtify::stored_snapshot(state) {
         let live_tracks: Vec<&DwnTrack> = snap
             .tracks
             .iter()
             .filter(|t| !crate::downtify::is_incomplete_path(&t.file))
             .collect();
+        for d in &live_tracks {
+            let key = crate::dedupe::song_key(&d.artist, &d.title);
+            if key != "|" && d.duration > 0.0 {
+                live_downtify_songs.push((key, d.duration, crate::downtify::normalize_rel(&d.file)));
+            }
+        }
         let live_by_id: HashMap<&str, &DwnTrack> = live_tracks.iter().map(|t| (t.id.as_str(), *t)).collect();
         let live_by_file: HashMap<String, &DwnTrack> = live_tracks
             .iter()
@@ -2858,7 +2865,7 @@ fn plan_from(
         let track_length = val_f64(track, "length");
         if dup_song != "|" && track_length > 0.0 {
             if let Some((_, _, live_file, _)) = linked_live_songs.iter().find(|(key, duration, _, linked_id)| {
-                key == &dup_song && (*duration - track_length).abs() <= 3.0 && linked_id != &track_id
+                same_song(key, *duration, &dup_song, track_length) && linked_id != &track_id
             }) {
                 plan.duplicates_skipped += 1;
                 plan.items.push(PlanItem {
@@ -2870,6 +2877,23 @@ fn plan_from(
                     target: live_file.clone(),
                     action: "skip".to_string(),
                     reason: "duplicate_of_linked".to_string(),
+                    matched_file: Some(live_file.clone()),
+                });
+                continue;
+            }
+            if let Some((_, _, live_file)) = live_downtify_songs.iter().find(|(key, duration, _)| {
+                same_song(key, *duration, &dup_song, track_length)
+            }) {
+                plan.duplicates_skipped += 1;
+                plan.items.push(PlanItem {
+                    track_id,
+                    title,
+                    artist,
+                    album,
+                    duration,
+                    target: live_file.clone(),
+                    action: "skip".to_string(),
+                    reason: "duplicate_of_downtify".to_string(),
                     matched_file: Some(live_file.clone()),
                 });
                 continue;
@@ -3685,12 +3709,13 @@ fn track_meta_from_tag(tag: Option<&Tag>, relpath: &str) -> TrackMeta {
     }
 }
 
-/// Read only the tags and filename-derived metadata for upload duplicate
-/// checks. This does not hash the audio bytes.
-fn read_upload_meta(path: &Path, relpath: &str) -> Option<TrackMeta> {
+/// Read only the tags, filename-derived metadata and the real audio length
+/// for upload duplicate checks. This does not hash the audio bytes.
+fn read_upload_meta_and_duration(path: &Path, relpath: &str) -> Option<(TrackMeta, f64)> {
     let tagged = read_tagged(path)?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-    Some(track_meta_from_tag(tag, relpath))
+    let duration = tagged.properties().duration().as_secs_f64();
+    Some((track_meta_from_tag(tag, relpath), duration))
 }
 
 fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
@@ -6613,8 +6638,8 @@ pub struct UploadPlan {
     pub only_downtify: usize,
     /// Unlinked Downtify songs skipped because iBroadcast already has the
     /// same audio (MD5), the same track number/title/artist/album, the same
-    /// file path, or a linked song with the same song and length (or file
-    /// name and size).
+    /// file path, the same song and length, or a linked song with the same
+    /// song and length (or file name and size).
     #[serde(default)]
     pub duplicates_skipped: usize,
     /// Unlinked Downtify files whose path is inside an `incomplete` folder.
@@ -6660,10 +6685,10 @@ pub struct UploadReport {
 }
 
 /// Tag keys for iBroadcast's tag duplicate check: track number, title,
-/// artist and album name must all match. A title with the artist name in
-/// front (`Artist - Song`) also matches the plain title (`Song`). Missing
-/// title, artist or album can be guessed by iBroadcast from the file name,
-/// so those keys are skipped.
+/// artist and album name must all match. Titles that only differ by an artist
+/// name in front (`Artist - Song`), a repeated artist name, or a `[Clean]` or
+/// `(feat. ...)` tag also match. Missing title, artist or album can be guessed
+/// by iBroadcast from the file name, so those keys are skipped.
 fn duplicate_tag_keys(
     track: i64,
     title: &str,
@@ -6671,25 +6696,21 @@ fn duplicate_tag_keys(
     album: &str,
     album_artist: &str,
 ) -> Vec<String> {
-    let title_norm = norm_text(title);
     let artist_norm = norm_text(artist);
     let album_norm = norm_text(album);
-    if title_norm.is_empty() || artist_norm.is_empty() || album_norm.is_empty() {
+    if artist_norm.is_empty() || album_norm.is_empty() {
         return Vec::new();
     }
-    let mut keys = vec![format!("{track}|{title_norm}|{artist_norm}|{album_norm}")];
     let mut artists = vec![artist];
     if !album_artist.trim().is_empty() && norm_text(album_artist) != artist_norm {
         artists.push(album_artist);
     }
+    let mut keys = Vec::new();
     for artist_name in artists {
-        if let Some(clean) = crate::dedupe::title_without_artist(title, &[artist_name]) {
-            let clean_norm = norm_text(clean);
-            if !clean_norm.is_empty() && clean_norm != title_norm {
-                let key = format!("{track}|{clean_norm}|{artist_norm}|{album_norm}");
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
+        for title_key in crate::dedupe::title_match_keys(artist_name, "", title) {
+            let key = format!("{track}|{title_key}|{artist_norm}|{album_norm}");
+            if !keys.contains(&key) {
+                keys.push(key);
             }
         }
     }
@@ -6718,6 +6739,17 @@ fn downtify_duplicate_tag_keys(d: &DwnTrack) -> Vec<String> {
 
 /// iBroadcast stores an upload folder path, not always the file name. Only an
 /// exact normalized match to the uploaded relative file path is safe to skip.
+/// Two uploads are the same song when the artist and clean title key match
+/// and the lengths are within 3 s. Unknown lengths and empty keys do not match.
+fn same_song(key_a: &str, duration_a: f64, key_b: &str, duration_b: f64) -> bool {
+    !key_a.is_empty()
+        && key_a != "|"
+        && key_a == key_b
+        && duration_a > 0.0
+        && duration_b > 0.0
+        && (duration_a - duration_b).abs() <= 3.0
+}
+
 fn normalized_path_key(path: &str) -> Option<String> {
     let key = path.replace('\\', "/").trim().trim_matches('/').to_lowercase();
     if key.is_empty() {
@@ -6735,6 +6767,7 @@ fn ib_duplicate_path_key(track: &Value) -> Option<String> {
 enum UploadDuplicateKind {
     Audio,
     Tags,
+    Song,
     Path,
 }
 
@@ -6743,6 +6776,7 @@ impl UploadDuplicateKind {
         match self {
             UploadDuplicateKind::Audio => "the same audio checksum (MD5)",
             UploadDuplicateKind::Tags => "the same track number, title, artist and album",
+            UploadDuplicateKind::Song => "the same song title, artist and length",
             UploadDuplicateKind::Path => "the same file path",
         }
     }
@@ -6751,16 +6785,19 @@ impl UploadDuplicateKind {
         match self {
             UploadDuplicateKind::Audio => "iBroadcast's upload checksum list already has this MD5, so the audio was not uploaded again.",
             UploadDuplicateKind::Tags => "An iBroadcast track already has the same track number, title, artist and album, which iBroadcast treats as a tag duplicate.",
+            UploadDuplicateKind::Song => "An iBroadcast track already has the same song and a length within 3 s. Only the artist and clean title are compared, so a `[Clean]` tag, a feature tag or an artist prefix does not hide the duplicate.",
             UploadDuplicateKind::Path => "An iBroadcast track already has the same stored file path, which iBroadcast treats as a path duplicate.",
         }
     }
 }
 
 /// Existing iBroadcast songs indexed by the tag and path keys iBroadcast uses
-/// for duplicate checks. Built once per plan or upload run.
+/// for duplicate checks, plus the looser song key and length used for linked
+/// songs. Built once per plan or upload run.
 #[derive(Default)]
 struct IbDuplicateIndex {
     tags: HashMap<String, String>,
+    songs: Vec<(String, f64, String)>,
     paths: HashMap<String, String>,
 }
 
@@ -6775,6 +6812,11 @@ impl IbDuplicateIndex {
             for key in ib_duplicate_tag_keys(lib, track) {
                 index.tags.entry(key).or_insert_with(|| id.clone());
             }
+            let song = crate::dedupe::song_key(&lib.track_artist(track), &val_str(track, "title"));
+            let duration = val_f64(track, "length");
+            if song != "|" && duration > 0.0 {
+                index.songs.push((song, duration, id.clone()));
+            }
             if let Some(key) = ib_duplicate_path_key(track) {
                 index.paths.entry(key).or_insert_with(|| id.clone());
             }
@@ -6784,6 +6826,13 @@ impl IbDuplicateIndex {
 
     fn has_tag(&self, key: &str) -> bool {
         self.tags.contains_key(key)
+    }
+
+    fn has_song(&self, key: &str, duration: f64) -> Option<&str> {
+        self.songs
+            .iter()
+            .find(|(song, length, _)| same_song(song, *length, key, duration))
+            .map(|(_, _, id)| id.as_str())
     }
 
     fn has_path(&self, key: &str) -> bool {
@@ -6803,6 +6852,7 @@ struct UploadDuplicate {
 struct UploadClaims {
     md5s: HashSet<String>,
     tags: HashMap<String, String>,
+    songs: Vec<(String, f64, String)>,
     paths: HashMap<String, String>,
 }
 
@@ -6815,6 +6865,7 @@ impl UploadClaims {
                 .filter(|s| !s.is_empty())
                 .collect(),
             tags: HashMap::new(),
+            songs: Vec::new(),
             paths: HashMap::new(),
         };
         claims.add_library(lib);
@@ -6826,6 +6877,7 @@ impl UploadClaims {
         for (key, id) in index.tags {
             self.tags.entry(key).or_insert(id);
         }
+        self.songs.extend(index.songs);
         for (key, id) in index.paths {
             self.paths.entry(key).or_insert(id);
         }
@@ -6833,7 +6885,14 @@ impl UploadClaims {
 
     /// Reserve the upload keys. Returns the duplicate reason when a key is
     /// already present; adds all keys when no duplicate exists.
-    fn reserve(&mut self, md5: &str, tags: &[String], path: Option<&str>) -> Option<UploadDuplicate> {
+    fn reserve(
+        &mut self,
+        md5: &str,
+        tags: &[String],
+        song: &str,
+        duration: f64,
+        path: Option<&str>,
+    ) -> Option<UploadDuplicate> {
         let md5 = md5.trim().to_lowercase();
         if !md5.is_empty() && self.md5s.contains(&md5) {
             return Some(UploadDuplicate { kind: UploadDuplicateKind::Audio, track_id: None });
@@ -6845,6 +6904,17 @@ impl UploadClaims {
                     track_id: (!id.is_empty()).then(|| id.clone()),
                 });
             }
+        }
+        let song_match = self
+            .songs
+            .iter()
+            .find(|(key, length, _)| same_song(key, *length, song, duration))
+            .map(|(_, _, id)| id.clone());
+        if let Some(id) = song_match {
+            return Some(UploadDuplicate {
+                kind: UploadDuplicateKind::Song,
+                track_id: (!id.is_empty()).then_some(id),
+            });
         }
         if let Some(path) = path {
             if let Some(id) = self.paths.get(path) {
@@ -6859,6 +6929,9 @@ impl UploadClaims {
         }
         for tag in tags {
             self.tags.insert(tag.clone(), String::new());
+        }
+        if !song.is_empty() && song != "|" && duration > 0.0 {
+            self.songs.push((song.to_string(), duration, String::new()));
         }
         if let Some(path) = path {
             self.paths.insert(path.to_string(), String::new());
@@ -6975,23 +7048,28 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
             continue;
         }
         let ck = crate::dedupe::content_key(&d.file, d.size);
-        let song = crate::dedupe::song_key(&d.artist, &d.title);
         let shared_abs = state.cfg.music_dir.join(&file);
         let shared_available = shared_abs.is_file();
         let outside_shared = crate::downtify::is_outside_shared_folder(&file);
         let path_duplicate = normalized_path_key(&file)
             .map(|key| ib_index.has_path(&key))
             .unwrap_or(false);
-        // The upload uses local tags first. Confirm a tag match against the
-        // local file before skipping in the plan, so stale Downtify metadata
+        // The upload uses local tags and length first. Read the local file
+        // before skipping a tag or song match, so stale Downtify metadata
         // cannot hide a valid upload. Files outside the shared folder are
         // checked by the upload worker after Navi-Broadcast reads them.
+        let local_upload = if shared_available {
+            read_upload_meta_and_duration(&shared_abs, &file)
+        } else {
+            None
+        };
         let tag_could_match = downtify_duplicate_tag_keys(d)
             .iter()
             .any(|key| ib_index.has_tag(key));
-        let tag_duplicate = if tag_could_match && shared_available {
-            read_upload_meta(&shared_abs, &file)
-                .map(|meta| desired_meta(meta, d))
+        let tag_duplicate = if tag_could_match {
+            local_upload
+                .as_ref()
+                .map(|(meta, _)| desired_meta(meta.clone(), d))
                 .map(|meta| {
                     duplicate_tag_keys(
                         meta.track,
@@ -7007,14 +7085,21 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         } else {
             false
         };
+        let song_duplicate = if let Some((meta, local_duration)) = &local_upload {
+            let desired = desired_meta(meta.clone(), d);
+            let song = crate::dedupe::song_key(&desired.artist, &desired.title);
+            let duration = if *local_duration > 0.0 { *local_duration } else { d.duration };
+            ib_index.has_song(&song, duration).is_some()
+                || linked_songs
+                    .iter()
+                    .any(|(key, length)| same_song(&song, duration, key, *length))
+        } else {
+            false
+        };
         let duplicate = tag_duplicate
             || path_duplicate
             || (!ck.is_empty() && linked_content.contains(&ck))
-            || (song != "|"
-                && d.duration > 0.0
-                && linked_songs
-                    .iter()
-                    .any(|(key, duration)| *key == song && (duration - d.duration).abs() <= 3.0));
+            || song_duplicate;
         if duplicate {
             plan.duplicates_skipped += 1;
             continue;
@@ -7054,7 +7139,7 @@ fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
     ));
     if plan.duplicates_skipped > 0 {
         state.sync.log(format!(
-            "Upload to iBroadcast: skipped {} duplicate copy(ies) already in iBroadcast (MD5, title/artist/album/track, path or linked song)",
+            "Upload to iBroadcast: skipped {} duplicate copy(ies) already in iBroadcast (MD5, title/artist/album/track, path, song+length or linked song)",
             plan.duplicates_skipped
         ));
     }
@@ -7337,9 +7422,12 @@ async fn check_upload_duplicate(
         &desired.album_artist,
     );
     let path_key = normalized_path_key(file);
+    let song = crate::dedupe::song_key(&desired.artist, &desired.title);
+    let local_duration = local.props.duration_ms as f64 / 1000.0;
+    let song_duration = if local_duration > 0.0 { local_duration } else { d.duration };
     let duplicate = {
         let mut guard = claims.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reserve(&md5, &tag_keys, path_key.as_deref())
+        guard.reserve(&md5, &tag_keys, &song, song_duration, path_key.as_deref())
     };
     let Some(dup) = duplicate else {
         return Ok(false);
@@ -7412,7 +7500,8 @@ fn upload_match_terms(d: &DwnTrack, local: &LocalSnapshot) -> (HashSet<String>, 
     }
     let artist = norm_text(&desired.artist);
     let album_artist = norm_text(if desired.album_artist.is_empty() { &d.album_artist } else { &desired.album_artist });
-    let duration = if d.duration > 0.0 { d.duration } else { local.props.duration_ms as f64 / 1000.0 };
+    let local_duration = local.props.duration_ms as f64 / 1000.0;
+    let duration = if local_duration > 0.0 { local_duration } else { d.duration };
     (titles, artist, album_artist, duration)
 }
 
@@ -9892,6 +9981,54 @@ mod tag_write_tests {
         assert_eq!(tag.artist().as_deref(), Some(old_artist.as_ref()));
         assert_eq!(tag.pictures().first().expect("cover").data(), b"REPAIREDCOVER");
         assert_no_trailing_id3v1(&path);
+    }
+}
+
+#[cfg(test)]
+mod upload_claims_tests {
+    use super::{UploadClaims, UploadDuplicateKind};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn song_claim_matches_clean_tag_and_repeated_artist_prefix() {
+        let mut claims = UploadClaims {
+            md5s: HashSet::new(),
+            tags: HashMap::new(),
+            songs: vec![(
+                crate::dedupe::song_key("W@YZ", "Beats of the Night Shift"),
+                163.0,
+                "349736822".to_string(),
+            )],
+            paths: HashMap::new(),
+        };
+        let song = crate::dedupe::song_key("W@YZ", "W@YZ - W@YZ - Beats of the Night Shift [Clean]");
+        let dup = claims
+            .reserve("aa", &[], &song, 163.5, None)
+            .expect("duplicate song");
+        assert_eq!(dup.kind, UploadDuplicateKind::Song);
+        assert_eq!(dup.track_id.as_deref(), Some("349736822"));
+    }
+
+    #[test]
+    fn song_claim_blocks_a_second_copy_in_the_same_run() {
+        let mut claims = UploadClaims {
+            md5s: HashSet::new(),
+            tags: HashMap::new(),
+            songs: Vec::new(),
+            paths: HashMap::new(),
+        };
+        let song = crate::dedupe::song_key("Artist", "Song [Clean]");
+        assert!(claims.reserve("aa", &[], &song, 200.0, None).is_none());
+        let dup = claims
+            .reserve(
+                "bb",
+                &[],
+                &crate::dedupe::song_key("Artist", "Song"),
+                201.0,
+                None,
+            )
+            .expect("same song in same run");
+        assert_eq!(dup.kind, UploadDuplicateKind::Song);
     }
 }
 

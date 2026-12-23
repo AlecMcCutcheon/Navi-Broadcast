@@ -1085,14 +1085,17 @@
       sk.innerHTML = `<div class="empty">No songs are skipped yet.</div>`;
     } else {
       sk.innerHTML = skipped.slice(0, 400).map((item) => {
-        const tag = item.reason === "already_in_folder" ? "in folder" : (item.reason === "in_downtify_folder" ? "Downtify folder" : (item.reason === "incomplete_folder" ? "incomplete folder" : "downloaded"));
+        const isDuplicate = item.reason === "duplicate_of_linked" || item.reason === "duplicate_of_downtify";
+        const tag = item.reason === "already_in_folder" ? "in folder" : (item.reason === "in_downtify_folder" ? "Downtify folder" : (item.reason === "incomplete_folder" ? "incomplete folder" : (isDuplicate ? "duplicate" : "downloaded")));
         const sub = item.reason === "already_in_folder"
           ? `Matches existing file: ${item.matched_file || item.target}`
           : (item.reason === "in_downtify_folder"
             ? `Already in Downtify's slskd/ext folder: ${item.target}`
             : (item.reason === "incomplete_folder"
               ? `Ignored, path is in an incomplete folder: ${item.target}`
-              : `Already downloaded: ${item.target}`));
+              : (isDuplicate
+                ? `Already in Downtify: ${item.matched_file || item.target}`
+                : `Already downloaded: ${item.target}`)));
         return `
         <div class="item">
           <div class="item-main">

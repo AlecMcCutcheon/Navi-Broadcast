@@ -63,8 +63,24 @@ fn fold_text(input: &str) -> String {
     out
 }
 
-/// Remove `(feat ...)`, `[with ...]`, `(2020 remaster)` and similar tags, the
-/// way Downtify's `_SAME_SONG_TAG` does.
+/// True for a bracket tag that names the same song's edit, not a different
+/// song: `[Clean]`, `(Explicit)`, `[Clean Version]` and similar.
+fn is_edition_tag(inner: &str) -> bool {
+    matches!(
+        inner.trim(),
+        "clean"
+            | "clean version"
+            | "clean edit"
+            | "explicit"
+            | "explicit version"
+            | "dirty"
+            | "dirty version"
+            | "censored"
+    )
+}
+
+/// Remove `(feat ...)`, `[with ...]`, `(2020 remaster)`, `[Clean]` and similar
+/// tags, the way Downtify's `_SAME_SONG_TAG` does.
 fn strip_bracket_tags(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -85,7 +101,12 @@ fn strip_bracket_tags(input: &str) -> String {
                             .map(|n| !n.is_alphanumeric())
                             .unwrap_or(true)
                 };
-                if starts_word("feat") || starts_word("ft") || starts_word("with") || low.contains("remaster") {
+                if starts_word("feat")
+                    || starts_word("ft")
+                    || starts_word("with")
+                    || low.contains("remaster")
+                    || is_edition_tag(&low)
+                {
                     out.push(' ');
                     i = end + 1;
                     continue;
@@ -163,24 +184,8 @@ fn first_artist(artist: &str) -> &str {
     artist[..end].trim()
 }
 
-/// Return the title after an artist-name prefix, for example `Apologies` from
-/// `TLibs - Apologies` when one of the artist names is `TLibs`. A hyphen, en
-/// dash or em dash can separate the prefix. Returns None when the title does
-/// not start with one of those artist names.
-pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a str> {
-    let title = title.trim();
-    let mut names: Vec<String> = Vec::new();
-    for artist in artists {
-        for name in [*artist, first_artist(artist)] {
-            let key = clean_key_text(name);
-            if !key.is_empty() && !names.contains(&key) {
-                names.push(key);
-            }
-        }
-    }
-    if names.is_empty() {
-        return None;
-    }
+/// Remove one artist-name prefix (`TLibs - Apologies` -> `Apologies`).
+fn strip_artist_prefix_once<'a>(title: &'a str, names: &[String]) -> Option<&'a str> {
     for (index, ch) in title.char_indices() {
         if !matches!(ch, '-' | '–' | '—' | '−') {
             continue;
@@ -196,6 +201,34 @@ pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a 
         }
     }
     None
+}
+
+/// Return the title after one or more artist-name prefixes, for example
+/// `Apologies` from `TLibs - Apologies` or from `TLibs - TLibs - Apologies`
+/// when one of the artist names is `TLibs`. A hyphen, en dash or em dash can
+/// separate the prefix. Returns None when the title does not start with one of
+/// those artist names.
+pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a str> {
+    let mut current = title.trim();
+    let mut names: Vec<String> = Vec::new();
+    for artist in artists {
+        for name in [*artist, first_artist(artist)] {
+            let key = clean_key_text(name);
+            if !key.is_empty() && !names.contains(&key) {
+                names.push(key);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut stripped = false;
+    for _ in 0..8 {
+        let Some(clean) = strip_artist_prefix_once(current, &names) else { break };
+        current = clean.trim();
+        stripped = true;
+    }
+    if stripped && !current.is_empty() { Some(current) } else { None }
 }
 
 /// Remove a trailing iBroadcast track ID in square brackets, for example
@@ -216,20 +249,19 @@ fn strip_track_id_suffix(title: &str) -> &str {
     }
 }
 
-/// Normalized title keys used for matching songs: the plain title and, when
-/// the title starts with an artist name, the title without that prefix.
+/// Normalized title keys used for matching songs: the plain title, the title
+/// without the artist name in front (also when the prefix is repeated), and a
+/// looser form that ignores `[Clean]`/`(Explicit)` and feature/remaster tags.
 pub fn title_match_keys(artist: &str, album_artist: &str, title: &str) -> Vec<String> {
     let mut keys = Vec::new();
     let title = strip_track_id_suffix(title.trim());
-    let base = norm_text(title);
-    if !base.is_empty() {
-        keys.push(base);
-    }
-    if let Some(clean) = title_without_artist(title, &[artist, album_artist]) {
-        let clean = strip_track_id_suffix(clean);
-        let key = norm_text(clean);
-        if !key.is_empty() && !keys.contains(&key) {
-            keys.push(key);
+    let plain = title_without_artist(title, &[artist, album_artist])
+        .map(|clean| strip_track_id_suffix(clean.trim()));
+    for form in [Some(title), plain].into_iter().flatten() {
+        for key in [norm_text(form), clean_key_text(form)] {
+            if !key.is_empty() && !keys.contains(&key) {
+                keys.push(key);
+            }
         }
     }
     keys
@@ -1964,6 +1996,19 @@ mod tests {
         assert_eq!(song_key("TLibs", "TLibs - Apologies [282226673]"), song_key("TLibs", "Apologies"));
         assert_eq!(song_key("Artist", "Song [Live]"), "artist|song live");
         assert_eq!(song_key("Tom Enzy; LissA", "Tom Enzy, LissA - Ice & Cold"), song_key("Tom Enzy; LissA", "Ice & Cold"));
+        assert_eq!(song_key("W@YZ", "W@YZ - W@YZ - Desk Jams After Dark"), "w yz|desk jams after dark");
+        assert_eq!(song_key("Artist", "Song [Clean]"), "artist|song");
+        assert_eq!(song_key("Artist", "Song (Explicit)"), "artist|song");
+        assert_eq!(
+            song_key(
+                "Meduza & James Carter Ft. Elley Duhe, Fastboy",
+                "Bad Memories (David Guetta Remix) [Clean]"
+            ),
+            song_key(
+                "MEDUZA; James Carter; Elley Duhé & FAST BOY",
+                "Bad Memories (David Guetta Remix) (feat. Elley Duhé & FAST BOY)"
+            )
+        );
     }
 
     #[test]
@@ -1980,6 +2025,7 @@ mod tests {
     fn title_without_artist_handles_artist_prefixes() {
         assert_eq!(title_without_artist("TLibs - Apologies", &["TLibs"]), Some("Apologies"));
         assert_eq!(title_without_artist("W@YZ - Desk Jams", &["W@YZ", ""]), Some("Desk Jams"));
+        assert_eq!(title_without_artist("W@YZ - W@YZ - Desk Jams", &["W@YZ"]), Some("Desk Jams"));
         assert_eq!(title_without_artist("Artist – Song", &["Artist"]), Some("Song"));
         assert_eq!(title_without_artist("Apologies", &["TLibs"]), None);
         assert_eq!(title_without_artist("Other - Apologies", &["TLibs"]), None);
@@ -1988,6 +2034,11 @@ mod tests {
         assert_eq!(title_without_artist("TLibs - Apologies", &[""]), None);
         assert_eq!(title_match_keys("TLibs", "", "TLibs - Apologies"), vec!["tlibs apologies", "apologies"]);
         assert_eq!(title_match_keys("TLibs", "", "Apologies"), vec!["apologies"]);
+        assert_eq!(title_match_keys("Artist", "", "Song [Clean]"), vec!["song clean", "song"]);
+        assert_eq!(
+            title_match_keys("W@YZ", "", "W@YZ - W@YZ - Beats of the Night Shift"),
+            vec!["w yz w yz beats of the night shift", "beats of the night shift"]
+        );
     }
 
     #[test]
