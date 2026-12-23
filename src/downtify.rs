@@ -699,6 +699,63 @@ pub async fn fetch_playlists(state: &AppState) -> Result<Vec<DwnPlaylistInfo>> {
     Ok(playlists)
 }
 
+/// Delete library files in one Downtify request. Returns the reply with a
+/// `results` map of `{file: {deleted, released, error}}`.
+pub async fn delete_library_files(state: &AppState, files: &[String]) -> Result<Value> {
+    write_request(state, reqwest::Method::DELETE, "/delete/batch", Some(json!({ "files": files }))).await
+}
+
+/// Ask Downtify to reconcile stored paths, playlist catalog rows and M3U/Navidrome
+/// playlists after files changed on disk.
+pub async fn reconcile_library(state: &AppState) -> Result<Value> {
+    write_request(state, reqwest::Method::POST, "/api/library/reconcile", None).await
+}
+
+/// Read the connected account's liked Downtify track IDs (best effort).
+pub async fn fetch_likes(state: &AppState) -> Result<Vec<String>> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Add the Downtify URL and login first.");
+    }
+    let base = saved_url(state);
+    let url = format!("{base}/api/v1/likes");
+    let mut req = state.http.get(&url).timeout(DIRECTORY_TIMEOUT);
+    if let Some(t) = auth_token(state) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    if !resp.status().is_success() {
+        bail!("Downtify likes returned HTTP {}", resp.status());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).context("Downtify likes reply is not valid JSON")?;
+    Ok(value
+        .get("track_ids")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Like or unlike a Downtify track for the connected account.
+pub async fn set_like(state: &AppState, track_id: &str, liked: bool) -> Result<()> {
+    write_request(
+        state,
+        reqwest::Method::PUT,
+        "/api/v1/likes",
+        Some(json!({ "track_id": track_id, "liked": liked })),
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn write_request(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
@@ -717,7 +774,7 @@ async fn write_request(state: &AppState, method: reqwest::Method, path: &str, bo
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            bail!("Downtify refused the saved login/token while changing a playlist. Reconnect Downtify.");
+            bail!("Downtify refused the saved login/token while changing Downtify. Reconnect Downtify.");
         }
         let detail = serde_json::from_str::<Value>(&text)
             .ok()

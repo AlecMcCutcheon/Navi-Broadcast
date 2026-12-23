@@ -24,6 +24,7 @@
     nextBusy: false,
     uploadBusy: false,
     fixCoversBusy: false,
+    dedupeBusy: false,
     autoBusy: false,
     traceEvents: [],
     traceLastId: 0,
@@ -573,6 +574,22 @@
         : (uploadDry
           ? "What-if is on: this only counts songs missing cover art."
           : "Find Downtify songs with no cover art and add the iBroadcast cover."));
+    for (const id of ["dedupe-preview-btn"]) {
+      $(id).disabled = !linked || state.dedupeBusy || uploadRunning;
+      $(id).title = !linked
+        ? lockedHint
+        : (uploadRunning
+          ? "Wait for the current sync to finish."
+          : "List duplicate Downtify files and stale iBroadcast copies without changing anything.");
+    }
+    $("dedupe-run-btn").disabled = !linked || state.dedupeBusy || uploadRunning;
+    $("dedupe-run-btn").title = !linked
+      ? lockedHint
+      : (uploadRunning
+        ? "Wait for the current sync to finish."
+        : (uploadDry
+          ? "What-if is on: this only previews duplicate cleanup."
+          : "Remove extra duplicate files, update playlists, and trash extra iBroadcast copies."));
     $("upload-missing-btn").disabled = !linked || state.uploadBusy || uploadRunning;
     $("upload-missing-btn").title = !linked
       ? lockedHint
@@ -1354,6 +1371,69 @@
       $("fix-covers-msg").textContent = err.message;
     } finally {
       state.fixCoversBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
+    }
+  });
+
+  function describeDedupePlan(plan) {
+    const s = plan.summary || {};
+    let msg = s.groups
+      ? `Found ${s.groups} duplicate group(s): ${s.extra_files} extra file(s) to remove, ${s.bytes_free} bytes; ${s.extra_ibroadcast_tracks} extra iBroadcast track(s).`
+      : "No duplicate Downtify files found.";
+    if (s.stale_ibroadcast) {
+      msg += ` ${s.stale_ibroadcast} stale iBroadcast duplicate(s) (${s.stale_to_trash} to trash, ${s.stale_to_relink} to relink).`;
+    }
+    const lines = [];
+    for (const g of (plan.groups || []).slice(0, 8)) {
+      lines.push(`Keep ${g.keep}${g.keep_ibroadcast_id ? ` (iBroadcast ${g.keep_ibroadcast_id})` : ""}; remove ${g.extras.length}: ${g.extras.join(", ")}`);
+    }
+    if ((plan.groups || []).length > 8) lines.push(`... and ${plan.groups.length - 8} more group(s).`);
+    for (const st of (plan.stale_ibroadcast || []).slice(0, 8)) {
+      lines.push(st.action === "trash"
+        ? `Trash iBroadcast track ${st.ibroadcast_id} (old file ${st.old_file}); keep iBroadcast track ${st.keep_ibroadcast_id} on ${st.live_file}`
+        : `Relink iBroadcast track ${st.ibroadcast_id} from ${st.old_file} to ${st.live_file}`);
+    }
+    if ((plan.stale_ibroadcast || []).length > 8) lines.push(`... and ${plan.stale_ibroadcast.length - 8} more stale duplicate(s).`);
+    return { msg, lines };
+  }
+
+  $("dedupe-preview-btn").addEventListener("click", async () => {
+    if (state.dedupeBusy) return;
+    state.dedupeBusy = true;
+    $("dedupe-msg").textContent = "Reading Downtify and iBroadcast to find duplicates…";
+    $("dedupe-details").textContent = "";
+    try {
+      const data = await api("/api/library/duplicates");
+      const info = describeDedupePlan(data.plan || {});
+      $("dedupe-msg").textContent = info.msg;
+      $("dedupe-details").innerHTML = info.lines.map((line) => esc(line)).join("<br>");
+    } catch (err) {
+      $("dedupe-msg").textContent = err.message;
+    } finally {
+      state.dedupeBusy = false;
+      await refreshStatus().catch(() => {});
+    }
+  });
+
+  $("dedupe-run-btn").addEventListener("click", async () => {
+    if (state.dedupeBusy) return;
+    const dry = !!(state.status && state.status.sync && state.status.sync.dry_run);
+    if (!dry && !window.confirm("Remove extra duplicate files, update playlists, and trash extra iBroadcast tracks?")) return;
+    state.dedupeBusy = true;
+    $("dedupe-msg").textContent = "Removing duplicate songs, updating playlists and cleaning extra iBroadcast tracks…";
+    $("dedupe-details").textContent = "";
+    try {
+      const data = await api("/api/library/dedupe", { method: "POST" });
+      const r = data.report || {};
+      let msg = r.message || r.result || "Done.";
+      if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
+      $("dedupe-msg").textContent = msg;
+    } catch (err) {
+      $("dedupe-msg").textContent = err.message;
+    } finally {
+      state.dedupeBusy = false;
       await refreshStatus().catch(() => {});
       await refreshPreview().catch(() => {});
       await refreshLibrary().catch(() => {});

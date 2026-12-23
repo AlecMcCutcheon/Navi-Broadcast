@@ -60,8 +60,8 @@ pub struct SyncStatus {
 pub struct SyncManager {
     status: Mutex<SyncStatus>,
     logs: Mutex<VecDeque<String>>,
-    notify: Notify,
-    pending: AtomicBool,
+    pub(crate) notify: Notify,
+    pub(crate) pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
     /// Stops a background upload wait when the download workers have finished;
@@ -160,7 +160,7 @@ impl SyncManager {
         })
     }
 
-    fn update<F: FnOnce(&mut SyncStatus)>(&self, f: F) {
+    pub(crate) fn update<F: FnOnce(&mut SyncStatus)>(&self, f: F) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut status);
     }
@@ -2376,6 +2376,38 @@ fn plan_from(
         taken.insert(row.relpath.clone());
     }
     let sync_map = state.store.all_sync_map();
+    // A stale iBroadcast copy of a song that is already linked to another
+    // iBroadcast track through a current Downtify file must not be downloaded
+    // again. The duplicate cleanup command removes it from iBroadcast.
+    let mut linked_live_songs: Vec<(String, f64, String, String)> = Vec::new();
+    if let Some(snap) = crate::downtify::stored_snapshot(state) {
+        let live_by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let live_by_file: HashMap<String, &DwnTrack> = snap
+            .tracks
+            .iter()
+            .map(|t| (crate::downtify::normalize_rel(&t.file), t))
+            .collect();
+        for row in sync_map.values() {
+            if row.track_id.is_empty() || !lib.track(&row.track_id).map(Library::is_playable).unwrap_or(false) {
+                continue;
+            }
+            let live = (!row.downtify_id.is_empty())
+                .then(|| live_by_id.get(row.downtify_id.as_str()).copied())
+                .flatten()
+                .or_else(|| live_by_file.get(&crate::downtify::normalize_rel(&row.relpath)).copied());
+            if let Some(d) = live {
+                let key = crate::dedupe::song_key(&d.artist, &d.title);
+                if key != "|" && d.duration > 0.0 {
+                    linked_live_songs.push((
+                        key,
+                        d.duration,
+                        crate::downtify::normalize_rel(&d.file),
+                        row.track_id.clone(),
+                    ));
+                }
+            }
+        }
+    }
     let mut plan = Plan {
         connected: state.ib.connected(),
         dry_run: dry_run_enabled(state),
@@ -2498,6 +2530,27 @@ fn plan_from(
                 matched_file: Some(dwn_file.clone()),
             });
             continue;
+        }
+        let dup_song = crate::dedupe::song_key(&artist, &title);
+        let track_length = val_f64(track, "length");
+        if dup_song != "|" && track_length > 0.0 {
+            if let Some((_, _, live_file, _)) = linked_live_songs.iter().find(|(key, duration, _, linked_id)| {
+                key == &dup_song && (*duration - track_length).abs() <= 3.0 && linked_id != &track_id
+            }) {
+                plan.duplicates_skipped += 1;
+                plan.items.push(PlanItem {
+                    track_id,
+                    title,
+                    artist,
+                    album,
+                    duration,
+                    target: live_file.clone(),
+                    action: "skip".to_string(),
+                    reason: "duplicate_of_linked".to_string(),
+                    matched_file: Some(live_file.clone()),
+                });
+                continue;
+            }
         }
         let target = unique_target(&predicted, &track_id, &taken);
         taken.insert(target.clone());
@@ -4002,7 +4055,7 @@ fn candidate_list(rows: &[Value]) -> Vec<Value> {
     list
 }
 
-struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+pub(crate) struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
@@ -4012,7 +4065,7 @@ impl Drop for BusyGuard<'_> {
 
 /// One sync-like job at a time: scan/link and recheck must not write the map
 /// while a sync is downloading or sending changes.
-fn acquire_busy(state: &AppState) -> Result<BusyGuard<'_>> {
+pub(crate) fn acquire_busy(state: &AppState) -> Result<BusyGuard<'_>> {
     if state.sync.running_flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         bail!("A sync is running. Wait for it to finish, then try again.");
     }
@@ -5707,6 +5760,10 @@ pub struct UploadItem {
 pub struct UploadPlan {
     pub enabled: bool,
     pub only_downtify: usize,
+    /// Unlinked Downtify songs skipped because a linked song has the same
+    /// song and length (or the same file name and size).
+    #[serde(default)]
+    pub duplicates_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -5723,6 +5780,8 @@ pub struct UploadReport {
     pub stopped: bool,
     pub only_downtify: usize,
     pub uploadable: usize,
+    #[serde(default)]
+    pub duplicates_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -5749,6 +5808,61 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         .filter(|r| !r.downtify_id.is_empty())
         .map(|r| r.downtify_id)
         .collect();
+    // Signatures of songs already linked in the map. A duplicate Downtify copy
+    // must not become a new iBroadcast song just because its file path is not
+    // in the map yet.
+    let snap_by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let ib_lib = state.library.snapshot();
+    let mut linked_songs: Vec<(String, f64)> = Vec::new();
+    let mut linked_content: HashSet<String> = HashSet::new();
+    {
+        let map = state.store.all_sync_map();
+        for row in map.values() {
+            if row.downtify_id.is_empty() {
+                continue;
+            }
+            let mut artist: String;
+            let mut title: String;
+            let mut duration = 0.0f64;
+            if let Some(d) = snap_by_id.get(row.downtify_id.as_str()) {
+                artist = d.artist.clone();
+                title = d.title.clone();
+                duration = d.duration;
+                let ck = crate::dedupe::content_key(&d.file, d.size);
+                if !ck.is_empty() {
+                    linked_content.insert(ck);
+                }
+            } else {
+                artist = row.remote.meta.artist.clone();
+                if artist.is_empty() {
+                    artist = row.local_meta.artist.clone();
+                }
+                title = row.remote.meta.title.clone();
+                if title.is_empty() {
+                    title = row.local_meta.title.clone();
+                }
+                if let Some(track) = ib_lib.track(&row.track_id) {
+                    duration = val_f64(track, "length");
+                    if artist.is_empty() {
+                        artist = ib_lib.track_artist(track);
+                    }
+                    if title.is_empty() {
+                        title = val_str(track, "title");
+                    }
+                }
+                if row.file_size > 0 {
+                    let ck = crate::dedupe::content_key(&row.relpath, row.file_size);
+                    if !ck.is_empty() {
+                        linked_content.insert(ck);
+                    }
+                }
+            }
+            let key = crate::dedupe::song_key(&artist, &title);
+            if key != "|" && duration > 0.0 {
+                linked_songs.push((key, duration));
+            }
+        }
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     for d in &snap.tracks {
         if d.id.is_empty() || !seen.insert(d.id.as_str()) {
@@ -5759,6 +5873,18 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
             continue;
         }
         plan.only_downtify += 1;
+        let ck = crate::dedupe::content_key(&d.file, d.size);
+        let song = crate::dedupe::song_key(&d.artist, &d.title);
+        let duplicate = (!ck.is_empty() && linked_content.contains(&ck))
+            || (song != "|"
+                && d.duration > 0.0
+                && linked_songs
+                    .iter()
+                    .any(|(key, duration)| *key == song && (duration - d.duration).abs() <= 3.0));
+        if duplicate {
+            plan.duplicates_skipped += 1;
+            continue;
+        }
         let source = if state.cfg.music_dir.join(&file).is_file() {
             "shared"
         } else if crate::downtify::is_outside_shared_folder(&file) {
@@ -5792,6 +5918,12 @@ fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
         "Upload to iBroadcast: {} only in Downtify, {} ready to upload ({} in the shared folder, {} in Downtify's slskd/ext folder), {} without a readable file",
         plan.only_downtify, plan.items.len(), plan.in_shared_folder, plan.from_downtify, plan.unavailable
     ));
+    if plan.duplicates_skipped > 0 {
+        state.sync.log(format!(
+            "Upload to iBroadcast: skipped {} duplicate copy(ies) of songs already linked in iBroadcast",
+            plan.duplicates_skipped
+        ));
+    }
 }
 
 fn log_upload_preview(state: &Arc<AppState>, plan: &UploadPlan) {
@@ -6683,6 +6815,11 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
         "Upload failed for the songs below.".to_string()
     } else if r.only_downtify == 0 {
         "All Downtify songs are already in iBroadcast.".to_string()
+    } else if r.duplicates_skipped > 0 && r.remaining == 0 && r.uploadable == 0 && r.unavailable == 0 {
+        format!(
+            "All Downtify songs are already in iBroadcast ({} duplicate copy(ies) skipped).",
+            r.duplicates_skipped
+        )
     } else {
         format!("No songs uploaded: {} Downtify song(s) are still not in iBroadcast.", r.only_downtify)
     };
@@ -6901,6 +7038,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     let plan = compute_upload_plan(state, snap);
     report.only_downtify = plan.only_downtify;
     report.uploadable = plan.items.len();
+    report.duplicates_skipped = plan.duplicates_skipped;
     report.in_shared_folder = plan.in_shared_folder;
     report.from_downtify = plan.from_downtify;
     report.unavailable = plan.unavailable;
@@ -6990,6 +7128,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     let plan2 = compute_upload_plan(state, snap);
     report.only_downtify = plan2.only_downtify;
     report.uploadable = plan2.items.len();
+    report.duplicates_skipped = plan2.duplicates_skipped;
     report.remaining = plan2.items.len();
     report.result = if stopped_for_dry {
         "dry-run".to_string()

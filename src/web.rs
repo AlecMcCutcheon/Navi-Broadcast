@@ -75,6 +75,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/library/recheck", post(api_library_recheck))
         .route("/api/library/upload-missing", post(api_library_upload_missing))
         .route("/api/library/fix-covers", post(api_library_fix_covers))
+        .route("/api/library/duplicates", get(api_library_duplicates))
+        .route("/api/library/dedupe", post(api_library_dedupe))
         .route("/api/library/status", get(api_library_status))
         .route("/api/sync/now", post(api_sync_now))
         .route("/api/sync/next", post(api_sync_next))
@@ -630,6 +632,39 @@ async fn api_library_upload_missing(State(state): State<Arc<AppState>>, headers:
 async fn api_library_fix_covers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     match sync::fix_missing_covers(&state).await {
+        Ok(report) => {
+            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+            Ok(Json(json!({
+                "ok": ok,
+                "report": report,
+                "status": crate::setup::library_status(&state),
+                "setup": crate::setup::setup_info(&state)
+            })))
+        }
+        Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
+    }
+}
+
+/// Preview duplicate Downtify files and stale iBroadcast duplicate tracks.
+/// Read-only; refreshes the two libraries first.
+async fn api_library_duplicates(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    match crate::dedupe::preview(&state).await {
+        Ok(plan) => Ok(Json(json!({
+            "ok": true,
+            "plan": plan,
+            "setup": crate::setup::setup_info(&state)
+        }))),
+        Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
+    }
+}
+
+/// Remove duplicate Downtify files, move playlists to the kept copy, and trash
+/// extra iBroadcast copies without starting a Doctor job. Respects What-if and
+/// refuses to run while another sync-like job is running.
+async fn api_library_dedupe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    match crate::dedupe::deduplicate_library(&state).await {
         Ok(report) => {
             let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
             Ok(Json(json!({

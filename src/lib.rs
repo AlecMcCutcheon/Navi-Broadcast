@@ -1,5 +1,6 @@
 pub mod app;
 pub mod config;
+pub mod dedupe;
 pub mod downtify;
 pub mod folders;
 pub mod ibclient;
