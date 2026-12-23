@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone)]
 pub struct PublishedLibrary {
@@ -30,8 +30,9 @@ pub(crate) struct LibraryWatch {
     tx: mpsc::UnboundedSender<Request>,
     published: watch::Sender<PublishedLibrary>,
     waiters: Arc<AtomicUsize>,
+    waiter_tx: watch::Sender<usize>,
+    waiter_rx: Mutex<Option<watch::Receiver<usize>>>,
     pending: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
     inbox: Mutex<Option<mpsc::UnboundedReceiver<Request>>>,
 }
 
@@ -49,12 +50,14 @@ impl LibraryWatch {
             updated_at,
             last_error,
         });
+        let (waiter_tx, waiter_rx) = watch::channel(0usize);
         Self {
             tx,
             published,
             waiters: Arc::new(AtomicUsize::new(0)),
+            waiter_tx,
+            waiter_rx: Mutex::new(Some(waiter_rx)),
             pending: Arc::new(AtomicUsize::new(0)),
-            notify: Arc::new(Notify::new()),
             inbox: Mutex::new(Some(rx)),
         }
     }
@@ -64,11 +67,11 @@ impl LibraryWatch {
     }
 
     pub fn begin_wait(&self) -> LibraryWaitGuard {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let count = self.waiters.fetch_add(1, Ordering::SeqCst) + 1;
+        self.waiter_tx.send_replace(count);
         LibraryWaitGuard {
             waiters: self.waiters.clone(),
-            notify: self.notify.clone(),
+            waiter_tx: self.waiter_tx.clone(),
         }
     }
 
@@ -105,6 +108,10 @@ impl LibraryWatch {
         self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    pub(crate) fn take_waiter_rx(&self) -> Option<watch::Receiver<usize>> {
+        self.waiter_rx.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     pub(crate) fn waiters_count(&self) -> usize {
         self.waiters.load(Ordering::SeqCst)
     }
@@ -117,22 +124,19 @@ impl LibraryWatch {
         self.pending.fetch_sub(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn notify_arc(&self) -> Arc<Notify> {
-        self.notify.clone()
-    }
 }
 
 /// Marks that a task is waiting for an iBroadcast change. The watcher polls
 /// faster only while at least one guard exists.
 pub struct LibraryWaitGuard {
     waiters: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
+    waiter_tx: watch::Sender<usize>,
 }
 
 impl Drop for LibraryWaitGuard {
     fn drop(&mut self) {
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let prev = self.waiters.fetch_sub(1, Ordering::SeqCst);
+        self.waiter_tx.send_replace(prev.saturating_sub(1));
     }
 }
 
@@ -140,12 +144,15 @@ pub(crate) fn start(state: &Arc<AppState>) {
     let Some(mut rx) = state.library.watch().take_inbox() else {
         return;
     };
+    let Some(mut waiter_rx) = state.library.watch().take_waiter_rx() else {
+        return;
+    };
     let state = state.clone();
     tokio::spawn(async move {
         let mut last_fetch_started: Option<Instant> = None;
+        let mut last_error_log: Option<String> = None;
         let mut last_activity = Instant::now();
         loop {
-            let notify = state.library.watch().notify_arc();
             let due = next_due(&state, last_activity);
             tokio::select! {
                 req = rx.recv() => {
@@ -159,22 +166,36 @@ pub(crate) fn start(state: &Arc<AppState>) {
                         }
                     }
                 }
+                changed = waiter_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    last_activity = Instant::now();
+                }
                 _ = wait_until(due) => {
-                    let interval = poll_interval(&state, state.library.watch().waiters_count());
+                    let waiters = state.library.watch().waiters_count();
+                    let interval = poll_interval(&state, waiters);
                     if let Some(interval) = interval {
                         if last_activity.elapsed() >= interval
                             && state.library.watch().pending_count() == 0
                             && state.ib.connected()
                         {
                             let asked = Instant::now();
-                            let ttl = settings::library_ttl_seconds(&state);
-                            let _ = handle_refresh(&state, &mut last_fetch_started, false, ttl, asked).await;
+                            let force = waiters > 0;
+                            let ttl = if force { 0 } else { settings::library_ttl_seconds(&state) };
+                            match handle_refresh(&state, &mut last_fetch_started, force, ttl, asked).await {
+                                Ok(_) => last_error_log = None,
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    if last_error_log.as_deref() != Some(msg.as_str()) {
+                                        state.sync.log(format!("Background iBroadcast library refresh failed: {msg}"));
+                                        last_error_log = Some(msg);
+                                    }
+                                }
+                            }
                             last_activity = Instant::now();
                         }
                     }
-                }
-                _ = notify.notified() => {
-                    last_activity = Instant::now();
                 }
                 _ = state.sync.settings_notify.notified() => {}
             }
@@ -184,8 +205,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
 
 fn poll_interval(state: &AppState, waiters: usize) -> Option<Duration> {
     if waiters > 0 {
-        let ms = settings::upload_confirm_interval_ms(state).max(10).saturating_mul(2);
-        Some(Duration::from_millis(ms))
+        Some(Duration::from_millis(settings::upload_confirm_interval_ms(state).max(1)))
     } else {
         let secs = settings::library_ttl_seconds(state);
         if secs == 0 {

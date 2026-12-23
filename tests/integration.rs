@@ -6357,6 +6357,419 @@ async fn watchers_publish_snapshots_and_own_snapshot_writes() {
 }
 
 #[tokio::test]
+async fn simultaneous_upload_waiters_share_library_watcher_fetches() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.sync_workers = 3;
+        cfg.upload_confirm_timeout_ms = 160;
+        cfg.upload_confirm_interval_ms = 20;
+        cfg.side_sync_interval_seconds = 0;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let mut extra = Vec::new();
+    for i in 0..3 {
+        let rel = format!("Shared Only/Batch {i}/Shared Only - Batch Song {i}.wav");
+        let abs = ctx.music_dir.join(&rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, 430.0 + i as f32 * 10.0)).unwrap();
+        extra.push(dwn_track(
+            &format!("t7{i}"),
+            &rel,
+            &format!("Batch Song {i}"),
+            "Shared Only",
+            &format!("Batch {i}"),
+            1.0,
+        ));
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.hide_new_upload_checks = 1_000_000;
+        f.upload_delay_ms = 80;
+        f.dwn_tracks = base_dwn_tracks(extra);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let base_starts = ctx.fake.lock().unwrap().library_fetch_starts;
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "{report}");
+    assert_eq!(report["report"]["failed"], json!(3), "{report}");
+    let (starts, max_active, upload_calls) = {
+        let f = ctx.fake.lock().unwrap();
+        (
+            f.library_fetch_starts - base_starts,
+            f.max_active_uploads,
+            f.upload_calls.len(),
+        )
+    };
+    assert_eq!(upload_calls, 6, "each hidden upload is tried twice");
+    assert_eq!(max_active, 3, "all three uploads must run at the same time");
+    assert!(starts >= 5, "the watcher must poll while uploads wait: {starts}");
+    assert!(
+        starts <= 34,
+        "three waiting uploads must share watcher fetches, not read per waiter: {starts}"
+    );
+}
+
+#[tokio::test]
+async fn waiters_wake_idle_watchers_and_stop_fast_polling() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 3600;
+        cfg.upload_confirm_interval_ms = 40;
+        cfg.downtify_confirm_delay_ms = 40;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+
+    let base_lib = ctx.fake.lock().unwrap().library_fetch_starts;
+    let lib_guard = ctx.state.library.begin_wait();
+    let mut first_lib_delta = 0usize;
+    for _ in 0..150 {
+        let count = ctx.fake.lock().unwrap().library_fetch_starts;
+        if count > base_lib {
+            first_lib_delta = count - base_lib;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(first_lib_delta >= 1, "a library waiter must wake the idle watcher");
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let active_lib = ctx.fake.lock().unwrap().library_fetch_starts - base_lib;
+    assert!(
+        active_lib >= first_lib_delta + 2,
+        "the library watcher must keep fast polling while a waiter exists: {active_lib}"
+    );
+    drop(lib_guard);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stopped_lib = ctx.fake.lock().unwrap().library_fetch_starts;
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(
+        ctx.fake.lock().unwrap().library_fetch_starts,
+        stopped_lib,
+        "library fast polling must stop after the waiter drops"
+    );
+
+    let base_dwn = ctx.fake.lock().unwrap().dwn_library_fetches;
+    let dwn_guard = ctx.state.watch_downtify.begin_wait();
+    let mut first_dwn_delta = 0usize;
+    for _ in 0..150 {
+        let count = ctx.fake.lock().unwrap().dwn_library_fetches;
+        if count > base_dwn {
+            first_dwn_delta = count - base_dwn;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(first_dwn_delta >= 1, "a Downtify waiter must wake the idle watcher");
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let active_dwn = ctx.fake.lock().unwrap().dwn_library_fetches - base_dwn;
+    assert!(
+        active_dwn >= first_dwn_delta + 2,
+        "the Downtify watcher must keep fast polling while a waiter exists: {active_dwn}"
+    );
+    drop(dwn_guard);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stopped_dwn = ctx.fake.lock().unwrap().dwn_library_fetches;
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(
+        ctx.fake.lock().unwrap().dwn_library_fetches,
+        stopped_dwn,
+        "Downtify fast polling must stop after the waiter drops"
+    );
+}
+
+#[tokio::test]
+async fn downtify_poll_failure_keeps_last_good_snapshot_and_cursor() {
+    let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
+    let cookie = setup_admin(&ctx).await;
+    connect_downtify(&ctx, &cookie).await;
+    let first = ctx
+        .music_dir
+        .join("Watcher Retain/Album/Watcher Retain - First.wav");
+    std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+    std::fs::write(&first, make_wav(1, 440.0)).unwrap();
+    let good = ctx.state.watch_downtify.poll().await.expect("first poll");
+    assert!(good.cursor > 0, "first poll advances the cursor");
+    let mut rx = ctx.state.watch_downtify.subscribe();
+    let base_gen = rx.borrow().generation;
+    let base_cursor = good.cursor;
+    let base_tracks = good.tracks.len();
+
+    let second = ctx
+        .music_dir
+        .join("Watcher Retain/Album/Watcher Retain - Second.wav");
+    std::fs::write(&second, make_wav(1, 460.0)).unwrap();
+    ctx.fake.lock().unwrap().dwn_token = "dtfy_other".to_string();
+    let err = ctx.state.watch_downtify.poll().await.expect_err("poll must fail");
+    assert!(format!("{err:#}").to_lowercase().contains("refused"), "{err:#}");
+    assert!(!rx.has_changed().unwrap(), "a failed poll must not publish");
+    let current = ctx.state.watch_downtify.current();
+    assert_eq!(current.generation, base_gen);
+    assert_eq!(current.snapshot.cursor, base_cursor);
+    assert_eq!(current.snapshot.tracks.len(), base_tracks);
+    let stored = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("stored snapshot");
+    assert_eq!(stored.cursor, base_cursor);
+    assert_eq!(stored.tracks.len(), base_tracks);
+
+    let err = ctx
+        .state
+        .watch_downtify
+        .refresh_scan()
+        .await
+        .expect_err("rescan refresh must fail");
+    assert!(format!("{err:#}").to_lowercase().contains("refused"), "{err:#}");
+    assert!(!rx.has_changed().unwrap(), "a failed refresh must not publish");
+    assert_eq!(ctx.state.watch_downtify.current().generation, base_gen);
+    assert_eq!(ctx.state.watch_downtify.current().snapshot.cursor, base_cursor);
+
+    ctx.fake.lock().unwrap().dwn_token = "dtfy_test_token".to_string();
+    let recovered = ctx.state.watch_downtify.poll().await.expect("recovery poll");
+    assert_eq!(recovered.cursor, base_cursor + 1, "poll resumes from the saved cursor");
+    assert!(recovered.tracks.iter().any(|t| t.file.ends_with("Watcher Retain - Second.wav")));
+    assert!(rx.has_changed().unwrap());
+    let published = rx.borrow_and_update().clone();
+    assert_eq!(published.generation, base_gen + 1);
+    assert_eq!(published.snapshot.cursor, recovered.cursor);
+    assert_eq!(
+        navi_broadcast::downtify::stored_snapshot(&ctx.state)
+            .expect("stored snapshot after recovery")
+            .cursor,
+        recovered.cursor
+    );
+}
+
+#[tokio::test]
+async fn downtify_snapshot_persistence_failure_keeps_published_state() {
+    let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
+    let cookie = setup_admin(&ctx).await;
+    connect_downtify(&ctx, &cookie).await;
+    let first = ctx
+        .music_dir
+        .join("Watcher Persist/Album/Watcher Persist - First.wav");
+    std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+    std::fs::write(&first, make_wav(1, 440.0)).unwrap();
+    let good = ctx.state.watch_downtify.poll().await.expect("first poll");
+    let rx = ctx.state.watch_downtify.subscribe();
+    let base_gen = rx.borrow().generation;
+    let base_cursor = good.cursor;
+    let base_tracks = good.tracks.len();
+
+    let db_path = ctx.state.cfg.data_dir.join("navi.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_snapshot_insert BEFORE INSERT ON settings
+         WHEN NEW.key = 'downtify_snapshot'
+         BEGIN SELECT RAISE(ABORT, 'snapshot write blocked'); END;
+         CREATE TRIGGER fail_snapshot_update BEFORE UPDATE ON settings
+         WHEN NEW.key = 'downtify_snapshot'
+         BEGIN SELECT RAISE(ABORT, 'snapshot write blocked'); END;",
+    )
+    .unwrap();
+
+    let second = ctx
+        .music_dir
+        .join("Watcher Persist/Album/Watcher Persist - Blocked.wav");
+    std::fs::write(&second, make_wav(1, 460.0)).unwrap();
+    let err = ctx.state.watch_downtify.poll().await.expect_err("poll save must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Could not save the Downtify snapshot"), "{msg}");
+    assert!(msg.contains("snapshot write blocked"), "{msg}");
+    assert!(!rx.has_changed().unwrap(), "a failed save must not publish");
+    let current = ctx.state.watch_downtify.current();
+    assert_eq!(current.generation, base_gen);
+    assert_eq!(current.snapshot.cursor, base_cursor);
+    assert_eq!(current.snapshot.tracks.len(), base_tracks);
+    assert!(current.snapshot.tracks.iter().all(|t| !t.file.ends_with("Blocked.wav")));
+    let stored = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("stored snapshot");
+    assert_eq!(stored.cursor, base_cursor);
+    assert_eq!(stored.tracks.len(), base_tracks);
+    assert!(
+        navi_broadcast::downtify::last_error(&ctx.state)
+            .unwrap_or_default()
+            .contains("Could not save the Downtify snapshot"),
+        "persistence error must be visible"
+    );
+
+    let err = ctx
+        .state
+        .watch_downtify
+        .refresh_scan()
+        .await
+        .expect_err("refresh save must fail");
+    assert!(format!("{err:#}").contains("Could not save the Downtify snapshot"), "{err:#}");
+    assert_eq!(ctx.state.watch_downtify.current().generation, base_gen);
+    assert_eq!(ctx.state.watch_downtify.current().snapshot.cursor, base_cursor);
+    assert_eq!(ctx.state.watch_downtify.current().snapshot.tracks.len(), base_tracks);
+
+    conn.execute_batch(
+        "DROP TRIGGER fail_snapshot_insert; DROP TRIGGER fail_snapshot_update;",
+    )
+    .unwrap();
+    drop(conn);
+    let third = ctx
+        .music_dir
+        .join("Watcher Persist/Album/Watcher Persist - Recovered.wav");
+    std::fs::write(&third, make_wav(1, 480.0)).unwrap();
+    let recovered = ctx.state.watch_downtify.poll().await.expect("poll after recovery");
+    assert!(recovered.cursor > base_cursor);
+    assert!(recovered.tracks.iter().any(|t| t.file.ends_with("Recovered.wav")));
+    assert_eq!(ctx.state.watch_downtify.current().generation, base_gen + 1);
+    assert_eq!(navi_broadcast::downtify::last_error(&ctx.state), None);
+    let stored = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("stored snapshot after recovery");
+    assert_eq!(stored.cursor, recovered.cursor);
+    assert_eq!(stored.tracks.len(), recovered.tracks.len());
+    let fresh = navi_broadcast::store::Store::open(&ctx.state.cfg.data_dir).expect("reopen store");
+    let restarted: navi_broadcast::downtify::DwnSnapshot = fresh
+        .get_json(navi_broadcast::downtify::K_SNAPSHOT)
+        .expect("snapshot survives a restart");
+    assert_eq!(restarted.cursor, recovered.cursor);
+    assert_eq!(restarted.tracks.len(), recovered.tracks.len());
+}
+
+#[tokio::test]
+async fn library_watcher_keeps_last_good_snapshot_when_ibroadcast_unavailable() {
+    let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let mut rx = ctx.state.library.subscribe();
+    let base_gen = ctx.state.library.generation();
+    assert_eq!(ctx.state.library.snapshot().counts().0, 3);
+    assert_eq!(ctx.state.library.last_error(), None);
+
+    ctx.fake.lock().unwrap().library_down = true;
+    let err = ctx
+        .state
+        .library
+        .refresh(&ctx.state.ib, true, 0)
+        .await
+        .expect_err("library read must fail");
+    assert!(format!("{err:#}").to_lowercase().contains("library"), "{err:#}");
+    assert_eq!(ctx.state.library.generation(), base_gen);
+    assert_eq!(ctx.state.library.snapshot().counts().0, 3);
+    assert!(ctx.state.library.last_error().is_some());
+    assert!(rx.has_changed().unwrap(), "the watcher publishes the error state");
+    let failed = rx.borrow_and_update().clone();
+    assert_eq!(failed.generation, base_gen);
+    assert_eq!(failed.library.counts().0, 3);
+    assert!(failed.last_error.is_some());
+    let cached: Value = serde_json::from_str(
+        &std::fs::read_to_string(ctx.state.cfg.data_dir.join("library.json")).expect("library cache"),
+    )
+    .expect("cache JSON");
+    assert_eq!(navi_broadcast::library::Library::from_raw(cached).counts().0, 3);
+
+    ctx.fake.lock().unwrap().library_down = false;
+    assert!(
+        ctx.state
+            .library
+            .refresh(&ctx.state.ib, true, 0)
+            .await
+            .expect("library read after recovery")
+    );
+    assert_eq!(ctx.state.library.generation(), base_gen + 1);
+    assert_eq!(ctx.state.library.last_error(), None);
+    assert_eq!(ctx.state.library.snapshot().counts().0, 3);
+    assert!(rx.has_changed().unwrap());
+    let recovered = rx.borrow_and_update().clone();
+    assert_eq!(recovered.generation, base_gen + 1);
+    assert_eq!(recovered.library.counts().0, 3);
+    assert_eq!(recovered.last_error, None);
+
+    let starts_before = ctx.fake.lock().unwrap().library_fetch_starts;
+    assert!(!ctx.state.library.refresh(&ctx.state.ib, false, 3600).await.expect("cached refresh"));
+    assert_eq!(ctx.fake.lock().unwrap().library_fetch_starts, starts_before, "TTL keeps the cached library");
+}
+
+#[tokio::test]
+async fn watchers_handle_credential_changes_while_active() {
+    let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+    let mut dwn_rx = ctx.state.watch_downtify.subscribe();
+    let mut lib_rx = ctx.state.library.subscribe();
+    let dwn_base_gen = dwn_rx.borrow().generation;
+    let lib_base_gen = lib_rx.borrow().generation;
+    assert_eq!(lib_rx.borrow().library.counts().0, 3);
+
+    let url = format!("{}/downtify", ctx.fake_base);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_password = "new-pass".to_string();
+        f.dwn_token = "dtfy_new_token".to_string();
+    }
+    let (status, error, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "username": "admin", "password": "wrong"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong password: {error}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_test_token"));
+    assert_eq!(dwn_rx.borrow().generation, dwn_base_gen);
+    assert!(!dwn_rx.has_changed().unwrap(), "failed update must not publish");
+
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/downtify/update",
+        Some(json!({"url": url, "username": "admin", "password": "new-pass"})),
+        &ch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update credentials: {value}");
+    assert_eq!(ctx.state.store.get_setting("downtify_token").as_deref(), Some("dtfy_new_token"));
+    assert!(dwn_rx.has_changed().unwrap(), "updated credentials publish a snapshot");
+    let updated = dwn_rx.borrow_and_update().clone();
+    assert!(updated.generation > dwn_base_gen);
+    let polled = ctx
+        .state
+        .watch_downtify
+        .poll()
+        .await
+        .expect("poll with the new Downtify credentials");
+    assert!(dwn_rx.has_changed().unwrap());
+    let after_poll = dwn_rx.borrow_and_update().clone();
+    assert_eq!(after_poll.generation, updated.generation + 1);
+    assert_eq!(after_poll.snapshot.cursor, polled.cursor);
+    assert_eq!(
+        navi_broadcast::downtify::stored_snapshot(&ctx.state)
+            .expect("stored snapshot")
+            .cursor,
+        polled.cursor
+    );
+
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/disconnect", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!ctx.state.ib.connected());
+    assert!(lib_rx.has_changed().unwrap(), "disconnect publishes the cleared library");
+    let cleared = lib_rx.borrow_and_update().clone();
+    assert_eq!(cleared.generation, lib_base_gen);
+    assert_eq!(cleared.library.counts().0, 0);
+    assert_eq!(ctx.state.library.snapshot().counts().0, 0);
+
+    ctx.fake.lock().unwrap().authorized = false;
+    connect_ib(&ctx, &cookie).await;
+    assert!(lib_rx.has_changed().unwrap(), "reconnect publishes the loaded library");
+    let reloaded = lib_rx.borrow_and_update().clone();
+    assert!(reloaded.generation > lib_base_gen);
+    assert_eq!(reloaded.generation, ctx.state.library.generation());
+    assert_eq!(reloaded.library.counts().0, 3);
+    assert_eq!(reloaded.last_error, None);
+}
+
+#[tokio::test]
 async fn scan_link_during_stopping_sync_leaves_stop_set() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());

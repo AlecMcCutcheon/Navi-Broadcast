@@ -8598,19 +8598,19 @@ fn find_uploaded_track_detailed(
     }
 }
 
-/// Poll the iBroadcast library until the uploaded song shows up: first by a
-/// track ID from an upload reply, then by a single clear title, artist and
-/// length match. Reports whether any library read worked during the wait.
+/// Wait for the iBroadcast library watcher to publish a library that lists the
+/// uploaded song: first by a track ID from an upload reply, then by a single
+/// clear title, artist and length match. All waiting uploads inspect the same
+/// published snapshots; the watcher owns the polling interval while they wait.
+/// Reports whether any library read worked during the wait.
 async fn wait_for_uploaded_track(
     state: &Arc<AppState>,
     d: &DwnTrack,
     local: &LocalSnapshot,
     pending: &PendingUpload,
     timeout_ms: u64,
-    interval_ms: u64,
 ) -> Result<UploadWait, String> {
     let timeout = Duration::from_millis(timeout_ms.max(1));
-    let interval = Duration::from_millis(interval_ms.max(1));
     let deadline = tokio::time::Instant::now() + timeout;
     let title = if d.title.is_empty() { pending.file.clone() } else { d.title.clone() };
     let artist = if d.artist.is_empty() { "unknown artist".to_string() } else { d.artist.clone() };
@@ -8619,7 +8619,11 @@ async fn wait_for_uploaded_track(
     state
         .sync
         .log(format!("Waiting up to {limit} for iBroadcast to show {artist} - {title} ({})", pending.file));
+    let mut rx = state.library.subscribe();
+    let base_generation = rx.borrow_and_update().generation;
     let _wait = state.library.begin_wait();
+    let mut last_seen_generation = base_generation;
+    let mut first_pass = true;
     let mut last_refresh_error: Option<String> = None;
     let mut library_read = false;
     let mut first_library_poll = true;
@@ -8635,12 +8639,25 @@ async fn wait_for_uploaded_track(
         if dry_run_enabled(state) {
             return Err("What-if mode turned on while waiting for iBroadcast to show the uploaded song; upload stopped".to_string());
         }
-        match state.library.refresh(&state.ib, true, 0).await {
-            Ok(_) => {
-                last_refresh_error = None;
-                library_read = true;
-                let lib = state.library.snapshot();
-                let library_track_count = lib.playable_tracks().len();
+        let published = rx.borrow_and_update().clone();
+        let is_new_generation = published.generation != last_seen_generation;
+        if is_new_generation {
+            last_seen_generation = published.generation;
+            library_read = true;
+            last_refresh_error = None;
+        }
+        if let Some(err) = published.last_error.clone() {
+            if last_refresh_error.as_deref() != Some(err.as_str()) {
+                state
+                    .sync
+                    .log(format!("Could not refresh the iBroadcast library while waiting for {}: {err}", pending.file));
+                last_refresh_error = Some(err);
+            }
+        }
+        if first_pass || is_new_generation {
+            first_pass = false;
+            let lib = published.library.clone();
+            let library_track_count = lib.playable_tracks().len();
                 for id in pending.candidate_ids() {
                     if library_has_track(&lib, id) {
                         state.trace.record(
@@ -8706,23 +8723,20 @@ async fn wait_for_uploaded_track(
                     last_search_sig = Some(sig);
                     first_search = false;
                 }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if last_refresh_error.as_deref() != Some(msg.as_str()) {
-                    state
-                        .sync
-                        .log(format!("Could not refresh the iBroadcast library while waiting for {}: {msg}", pending.file));
-                    last_refresh_error = Some(msg);
-                }
-            }
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Ok(UploadWait::TimedOut { library_read });
         }
-        let sleep_for = interval.min(deadline - now);
-        tokio::time::sleep(sleep_for).await;
+        let wake_at = (now + Duration::from_millis(50)).min(deadline);
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            _ = tokio::time::sleep_until(wake_at) => {}
+        }
     }
 }
 
@@ -8888,7 +8902,6 @@ async fn upload_one_downtify(
     let name = if item.artist.is_empty() { "unknown artist".to_string() } else { item.artist.clone() };
     let title = if item.title.is_empty() { file.clone() } else { item.title.clone() };
     let timeout_ms = settings::upload_confirm_timeout_ms(state);
-    let interval_ms = settings::upload_confirm_interval_ms(state);
     let limit = wait_limit_text(timeout_ms);
     let mut waits = 0usize;
     let mut entry = match existing {
@@ -8908,7 +8921,7 @@ async fn upload_one_downtify(
                     "local_file": { "md5": &local.md5, "size_bytes": local.size, "tags": &local.meta, "audio": &local.props },
                 }),
             );
-            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, interval_ms).await? {
+            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms).await? {
                 UploadWait::Found(id) => {
                     return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
                 }
@@ -9023,7 +9036,7 @@ async fn upload_one_downtify(
             save_pending_uploads(state, &all);
         }
         waits += 1;
-        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, interval_ms).await? {
+        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms).await? {
             UploadWait::Found(id) => {
                 return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
             }

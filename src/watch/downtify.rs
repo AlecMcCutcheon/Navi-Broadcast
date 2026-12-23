@@ -2,11 +2,11 @@ use crate::app::AppState;
 use crate::downtify::{self, DwnSnapshot, K_LAST_ERROR, K_SNAPSHOT};
 use crate::settings;
 use crate::store::Store;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone)]
 pub struct PublishedDwn {
@@ -37,8 +37,9 @@ pub struct DowntifyWatch {
     tx: mpsc::UnboundedSender<Request>,
     published: watch::Sender<PublishedDwn>,
     waiters: Arc<AtomicUsize>,
+    waiter_tx: watch::Sender<usize>,
+    waiter_rx: Mutex<Option<watch::Receiver<usize>>>,
     pending: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
     inbox: Mutex<Option<mpsc::UnboundedReceiver<Request>>>,
 }
 
@@ -50,12 +51,14 @@ impl DowntifyWatch {
             generation: 0,
             snapshot: Arc::new(initial),
         });
+        let (waiter_tx, waiter_rx) = watch::channel(0usize);
         Self {
             tx,
             published,
             waiters: Arc::new(AtomicUsize::new(0)),
+            waiter_tx,
+            waiter_rx: Mutex::new(Some(waiter_rx)),
             pending: Arc::new(AtomicUsize::new(0)),
-            notify: Arc::new(Notify::new()),
             inbox: Mutex::new(Some(rx)),
         }
     }
@@ -69,11 +72,11 @@ impl DowntifyWatch {
     }
 
     pub fn begin_wait(&self) -> DowntifyWaitGuard {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let count = self.waiters.fetch_add(1, Ordering::SeqCst) + 1;
+        self.waiter_tx.send_replace(count);
         DowntifyWaitGuard {
             waiters: self.waiters.clone(),
-            notify: self.notify.clone(),
+            waiter_tx: self.waiter_tx.clone(),
         }
     }
 
@@ -117,6 +120,10 @@ impl DowntifyWatch {
         self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    fn take_waiter_rx(&self) -> Option<watch::Receiver<usize>> {
+        self.waiter_rx.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     fn waiters_count(&self) -> usize {
         self.waiters.load(Ordering::SeqCst)
     }
@@ -129,27 +136,27 @@ impl DowntifyWatch {
         self.pending.fetch_sub(1, Ordering::SeqCst);
     }
 
-    fn notify_arc(&self) -> Arc<Notify> {
-        self.notify.clone()
-    }
 }
 
 /// Marks that a task is waiting for Downtify to list a new file. The watcher
 /// polls faster only while at least one guard exists.
 pub struct DowntifyWaitGuard {
     waiters: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
+    waiter_tx: watch::Sender<usize>,
 }
 
 impl Drop for DowntifyWaitGuard {
     fn drop(&mut self) {
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        let prev = self.waiters.fetch_sub(1, Ordering::SeqCst);
+        self.waiter_tx.send_replace(prev.saturating_sub(1));
     }
 }
 
 pub(crate) fn start(state: &Arc<AppState>) {
     let Some(mut rx) = state.watch_downtify.take_inbox() else {
+        return;
+    };
+    let Some(mut waiter_rx) = state.watch_downtify.take_waiter_rx() else {
         return;
     };
     let state = state.clone();
@@ -158,8 +165,8 @@ pub(crate) fn start(state: &Arc<AppState>) {
         let mut snapshot = (*initial.snapshot).clone();
         let mut generation = initial.generation;
         let mut last_activity = Instant::now();
+        let mut last_explicit_poll: Option<Instant> = None;
         loop {
-            let notify = state.watch_downtify.notify_arc();
             let due = next_due(&state, last_activity);
             tokio::select! {
                 req = rx.recv() => {
@@ -172,10 +179,11 @@ pub(crate) fn start(state: &Arc<AppState>) {
                         }
                         Request::Poll { reply } => {
                             let result = do_poll(&state, &mut snapshot, &mut generation).await;
+                            last_explicit_poll = Some(Instant::now());
                             let _ = reply.send(result);
                         }
                         Request::Set { snapshot: next, reply } => {
-                            let result = match state.store.set_json(K_SNAPSHOT, &next) {
+                            let result = match persist_snapshot(&state, &next) {
                                 Ok(()) => {
                                     snapshot = next;
                                     generation = generation.wrapping_add(1);
@@ -201,20 +209,35 @@ pub(crate) fn start(state: &Arc<AppState>) {
                     }
                     last_activity = Instant::now();
                 }
+                changed = waiter_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if state.watch_downtify.waiters_count() == 0 {
+                        last_explicit_poll = None;
+                    }
+                    last_activity = Instant::now();
+                }
                 _ = wait_until(due) => {
-                    let interval = poll_interval(&state, state.watch_downtify.waiters_count());
+                    let waiters = state.watch_downtify.waiters_count();
+                    let interval = poll_interval(&state, waiters);
                     if let Some(interval) = interval {
                         if last_activity.elapsed() >= interval
                             && state.watch_downtify.pending_count() == 0
                             && downtify::is_connected(&state)
                         {
-                            let _ = do_poll(&state, &mut snapshot, &mut generation).await;
+                            let explicit_poll_recent = waiters > 0
+                                && last_explicit_poll
+                                    .map(|finished| finished.elapsed() < interval.saturating_mul(2))
+                                    .unwrap_or(false);
+                            if !explicit_poll_recent {
+                                if let Err(err) = do_poll(&state, &mut snapshot, &mut generation).await {
+                                    state.sync.log(format!("Background Downtify check failed: {err}"));
+                                }
+                            }
                             last_activity = Instant::now();
                         }
                     }
-                }
-                _ = notify.notified() => {
-                    last_activity = Instant::now();
                 }
                 _ = state.sync.settings_notify.notified() => {}
             }
@@ -224,8 +247,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
 
 fn poll_interval(state: &AppState, waiters: usize) -> Option<Duration> {
     if waiters > 0 {
-        let ms = settings::downtify_confirm_delay_ms(state).max(10).saturating_mul(2);
-        Some(Duration::from_millis(ms))
+        Some(Duration::from_millis(settings::downtify_confirm_delay_ms(state).max(1)))
     } else {
         let secs = settings::side_sync_interval_seconds(state);
         if secs == 0 {
@@ -248,6 +270,14 @@ async fn wait_until(due: Option<tokio::time::Instant>) {
     }
 }
 
+fn persist_snapshot(state: &AppState, snapshot: &DwnSnapshot) -> Result<()> {
+    state.store.set_json(K_SNAPSHOT, snapshot).map_err(|err| {
+        let msg = format!("Could not save the Downtify snapshot: {err:#}");
+        let _ = state.store.set_setting(K_LAST_ERROR, &msg);
+        anyhow!(msg)
+    })
+}
+
 async fn do_refresh(
     state: &Arc<AppState>,
     snapshot: &mut DwnSnapshot,
@@ -255,8 +285,8 @@ async fn do_refresh(
     scan: bool,
 ) -> Result<DwnSnapshot> {
     let next = downtify::fetch_snapshot_live(state, scan).await?;
+    persist_snapshot(state, &next)?;
     let _ = state.store.delete_setting(K_LAST_ERROR);
-    let _ = state.store.set_json(K_SNAPSHOT, &next);
     *snapshot = next.clone();
     *generation = generation.wrapping_add(1);
     state.watch_downtify.publish(*generation, Arc::new(next.clone()));
@@ -265,9 +295,11 @@ async fn do_refresh(
 
 async fn do_poll(state: &Arc<AppState>, snapshot: &mut DwnSnapshot, generation: &mut u64) -> Result<DwnSnapshot> {
     let change = downtify::poll_library_changes(state, snapshot.cursor).await?;
-    downtify::apply_library_changes(snapshot, change);
+    let mut next = snapshot.clone();
+    downtify::apply_library_changes(&mut next, change);
+    persist_snapshot(state, &next)?;
     let _ = state.store.delete_setting(K_LAST_ERROR);
-    let _ = state.store.set_json(K_SNAPSHOT, snapshot);
+    *snapshot = next;
     *generation = generation.wrapping_add(1);
     state.watch_downtify.publish(*generation, Arc::new(snapshot.clone()));
     Ok(snapshot.clone())
