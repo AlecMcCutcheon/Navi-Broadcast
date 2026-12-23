@@ -2660,17 +2660,31 @@ fn plan_from(
     // iBroadcast track through a current Downtify file must not be downloaded
     // again. The duplicate cleanup command removes it from iBroadcast.
     let mut linked_live_songs: Vec<(String, f64, String, String)> = Vec::new();
-    let mut live_downtify_songs: Vec<(String, f64, String)> = Vec::new();
+    let mut live_downtify_songs: Vec<(String, f64, String, String)> = Vec::new();
     if let Some(snap) = crate::downtify::stored_snapshot(state) {
         let live_tracks: Vec<&DwnTrack> = snap
             .tracks
             .iter()
             .filter(|t| !crate::downtify::is_incomplete_path(&t.file))
             .collect();
+        let linked_ib_by_dwn: HashMap<&str, &str> = sync_map
+            .values()
+            .filter(|r| {
+                !r.downtify_id.is_empty()
+                    && lib.track(&r.track_id).map(Library::is_playable).unwrap_or(false)
+            })
+            .map(|r| (r.downtify_id.as_str(), r.track_id.as_str()))
+            .collect();
         for d in &live_tracks {
             let key = crate::dedupe::song_key(&d.artist, &d.title);
             if key != "|" && d.duration > 0.0 {
-                live_downtify_songs.push((key, d.duration, crate::downtify::normalize_rel(&d.file)));
+                let linked_ib = linked_ib_by_dwn.get(d.id.as_str()).copied().unwrap_or("").to_string();
+                live_downtify_songs.push((
+                    key,
+                    d.duration,
+                    crate::downtify::normalize_rel(&d.file),
+                    linked_ib,
+                ));
             }
         }
         let live_by_id: HashMap<&str, &DwnTrack> = live_tracks.iter().map(|t| (t.id.as_str(), *t)).collect();
@@ -2881,8 +2895,8 @@ fn plan_from(
                 });
                 continue;
             }
-            if let Some((_, _, live_file)) = live_downtify_songs.iter().find(|(key, duration, _)| {
-                same_song(key, *duration, &dup_song, track_length)
+            if let Some((_, _, live_file, _)) = live_downtify_songs.iter().find(|(key, duration, _, linked_ib)| {
+                same_song(key, *duration, &dup_song, track_length) && linked_ib != &track_id
             }) {
                 plan.duplicates_skipped += 1;
                 plan.items.push(PlanItem {
@@ -6975,6 +6989,7 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         .collect();
     let ib_lib = state.library.snapshot();
     let ib_index = IbDuplicateIndex::from_library(&ib_lib);
+    let pending_upload_ids: HashSet<String> = load_pending_uploads(state).into_keys().collect();
     let mut linked_songs: Vec<(String, f64)> = Vec::new();
     let mut linked_content: HashSet<String> = HashSet::new();
     {
@@ -7085,7 +7100,12 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         } else {
             false
         };
-        let song_duplicate = if let Some((meta, local_duration)) = &local_upload {
+        let song_duplicate = if pending_upload_ids.contains(&d.id) {
+            // A pending upload may already have its audio in iBroadcast while
+            // its tags and map row still need to finish. The pending retry
+            // handles the duplicate check before it sends any audio.
+            false
+        } else if let Some((meta, local_duration)) = &local_upload {
             let desired = desired_meta(meta.clone(), d);
             let song = crate::dedupe::song_key(&desired.artist, &desired.title);
             let duration = if *local_duration > 0.0 { *local_duration } else { d.duration };

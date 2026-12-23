@@ -8523,9 +8523,51 @@ async fn download_plan_skips_clean_title_duplicate_already_in_downtify() {
         2022,
         1,
     );
+    // Hidden Downtify file: it exists locally for the linked remix track, but
+    // the folder index skips hidden folders, so iBroadcast 102 must be caught
+    // by the live Downtify song check instead.
+    let clean_rel = ".archive/Second Artist/Second Album/Second Artist - Orig Song (feat. Guest).wav";
+    write_tagged_wav(
+        &ctx,
+        clean_rel,
+        1,
+        560.0,
+        "Orig Song (feat. Guest)",
+        "Second Artist",
+        "Second Album",
+        "Pop",
+        2021,
+        2,
+    );
     {
         let mut f = ctx.fake.lock().unwrap();
         f.tracks.iter_mut().find(|t| t.id == 102).unwrap().title = "Orig Song [Clean]".into();
+        for (id, title, track, file, freq) in [
+            (104, "Orig Song (feat. Guest)", 2, "/128/ccc/ddd/9006", 560.0),
+            (105, "Night Drive [Clean]", 3, "/128/ccc/ddd/9007", 565.0),
+            (106, "Night Drive (Explicit)", 4, "/128/ccc/ddd/9008", 570.0),
+        ] {
+            f.tracks.push(FTrack {
+                id,
+                title: title.into(),
+                artist_id: 2,
+                album_id: 2,
+                track,
+                length: 1,
+                genre: "Pop".into(),
+                year: 2021,
+                plays: 0,
+                rating: 0,
+                artwork_id: 0,
+                mime: "audio/wav".into(),
+                file: file.into(),
+                uploaded_on: "2024-06-02".into(),
+                uploaded_time: "11:00:00".into(),
+                trashed: false,
+                size: 1000,
+            });
+            f.orig.insert(id, make_wav(1, freq));
+        }
         f.dwn_tracks = vec![
             dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
             dwn_track(
@@ -8538,8 +8580,16 @@ async fn download_plan_skips_clean_title_duplicate_already_in_downtify() {
             ),
             dwn_track(
                 "t_clean",
-                "Kory_Drake/Second Artist/Second Album/Second Artist - Orig Song (feat. Guest).mp3",
+                clean_rel,
                 "Orig Song (feat. Guest)",
+                "Second Artist",
+                "Second Album",
+                1.0,
+            ),
+            dwn_track(
+                "t_unlinked",
+                "Kory_Drake/Second Artist/Second Album/Second Artist - Night Drive (feat. Guest).mp3",
+                "Night Drive (feat. Guest)",
                 "Second Artist",
                 "Second Album",
                 1.0,
@@ -8552,26 +8602,38 @@ async fn download_plan_skips_clean_title_duplicate_already_in_downtify() {
     let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "preview: {preview}");
     assert_eq!(preview["plan"]["to_download"], json!(0), "preview: {preview}");
-    let item = preview["plan"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["track_id"] == "102")
-        .unwrap_or_else(|| panic!("missing plan item 102: {preview}"));
-    assert_eq!(item["action"], json!("skip"), "{item}");
-    assert_eq!(item["reason"], json!("duplicate_of_downtify"), "{item}");
-    assert_eq!(
-        item["matched_file"],
-        json!("Kory_Drake/Second Artist/Second Album/Second Artist - Orig Song (feat. Guest).mp3"),
-        "{item}"
-    );
+    let items = preview["plan"]["items"].as_array().unwrap();
+    let item = |id: &str| {
+        items
+            .iter()
+            .find(|i| i["track_id"] == id)
+            .unwrap_or_else(|| panic!("missing plan item {id}: {preview}"))
+            .clone()
+    };
+    let clean = item("102");
+    assert_eq!(clean["action"], json!("skip"), "{clean}");
+    assert_eq!(clean["reason"], json!("duplicate_of_linked"), "{clean}");
+    assert_eq!(clean["matched_file"], json!(clean_rel), "{clean}");
+    for id in ["105", "106"] {
+        let live = item(id);
+        assert_eq!(live["action"], json!("skip"), "{live}");
+        assert_eq!(live["reason"], json!("duplicate_of_downtify"), "{live}");
+        assert_eq!(
+            live["matched_file"],
+            json!("Kory_Drake/Second Artist/Second Album/Second Artist - Night Drive (feat. Guest).mp3"),
+            "{live}"
+        );
+    }
 
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(0), "sync: {st}");
-    assert!(
-        !ctx.fake.lock().unwrap().stream_calls.iter().any(|c| c.ends_with("/9002")),
-        "the song already in Downtify must not be downloaded"
-    );
+    let calls = ctx.fake.lock().unwrap().stream_calls.clone();
+    for suffix in ["/9002", "/9007", "/9008"] {
+        assert!(
+            !calls.iter().any(|c| c.ends_with(suffix)),
+            "the song already in Downtify must not be downloaded: {calls:?}"
+        );
+    }
 }
 
 #[tokio::test]
