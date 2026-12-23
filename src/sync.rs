@@ -1447,6 +1447,9 @@ async fn prepare_download(
     quality: &str,
     inflight: Option<&InflightReservation>,
 ) -> Result<PrepareOutcome> {
+    // Compare against this snapshot under the map lock so a background pass
+    // that changes the row while the download runs is not overwritten.
+    let previous = state.store.get_sync_map(&item.track_id);
     let done = match download_track(state, track, &item.target, quality, inflight).await {
         Ok(done) => done,
         Err(err) => {
@@ -1479,8 +1482,7 @@ async fn prepare_download(
         state
             .store
             .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
-        row.downtify_id = state.store.get_sync_map(&item.track_id).map(|r| r.downtify_id).unwrap_or_default();
-        if let Err(err) = state.store.set_sync_map(&row) {
+        if let Err(err) = save_merged_map_row(state, &item.track_id, previous.as_ref(), &row) {
             bail!(
                 "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
                 done.relpath
@@ -4335,6 +4337,68 @@ async fn build_map_row(state: &Arc<AppState>, lib: &Library, track: &Value, relp
     })
 }
 
+/// Copy `built` into `stored`, but keep any field that another writer changed
+/// after `previous` was read. A link ID in the stored row is kept when `built`
+/// has no link ID. The caller holds the map lock.
+fn merge_map_row(previous: Option<&SyncMapRow>, stored: &mut SyncMapRow, built: &SyncMapRow) {
+    if previous.is_none_or(|p| p.relpath == stored.relpath) {
+        stored.relpath = built.relpath.clone();
+    }
+    if !built.downtify_id.is_empty()
+        && previous.is_none_or(|p| p.downtify_id == stored.downtify_id)
+    {
+        stored.downtify_id = built.downtify_id.clone();
+    }
+    if previous.is_none_or(|p| p.audio_md5 == stored.audio_md5) {
+        stored.audio_md5 = built.audio_md5.clone();
+    }
+    if previous.is_none_or(|p| p.file_size == stored.file_size) {
+        stored.file_size = built.file_size;
+    }
+    if previous.is_none_or(|p| (p.file_mtime - stored.file_mtime).abs() <= 0.001) {
+        stored.file_mtime = built.file_mtime;
+    }
+    if previous.is_none_or(|p| (p.file_ctime - stored.file_ctime).abs() <= 0.001) {
+        stored.file_ctime = built.file_ctime;
+    }
+    if previous.is_none_or(|p| p.props == stored.props) {
+        stored.props = built.props.clone();
+    }
+    if previous.is_none_or(|p| p.local_meta == stored.local_meta) {
+        stored.local_meta = built.local_meta.clone();
+    }
+    if previous.is_none_or(|p| p.remote == stored.remote) {
+        stored.remote = built.remote.clone();
+    }
+}
+
+/// Save a map row after async work: merge into an existing row, or insert it
+/// when the track has no row yet. If another writer inserts the row in
+/// between, merge again so its changes are kept.
+fn save_merged_map_row(
+    state: &AppState,
+    track_id: &str,
+    previous: Option<&SyncMapRow>,
+    built: &SyncMapRow,
+) -> Result<()> {
+    if state.store.update_sync_map(track_id, |stored| {
+        merge_map_row(previous, stored, built);
+        true
+    })? {
+        return Ok(());
+    }
+    if state.store.insert_sync_map_if_absent(built)? {
+        return Ok(());
+    }
+    if state.store.update_sync_map(track_id, |stored| {
+        merge_map_row(previous, stored, built);
+        true
+    })? {
+        return Ok(());
+    }
+    bail!("map entry for track {track_id} is missing")
+}
+
 /// Make sure every earlier download has a map row (needed after an upgrade).
 async fn backfill_sync_map(state: &Arc<AppState>, lib: &Library) {
     let downloads = state.store.all_downloads();
@@ -4352,7 +4416,8 @@ async fn backfill_sync_map(state: &Arc<AppState>, lib: &Library) {
             continue;
         }
         if let Some(map_row) = build_map_row(state, lib, track, &row.relpath).await {
-            if state.store.set_sync_map(&map_row).is_ok() {
+            // Only add a missing row; a row saved by another pass wins.
+            if matches!(state.store.insert_sync_map_if_absent(&map_row), Ok(true)) {
                 added += 1;
             }
         }
@@ -4419,13 +4484,14 @@ async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: 
         let saved = if existed {
             matches!(
                 state.store.update_sync_map(&item.track_id, |stored| {
-                    *stored = map_row.clone();
+                    merge_map_row(existing.get(&item.track_id), stored, &map_row);
                     true
                 }),
                 Ok(true)
             )
         } else {
-            state.store.set_sync_map(&map_row).is_ok()
+            // Do not overwrite a row that another pass added after the snapshot.
+            matches!(state.store.insert_sync_map_if_absent(&map_row), Ok(true))
         };
         if saved {
             if !dry {
@@ -4910,12 +4976,21 @@ async fn link_pass(
                 }
                 continue;
             }
-            let previous_downtify_id = existing.downtify_id.clone();
-            let mut row = existing.clone();
-            row.downtify_id = d.id.clone();
-            row.updated_at = now_iso();
-            if state.store.set_sync_map(&row).is_ok() {
-                map.insert(tid.clone(), row);
+            let mut previous_downtify_id = existing.downtify_id.clone();
+            let new_downtify_id = d.id.clone();
+            let linked = state.store.update_sync_map(&tid, |stored| {
+                if !stored.downtify_id.is_empty() && snap_ids.contains(stored.downtify_id.as_str()) {
+                    return false;
+                }
+                previous_downtify_id = std::mem::take(&mut stored.downtify_id);
+                stored.downtify_id = new_downtify_id.clone();
+                stored.updated_at = now_iso();
+                true
+            });
+            if matches!(linked, Ok(true)) {
+                if let Some(stored) = state.store.get_sync_map(&tid) {
+                    map.insert(tid.clone(), stored);
+                }
                 linked_now.insert(d.id.clone());
                 new_links += 1;
                 if trace_matches {
@@ -4993,17 +5068,23 @@ async fn link_pass(
             }
         };
         row.downtify_id = d.id.clone();
-        let existed = map.contains_key(&tid);
-        let saved = if existed {
-            state.store.update_sync_map(&tid, |stored| {
-                if !stored.downtify_id.is_empty() && snap_ids.contains(stored.downtify_id.as_str()) {
-                    return false;
-                }
-                *stored = row.clone();
-                true
-            })
-        } else {
-            state.store.set_sync_map(&row).map(|_| true)
+        let saved = match state.store.insert_sync_map_if_absent(&row) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                // A concurrent writer added the row after the initial map read.
+                // Keep its local and remote facts; link it only when it has no
+                // current Downtify link.
+                let new_downtify_id = d.id.clone();
+                state.store.update_sync_map(&tid, |stored| {
+                    if !stored.downtify_id.is_empty() && snap_ids.contains(stored.downtify_id.as_str()) {
+                        return false;
+                    }
+                    stored.downtify_id = new_downtify_id.clone();
+                    stored.updated_at = now_iso();
+                    true
+                })
+            }
+            Err(err) => Err(err),
         };
         match saved {
             Ok(true) => {}
@@ -5015,6 +5096,9 @@ async fn link_pass(
                 state.sync.log(format!("Could not save map row for {}: {err}", row.relpath));
                 continue;
             }
+        }
+        if let Some(stored) = state.store.get_sync_map(&tid) {
+            row = stored;
         }
         map.insert(tid.clone(), row.clone());
         by_relpath.insert(rel.clone(), tid.clone());
@@ -7107,13 +7191,14 @@ async fn finish_replacement(
     artwork_cache: &ArtworkCache,
 ) -> Result<usize> {
     let live = state.library.snapshot();
+    let new_key = new_id.to_string();
+    let previous_new = state.store.get_sync_map(&new_key);
     let old_track = live.track(old_key).cloned();
     let old_remote = old_track.as_ref().map(|t| remote_meta_for(&live, t)).unwrap_or_default();
     let old_rating = old_track.as_ref().map(|t| val_i64(t, "rating")).unwrap_or(0);
     // Refresh so the uploaded track shows up in the library.
     state.library.refresh(&state.ib, true, 0).await?;
     let fresh = state.library.snapshot();
-    let new_key = new_id.to_string();
     let Some(new_track) = fresh.track(&new_key).cloned() else {
         bail!("uploaded track {new_id} is not in the iBroadcast library yet; the next sync will finish the replacement without uploading again");
     };
@@ -7217,10 +7302,7 @@ async fn finish_replacement(
             .map(|r| r.downtify_id)
             .or_else(|| state.store.get_sync_map(&new_key).map(|r| r.downtify_id))
             .unwrap_or_default();
-        state.store.set_download(&new_key, relpath, local.size, local.mtime, &old_quality)?;
-        state.store.delete_download(old_key);
-        state.store.delete_sync_map(old_key);
-        state.store.set_sync_map(&SyncMapRow {
+        let new_row = SyncMapRow {
             track_id: new_key.clone(),
             relpath: relpath.to_string(),
             downtify_id: old_downtify_id,
@@ -7232,7 +7314,11 @@ async fn finish_replacement(
             local_meta: local.meta.clone(),
             remote,
             updated_at: now_iso(),
-        })?;
+        };
+        state.store.set_download(&new_key, relpath, local.size, local.mtime, &old_quality)?;
+        state.store.delete_download(old_key);
+        state.store.delete_sync_map(old_key);
+        save_merged_map_row(state, &new_key, previous_new.as_ref(), &new_row)?;
         state.store.set_track_alias(old_key, &new_key)?;
     }
     if let Some(err) = playlist_error {
@@ -7995,6 +8081,7 @@ async fn finish_new_upload(
 ) -> Result<()> {
     let fresh = state.library.snapshot();
     let new_key = new_id.to_string();
+    let previous_new = state.store.get_sync_map(&new_key);
     let Some(new_track) = fresh.track(&new_key).cloned() else {
         bail!("uploaded track {new_id} is not in the iBroadcast library yet; the next upload run finishes it without uploading again");
     };
@@ -8041,9 +8128,8 @@ async fn finish_new_upload(
     } else {
         "existing"
     };
-    state.store.set_download(&new_key, file, local.size, local.mtime, quality)?;
-    state.store.set_sync_map(&SyncMapRow {
-        track_id: new_key,
+    let new_row = SyncMapRow {
+        track_id: new_key.clone(),
         relpath: file.to_string(),
         downtify_id: d.id.clone(),
         audio_md5: local.md5.clone(),
@@ -8054,7 +8140,9 @@ async fn finish_new_upload(
         local_meta: local.meta.clone(),
         remote: remote.clone(),
         updated_at: now_iso(),
-    })?;
+    };
+    state.store.set_download(&new_key, file, local.size, local.mtime, quality)?;
+    save_merged_map_row(state, &new_key, previous_new.as_ref(), &new_row)?;
     {
         let _edit = sync_state_lock().lock().await;
         let mut pending = load_pending_uploads(state);
@@ -10861,5 +10949,70 @@ mod download_name_tests {
             Some("Apologies".to_string())
         );
         assert_eq!(strip_track_id_from_title("Apologies [282226672]", "282226673"), None);
+    }
+}
+
+#[cfg(test)]
+mod map_merge_tests {
+    use super::{merge_map_row, SyncMapRow};
+    use crate::store::{AudioProps, RemoteMeta, TrackMeta};
+
+    fn row(relpath: &str, downtify_id: &str, title: &str) -> SyncMapRow {
+        SyncMapRow {
+            track_id: "101".to_string(),
+            relpath: relpath.to_string(),
+            downtify_id: downtify_id.to_string(),
+            audio_md5: format!("md5-{relpath}"),
+            file_size: relpath.len() as i64,
+            file_mtime: 1.0,
+            file_ctime: 2.0,
+            props: AudioProps { format: format!("fmt-{title}"), ..Default::default() },
+            local_meta: TrackMeta { title: title.to_string(), ..Default::default() },
+            remote: RemoteMeta {
+                meta: TrackMeta { title: title.to_string(), ..Default::default() },
+                ..Default::default()
+            },
+            updated_at: "old".to_string(),
+        }
+    }
+
+    #[test]
+    fn merge_copies_built_fields_when_nothing_changed() {
+        let previous = row("old.wav", "dwn1", "Old");
+        let mut stored = previous.clone();
+        let built = row("new.wav", "", "New");
+        merge_map_row(Some(&previous), &mut stored, &built);
+        assert_eq!(stored.relpath, "new.wav");
+        assert_eq!(stored.local_meta.title, "New");
+        assert_eq!(stored.remote.meta.title, "New");
+        assert_eq!(stored.audio_md5, "md5-new.wav");
+        assert_eq!(stored.downtify_id, "dwn1", "a link ID is kept when the built row has none");
+    }
+
+    #[test]
+    fn merge_keeps_fields_changed_after_the_snapshot() {
+        let previous = row("old.wav", "dwn1", "Old");
+        let mut stored = previous.clone();
+        stored.relpath = "moved.wav".to_string();
+        stored.downtify_id = "dwn2".to_string();
+        stored.remote.meta.title = "Remote edit".to_string();
+        stored.remote.artwork_pending = true;
+        let built = row("new.wav", "", "New");
+        merge_map_row(Some(&previous), &mut stored, &built);
+        assert_eq!(stored.relpath, "moved.wav");
+        assert_eq!(stored.downtify_id, "dwn2");
+        assert_eq!(stored.remote.meta.title, "Remote edit");
+        assert!(stored.remote.artwork_pending);
+        assert_eq!(stored.local_meta.title, "New", "unchanged fields use the new row");
+        assert_eq!(stored.file_size, "new.wav".len() as i64, "unchanged size uses the new row");
+    }
+
+    #[test]
+    fn merge_without_a_previous_row_keeps_an_existing_link() {
+        let mut stored = row("other.wav", "dwn9", "Other");
+        let built = row("new.wav", "", "New");
+        merge_map_row(None, &mut stored, &built);
+        assert_eq!(stored.relpath, "new.wav");
+        assert_eq!(stored.downtify_id, "dwn9");
     }
 }

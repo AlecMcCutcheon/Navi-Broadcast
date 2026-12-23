@@ -570,6 +570,33 @@ impl Store {
         Ok(())
     }
 
+    /// Insert a map row only when the track has no row yet. Returns true when
+    /// the row was inserted, false when a row already exists.
+    pub fn insert_sync_map_if_absent(&self, row: &SyncMapRow) -> Result<bool> {
+        let props = serde_json::to_string(&row.props)?;
+        let local_meta = serde_json::to_string(&row.local_meta)?;
+        let remote_meta = serde_json::to_string(&row.remote)?;
+        let changed = self.db().execute(
+            "INSERT INTO sync_map(track_id, relpath, downtify_id, audio_md5, file_size, file_mtime, file_ctime, props, local_meta, remote_meta, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(track_id) DO NOTHING",
+            params![
+                row.track_id,
+                row.relpath,
+                row.downtify_id,
+                row.audio_md5,
+                row.file_size,
+                row.file_mtime,
+                row.file_ctime,
+                props,
+                local_meta,
+                remote_meta,
+                now_iso()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Read, change and save one map row in one SQLite transaction. The
     /// closure is synchronous, so no lock or row is held across an await.
     /// Returns true when the row existed and the closure asked to save it.
