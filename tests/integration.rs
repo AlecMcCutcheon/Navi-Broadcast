@@ -3079,6 +3079,57 @@ async fn mp3_with_legacy_id3v1_long_artist_gets_cover_and_does_not_loop() {
 }
 
 #[tokio::test]
+async fn linked_file_with_stale_download_record_is_not_a_duplicate() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+
+    // Track 101 already has a linked map row for its file in the folder, but the
+    // downloads table still points at an old path (for example after a rename).
+    let rel = "The Band/First Album/The Band - Server Song.wav";
+    let row = SyncMapRow {
+        track_id: "101".to_string(),
+        relpath: rel.to_string(),
+        downtify_id: String::new(),
+        audio_md5: String::new(),
+        file_size: 0,
+        file_mtime: 0.0,
+        file_ctime: 0.0,
+        props: Default::default(),
+        local_meta: Default::default(),
+        remote: Default::default(),
+        updated_at: String::new(),
+    };
+    ctx.state.store.set_sync_map(&row).unwrap();
+    ctx.state.store.set_download("101", "Old Band/Old Album/Old Band - Server Song.wav", 0, 0.0, "orig").unwrap();
+
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let plan = &preview["plan"];
+    assert_eq!(plan["duplicates_skipped"], json!(0), "plan: {plan}");
+    assert_eq!(plan["to_download"], json!(2), "plan: {plan}");
+    let item = plan["items"].as_array().unwrap().iter().find(|i| i["track_id"] == "101").unwrap();
+    assert_eq!(item["action"], json!("skip"), "{item}");
+    assert_eq!(item["reason"], json!("already_downloaded"), "{item}");
+    assert_eq!(item["target"], json!(rel), "{item}");
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let calls = ctx.fake.lock().unwrap().stream_calls.clone();
+    assert!(!calls.iter().any(|c| c.ends_with("/9001")), "linked track 101 must not be downloaded: {calls:?}");
+    let dl = ctx.state.store.all_downloads().get("101").cloned().expect("download record repaired");
+    assert_eq!(dl.relpath, rel, "stale download record was repaired to the linked file");
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Repaired 1 download record(s) from the sync map"), "{logs}");
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["plan"]["duplicates_skipped"], json!(0), "preview after sync: {preview}");
+}
+
+#[tokio::test]
 async fn local_cover_edit_with_same_size_and_mtime_is_still_detected() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());

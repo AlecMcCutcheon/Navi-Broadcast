@@ -2375,6 +2375,7 @@ fn plan_from(
     for row in downloads.values() {
         taken.insert(row.relpath.clone());
     }
+    let sync_map = state.store.all_sync_map();
     let mut plan = Plan {
         connected: state.ib.connected(),
         dry_run: dry_run_enabled(state),
@@ -2392,10 +2393,20 @@ fn plan_from(
         let duration = val_f64(track, "length").round() as i64;
         let predicted = lib.predicted_relpath(track, None);
         plan.total += 1;
-        let existing_row = downloads.get(&track_id).filter(|row| {
-            state.cfg.music_dir.join(&row.relpath).is_file() || index.files.contains(&row.relpath)
-        });
-        if let Some(row) = existing_row {
+        // A linked sync-map row whose file exists is already downloaded even if
+        // the older downloads table is missing or points at an old path.
+        let existing_rel = [
+            downloads.get(&track_id).map(|row| row.relpath.as_str()),
+            sync_map.get(&track_id).map(|row| row.relpath.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|rel| {
+            !rel.is_empty() && (state.cfg.music_dir.join(*rel).is_file() || index.files.contains(*rel))
+        })
+        .map(str::to_string);
+        if let Some(relpath) = existing_rel {
+            taken.insert(relpath.clone());
             plan.already_present += 1;
             plan.items.push(PlanItem {
                 track_id,
@@ -2403,10 +2414,10 @@ fn plan_from(
                 artist,
                 album,
                 duration,
-                target: row.relpath.clone(),
+                target: relpath.clone(),
                 action: "skip".to_string(),
                 reason: "already_downloaded".to_string(),
-                matched_file: Some(row.relpath.clone()),
+                matched_file: Some(relpath),
             });
             continue;
         }
@@ -3418,19 +3429,46 @@ async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: 
     let downloads = state.store.all_downloads();
     let mut used: HashSet<String> = existing.values().map(|r| r.relpath.clone()).collect();
     let mut added = 0usize;
+    let mut repaired = 0usize;
     for item in &plan.items {
-        if item.action != "skip" || item.reason != "already_in_folder" {
+        if item.action != "skip" {
+            continue;
+        }
+        if item.reason == "already_downloaded" {
+            // The plan can find a linked file through the sync map while the
+            // older downloads table has a stale or missing path. Repair that
+            // row on a real sync so both tables agree.
+            if !dry {
+                if let (Some(row), Some(matched)) = (existing.get(&item.track_id), item.matched_file.as_deref()) {
+                    if row.relpath == matched {
+                        let stale = downloads
+                            .get(&item.track_id)
+                            .map(|d| d.relpath != row.relpath)
+                            .unwrap_or(true);
+                        if stale && state.store.set_download(&item.track_id, &row.relpath, row.file_size, row.file_mtime, "existing").is_ok() {
+                            repaired += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if item.reason != "already_in_folder" {
             continue;
         }
         let Some(relpath) = item.matched_file.as_deref() else { continue };
         // Mapping is local bookkeeping only (no iBroadcast or file writes), so What-if
         // can register matches too and preview changes for files that were already there.
         if let Some(row) = existing.get(&item.track_id) {
-            // Mapped by an earlier What-if run: a real sync pins it as downloaded.
-            if !dry && !downloads.contains_key(&item.track_id) {
-                let _ = state.store.set_download(&item.track_id, &row.relpath, row.file_size, row.file_mtime, "existing");
+            if row.relpath == relpath {
+                // Mapped by an earlier What-if run: a real sync pins it as downloaded.
+                if !dry && !downloads.contains_key(&item.track_id) {
+                    let _ = state.store.set_download(&item.track_id, &row.relpath, row.file_size, row.file_mtime, "existing");
+                }
+                continue;
             }
-            continue;
+            // The map row points at a different or missing path. Fall through
+            // to remap it to the local file that the folder match found.
         }
         if !used.insert(relpath.to_string()) {
             continue;
@@ -3446,6 +3484,9 @@ async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: 
     }
     if added > 0 {
         state.sync.log(format!("Mapped {added} existing file(s) in the folder to iBroadcast songs"));
+    }
+    if repaired > 0 {
+        state.sync.log(format!("Repaired {repaired} download record(s) from the sync map"));
     }
 }
 
