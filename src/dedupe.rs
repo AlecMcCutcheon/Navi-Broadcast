@@ -1719,55 +1719,67 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
     let mut blocked_trash: HashSet<i64> = HashSet::new();
     if !replacements.is_empty() {
         state.sync.update(|s| s.phase = "relinking iBroadcast playlists".to_string());
-        let playlist_ids: Vec<(i64, Vec<i64>)> = lib
-            .playlists
-            .iter()
-            .filter_map(|(pid, playlist)| {
-                let id = pid.parse::<i64>().ok()?;
-                let tracks = Library::playlist_track_ids(playlist);
-                Some((id, tracks))
-            })
-            .filter(|(_, tracks)| tracks.iter().any(|id| replacements.contains_key(id)))
-            .collect();
-        for (playlist_id, tracks) in playlist_ids {
-            let mut present: HashSet<i64> = tracks
+        let _sync = crate::playlists::SYNC_LOCK.lock().await;
+        if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
+            let msg = format!(
+                "could not refresh iBroadcast before updating playlists: {err}; extra tracks were not trashed so the next run can retry"
+            );
+            state.sync.log(msg.clone());
+            report.errors.push(msg);
+            blocked_trash.extend(replacements.keys().copied());
+        } else {
+            let lib_now = state.library.snapshot();
+            let _map_now = state.store.all_sync_map();
+            let playlist_ids: Vec<(i64, Vec<i64>)> = lib_now
+                .playlists
                 .iter()
-                .copied()
-                .filter(|id| !replacements.contains_key(id))
+                .filter_map(|(pid, playlist)| {
+                    let id = pid.parse::<i64>().ok()?;
+                    let tracks = Library::playlist_track_ids(playlist);
+                    Some((id, tracks))
+                })
+                .filter(|(_, tracks)| tracks.iter().any(|id| replacements.contains_key(id)))
                 .collect();
-            let mut updated: Vec<i64> = Vec::new();
-            let mut changed = false;
-            for &id in &tracks {
-                if let Some(keep) = replacements.get(&id) {
-                    changed = true;
-                    if let Some(keep) = keep {
-                        if present.insert(*keep) {
-                            updated.push(*keep);
+            for (playlist_id, tracks) in playlist_ids {
+                let mut present: HashSet<i64> = tracks
+                    .iter()
+                    .copied()
+                    .filter(|id| !replacements.contains_key(id))
+                    .collect();
+                let mut updated: Vec<i64> = Vec::new();
+                let mut changed = false;
+                for &id in &tracks {
+                    if let Some(keep) = replacements.get(&id) {
+                        changed = true;
+                        if let Some(keep) = keep {
+                            if present.insert(*keep) {
+                                updated.push(*keep);
+                            }
                         }
+                    } else {
+                        updated.push(id);
                     }
-                } else {
-                    updated.push(id);
                 }
-            }
-            if !changed || updated.is_empty() {
-                continue;
-            }
-            match state.ib.playlist_update(playlist_id, Some(&updated), None, None).await {
-                Ok(()) => {
-                    playlist_updates += 1;
-                    state.sync.log(format!("Moved duplicate songs to the kept track in iBroadcast playlist {playlist_id}"));
+                if !changed || updated.is_empty() {
+                    continue;
                 }
-                Err(err) => {
-                    for id in replacements.keys() {
-                        if tracks.contains(id) {
-                            blocked_trash.insert(*id);
+                match state.ib.playlist_update(playlist_id, Some(&updated), None, None).await {
+                    Ok(()) => {
+                        playlist_updates += 1;
+                        state.sync.log(format!("Moved duplicate songs to the kept track in iBroadcast playlist {playlist_id}"));
+                    }
+                    Err(err) => {
+                        for id in replacements.keys() {
+                            if tracks.contains(id) {
+                                blocked_trash.insert(*id);
+                            }
                         }
+                        let msg = format!(
+                            "could not update iBroadcast playlist {playlist_id}: {err}; extra tracks in it were not trashed so the next run can retry"
+                        );
+                        state.sync.log(msg.clone());
+                        report.errors.push(msg);
                     }
-                    let msg = format!(
-                        "could not update iBroadcast playlist {playlist_id}: {err}; extra tracks in it were not trashed so the next run can retry"
-                    );
-                    state.sync.log(msg.clone());
-                    report.errors.push(msg);
                 }
             }
         }
@@ -1825,38 +1837,50 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
         if item.action != "relink" {
             continue;
         }
-        let Some(mut row) = state.store.get_sync_map(&item.ibroadcast_id) else { continue };
         let Some(live) = snap.tracks.iter().find(|track| track.id == item.live_downtify_id) else { continue };
         let abs = state.cfg.music_dir.join(&item.live_file);
         let meta = std::fs::metadata(&abs).ok();
-        row.relpath = item.live_file.clone();
-        row.downtify_id = live.id.clone();
-        row.file_size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(live.size);
-        row.file_mtime = meta.as_ref().map(mtime_of).unwrap_or(0.0);
-        row.file_ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(0.0);
-        // Let the next update plan read the new local file and set its baseline
-        // without uploading or replacing audio.
-        row.audio_md5.clear();
-        row.props = AudioProps::default();
-        row.local_meta.title = live.title.clone();
-        row.local_meta.artist = live.artist.clone();
-        row.local_meta.album = live.album.clone();
-        row.local_meta.album_artist = live.album_artist.clone();
-        row.local_meta.genre = live.genre.clone();
-        row.local_meta.year = live.year;
-        row.local_meta.track = live.track_number;
-        row.updated_at = now_iso();
-        if let Err(err) = state.store.set_sync_map(&row) {
-            report.errors.push(format!("could not relink map row {}: {err}", row.track_id));
-            continue;
+        let relpath = item.live_file.clone();
+        let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(live.size);
+        let mtime = meta.as_ref().map(mtime_of).unwrap_or(0.0);
+        let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(0.0);
+        let saved = state.store.update_sync_map(&item.ibroadcast_id, |row| {
+            row.relpath = relpath.clone();
+            row.downtify_id = live.id.clone();
+            row.file_size = size;
+            row.file_mtime = mtime;
+            row.file_ctime = ctime;
+            // Let the next update plan read the new local file and set its baseline
+            // without uploading or replacing audio.
+            row.audio_md5.clear();
+            row.props = AudioProps::default();
+            row.local_meta.title = live.title.clone();
+            row.local_meta.artist = live.artist.clone();
+            row.local_meta.album = live.album.clone();
+            row.local_meta.album_artist = live.album_artist.clone();
+            row.local_meta.genre = live.genre.clone();
+            row.local_meta.year = live.year;
+            row.local_meta.track = live.track_number;
+            true
+        });
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                report.errors.push(format!("could not relink map row {}: the map row is gone", item.ibroadcast_id));
+                continue;
+            }
+            Err(err) => {
+                report.errors.push(format!("could not relink map row {}: {err}", item.ibroadcast_id));
+                continue;
+            }
         }
         let quality = state
             .store
             .all_downloads()
-            .get(&row.track_id)
+            .get(&item.ibroadcast_id)
             .map(|download| download.quality.clone())
             .unwrap_or_else(|| {
-                if downtify::is_outside_shared_folder(&row.relpath) {
+                if downtify::is_outside_shared_folder(&relpath) {
                     "downtify".to_string()
                 } else {
                     "existing".to_string()
@@ -1864,11 +1888,11 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
             });
         let _ = state
             .store
-            .set_download(&row.track_id, &row.relpath, row.file_size, row.file_mtime, &quality);
+            .set_download(&item.ibroadcast_id, &relpath, size, mtime, &quality);
         report.relinked_maps += 1;
         state.sync.log(format!(
             "Relinked iBroadcast track {} to Downtify file {}",
-            row.track_id, row.relpath
+            item.ibroadcast_id, relpath
         ));
     }
 

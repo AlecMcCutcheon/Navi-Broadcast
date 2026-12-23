@@ -724,56 +724,31 @@ fn music_directory(lib: &Library, params: &Params) -> Result<Value, SubError> {
 async fn create_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, dry: bool) -> Result<Value, SubError> {
     let name_param = p_get(params, "name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let playlist_id = p_get(params, "playlistId").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let (ids, unmatched) = parse_playable_ids(state, p_all(params, "songId"), lib);
-    let downloads = state.store.all_downloads();
 
     if let Some(pid) = playlist_id {
         // Subsonic: createPlaylist with playlistId replaces the playlist tracks.
-        let existing = if dry {
+        if dry {
+            let (ids, unmatched) = parse_playable_ids(state, p_all(params, "songId"), lib);
+            let downloads = state.store.all_downloads();
             let preview = load_preview(state);
-            if let Some(p) = preview.get(&pid) {
+            let existing = if let Some(p) = preview.get(&pid) {
                 Some(preview_to_lib_shape(&pid, p))
             } else {
                 real_playlist(lib, &pid).cloned()
-            }
-        } else {
-            real_playlist(lib, &pid).cloned()
-        };
-        let Some(existing) = existing else {
-            return Err(SubError::new(70, "Playlist not found"));
-        };
-        let old_name = val_str(&existing, "name");
-        let new_name = name_param.clone().unwrap_or_else(|| old_name.clone());
-        let description = val_str(&existing, "description");
-        let public = Library::playlist_is_public(&existing);
-        if dry {
-            let mut preview = load_preview(state);
+            };
+            let Some(existing) = existing else {
+                return Err(SubError::new(70, "Playlist not found"));
+            };
+            let old_name = val_str(&existing, "name");
+            let new_name = name_param.clone().unwrap_or_else(|| old_name.clone());
+            let description = val_str(&existing, "description");
+            let public = Library::playlist_is_public(&existing);
+            let mut preview = preview;
             preview.insert(
                 pid.clone(),
                 json!({"name": new_name, "description": description, "public": public, "tracks": ids, "real": lib.playlists.contains_key(&pid)}),
             );
             save_preview(state, &preview);
-        } else {
-            let real_id: i64 = pid.parse().map_err(|_| SubError::new(70, "Playlist not found"))?;
-            state
-                .ib
-                .playlist_update(real_id, Some(&ids), name_param.as_deref(), None)
-                .await
-                .map_err(|e| SubError::new(0, format!("iBroadcast playlist update failed: {e}")))?;
-            state.library.force(&state.ib).await;
-            state.store.add_mirror_event(
-                "replaced",
-                &new_name,
-                &pid,
-                ids.len() as i64,
-                ids.len() as i64,
-                unmatched as i64,
-                false,
-                &json!(track_detail(lib, &ids)),
-            );
-            crate::folders::after_playlist_saved(state, real_id, &new_name).await;
-        }
-        if dry {
             state.store.add_mirror_event(
                 "would_replace",
                 &new_name,
@@ -785,18 +760,58 @@ async fn create_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
                 &json!(track_detail(lib, &ids)),
             );
             crate::folders::preview_playlist_folder(state, &new_name, &pid).await;
+            let pl_shape = json!({
+                "id": pid, "name": new_name, "description": description,
+                "public_id": if public { json!(1) } else { Value::Null }, "tracks": ids
+            });
+            return Ok(json!({"playlist": lib.playlist_detail_json(&pl_shape, &owner_name(state), &downloads)}));
         }
+        let real_id: i64 = pid.parse().map_err(|_| SubError::new(70, "Playlist not found"))?;
+        let (ids, new_name, description, public, downloads, lib_after) = {
+            let _sync = crate::playlists::SYNC_LOCK.lock().await;
+            state.library.force(&state.ib).await;
+            let lib_now = state.library.snapshot();
+            let _map = state.store.all_sync_map();
+            let existing = real_playlist(&lib_now, &pid).cloned().ok_or_else(|| SubError::new(70, "Playlist not found"))?;
+            let old_name = val_str(&existing, "name");
+            let new_name = name_param.clone().unwrap_or_else(|| old_name.clone());
+            let description = val_str(&existing, "description");
+            let public = Library::playlist_is_public(&existing);
+            let (ids, unmatched) = parse_playable_ids(state, p_all(params, "songId"), &lib_now);
+            state
+                .ib
+                .playlist_update(real_id, Some(&ids), name_param.as_deref(), None)
+                .await
+                .map_err(|e| SubError::new(0, format!("iBroadcast playlist update failed: {e}")))?;
+            state.library.force(&state.ib).await;
+            let lib_after = state.library.snapshot();
+            state.store.add_mirror_event(
+                "replaced",
+                &new_name,
+                &pid,
+                ids.len() as i64,
+                ids.len() as i64,
+                unmatched as i64,
+                false,
+                &json!(track_detail(&lib_after, &ids)),
+            );
+            let downloads = state.store.all_downloads();
+            (ids, new_name, description, public, downloads, lib_after)
+        };
+        crate::folders::after_playlist_saved(state, real_id, &new_name).await;
         let pl_shape = json!({
             "id": pid, "name": new_name, "description": description,
             "public_id": if public { json!(1) } else { Value::Null }, "tracks": ids
         });
-        return Ok(json!({"playlist": lib.playlist_detail_json(&pl_shape, &owner_name(state), &downloads)}));
+        return Ok(json!({"playlist": lib_after.playlist_detail_json(&pl_shape, &owner_name(state), &downloads)}));
     }
 
     let Some(name) = name_param else {
         return Err(SubError::new(10, "Missing parameter: name"));
     };
     if dry {
+        let (ids, unmatched) = parse_playable_ids(state, p_all(params, "songId"), lib);
+        let downloads = state.store.all_downloads();
         let mut preview = load_preview(state);
         let new_id = next_preview_id(&preview);
         preview.insert(
@@ -809,61 +824,65 @@ async fn create_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
         let pl_shape = preview_to_lib_shape(&new_id, &preview[&new_id]);
         return Ok(json!({"playlist": lib.playlist_detail_json(&pl_shape, &owner_name(state), &downloads)}));
     }
-    let created_id = state
-        .ib
-        .playlist_create(&name, &ids, "", false)
-        .await
-        .map_err(|e| SubError::new(0, format!("iBroadcast playlist create failed: {e}")))?;
-    state.library.force(&state.ib).await;
-    let pid = created_id.to_string();
-    state.store.add_mirror_event("created", &name, &pid, ids.len() as i64, ids.len() as i64, unmatched as i64, false, &json!(track_detail(lib, &ids)));
+    let (ids, created_id) = {
+        let _sync = crate::playlists::SYNC_LOCK.lock().await;
+        state.library.force(&state.ib).await;
+        let lib_now = state.library.snapshot();
+        let _map = state.store.all_sync_map();
+        let (ids, unmatched) = parse_playable_ids(state, p_all(params, "songId"), &lib_now);
+        let created_id = state
+            .ib
+            .playlist_create(&name, &ids, "", false)
+            .await
+            .map_err(|e| SubError::new(0, format!("iBroadcast playlist create failed: {e}")))?;
+        state.library.force(&state.ib).await;
+        let lib_after = state.library.snapshot();
+        let pid = created_id.to_string();
+        state.store.add_mirror_event("created", &name, &pid, ids.len() as i64, ids.len() as i64, unmatched as i64, false, &json!(track_detail(&lib_after, &ids)));
+        (ids, created_id)
+    };
     crate::folders::after_playlist_saved(state, created_id, &name).await;
+    let pid = created_id.to_string();
     let lib_after = state.library.snapshot();
     let downloads_after = state.store.all_downloads();
     if let Some(pl) = lib_after.playlists.get(&pid) {
         return Ok(json!({"playlist": lib_after.playlist_detail_json(pl, &owner_name(state), &downloads_after)}));
     }
     let pl_shape = json!({"id": pid, "name": name, "description": "", "public_id": Value::Null, "tracks": ids});
-    Ok(json!({"playlist": lib.playlist_detail_json(&pl_shape, &owner_name(state), &downloads_after)}))
+    Ok(json!({"playlist": lib_after.playlist_detail_json(&pl_shape, &owner_name(state), &downloads_after)}))
 }
 
 async fn update_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, dry: bool) -> Result<Value, SubError> {
     let pid = require_param(params, "playlistId")?;
-    let preview = load_preview(state);
-    let existing: Option<Value> = if dry {
-        preview
-            .get(&pid)
-            .map(|p| preview_to_lib_shape(&pid, p))
-            .or_else(|| real_playlist(lib, &pid).cloned())
-    } else {
-        real_playlist(lib, &pid).cloned()
-    };
-    let Some(existing) = existing else {
-        return Err(SubError::new(70, "Playlist not found"));
-    };
-    let mut current: Vec<i64> = Library::playlist_track_ids(&existing);
-    let removes: Vec<i64> = p_all(params, "songIdToRemove")
-        .iter()
-        .filter_map(|s| canonical_track_id(state, s).parse::<i64>().ok())
-        .collect();
-    current.retain(|id| !removes.contains(id));
-    let (adds, unmatched) = parse_playable_ids(state, p_all(params, "songIdToAdd"), lib);
-    current.extend(adds.iter().copied());
-
     let name_param = p_get(params, "name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let comment_param = p_get(params, "comment").map(|s| s.to_string());
     let public_param = p_get(params, "public").map(|s| s.eq_ignore_ascii_case("true") || s == "1");
-    let new_name = name_param.clone().unwrap_or_else(|| val_str(&existing, "name"));
-    let new_desc = comment_param.clone().unwrap_or_else(|| val_str(&existing, "description"));
-    let new_public = public_param.unwrap_or_else(|| Library::playlist_is_public(&existing));
-    let tracks_changed = !removes.is_empty() || !adds.is_empty();
     let is_preview_id = pid.starts_with("preview-");
     if !dry && is_preview_id {
         return Err(SubError::new(70, "Playlist not found"));
     }
 
     if dry {
-        let mut preview = load_preview(state);
+        let preview = load_preview(state);
+        let existing = preview
+            .get(&pid)
+            .map(|p| preview_to_lib_shape(&pid, p))
+            .or_else(|| real_playlist(lib, &pid).cloned());
+        let Some(existing) = existing else {
+            return Err(SubError::new(70, "Playlist not found"));
+        };
+        let mut current: Vec<i64> = Library::playlist_track_ids(&existing);
+        let removes: Vec<i64> = p_all(params, "songIdToRemove")
+            .iter()
+            .filter_map(|s| canonical_track_id(state, s).parse::<i64>().ok())
+            .collect();
+        current.retain(|id| !removes.contains(id));
+        let (adds, unmatched) = parse_playable_ids(state, p_all(params, "songIdToAdd"), lib);
+        current.extend(adds.iter().copied());
+        let new_name = name_param.clone().unwrap_or_else(|| val_str(&existing, "name"));
+        let new_desc = comment_param.clone().unwrap_or_else(|| val_str(&existing, "description"));
+        let new_public = public_param.unwrap_or_else(|| Library::playlist_is_public(&existing));
+        let mut preview = preview;
         preview.insert(
             pid.clone(),
             json!({
@@ -890,30 +909,49 @@ async fn update_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
     }
 
     let real_id: i64 = pid.parse().map_err(|_| SubError::new(70, "Playlist not found"))?;
-    state
-        .ib
-        .playlist_update(
-            real_id,
-            if tracks_changed { Some(&current) } else { None },
-            name_param.as_deref(),
-            comment_param.as_deref(),
-        )
-        .await
-        .map_err(|e| SubError::new(0, format!("iBroadcast playlist update failed: {e}")))?;
-    if let Some(public) = public_param {
-        let _ = state.ib.playlist_set_public(real_id, public).await;
-    }
-    state.library.force(&state.ib).await;
-    state.store.add_mirror_event(
-        "updated",
-        &new_name,
-        &pid,
-        current.len() as i64,
-        adds.len() as i64,
-        unmatched as i64,
-        false,
-        &json!({"added": track_detail(lib, &adds), "removed_ids": removes}),
-    );
+    let new_name = {
+        let _sync = crate::playlists::SYNC_LOCK.lock().await;
+        state.library.force(&state.ib).await;
+        let lib_now = state.library.snapshot();
+        let _map = state.store.all_sync_map();
+        let existing = real_playlist(&lib_now, &pid).cloned().ok_or_else(|| SubError::new(70, "Playlist not found"))?;
+        let mut current: Vec<i64> = Library::playlist_track_ids(&existing);
+        let removes: Vec<i64> = p_all(params, "songIdToRemove")
+            .iter()
+            .filter_map(|s| canonical_track_id(state, s).parse::<i64>().ok())
+            .collect();
+        current.retain(|id| !removes.contains(id));
+        let (adds, unmatched) = parse_playable_ids(state, p_all(params, "songIdToAdd"), &lib_now);
+        current.extend(adds.iter().copied());
+        let new_name = name_param.clone().unwrap_or_else(|| val_str(&existing, "name"));
+        let tracks_changed = !removes.is_empty() || !adds.is_empty();
+        state
+            .ib
+            .playlist_update(
+                real_id,
+                if tracks_changed { Some(&current) } else { None },
+                name_param.as_deref(),
+                comment_param.as_deref(),
+            )
+            .await
+            .map_err(|e| SubError::new(0, format!("iBroadcast playlist update failed: {e}")))?;
+        if let Some(public) = public_param {
+            let _ = state.ib.playlist_set_public(real_id, public).await;
+        }
+        state.library.force(&state.ib).await;
+        let lib_after = state.library.snapshot();
+        state.store.add_mirror_event(
+            "updated",
+            &new_name,
+            &pid,
+            current.len() as i64,
+            adds.len() as i64,
+            unmatched as i64,
+            false,
+            &json!({"added": track_detail(&lib_after, &adds), "removed_ids": removes}),
+        );
+        new_name
+    };
     crate::folders::after_playlist_saved(state, real_id, &new_name).await;
     Ok(json!({}))
 }
@@ -927,15 +965,13 @@ async fn delete_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
     if lib.playlists.get(&pid).map(Library::playlist_is_folder).unwrap_or(false) {
         return Err(SubError::new(70, "Playlist not found"));
     }
-    let mut preview = load_preview(state);
-    let name = if dry {
-        preview.get(&pid).and_then(|p| p.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
-    } else {
-        None
-    }
-    .or_else(|| real_playlist(lib, &pid).map(|p| val_str(p, "name")))
-    .unwrap_or_default();
     if dry {
+        let mut preview = load_preview(state);
+        let name = preview
+            .get(&pid)
+            .and_then(|p| p.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .or_else(|| real_playlist(lib, &pid).map(|p| val_str(p, "name")))
+            .unwrap_or_default();
         if preview.remove(&pid).is_some() {
             save_preview(state, &preview);
         }
@@ -943,13 +979,23 @@ async fn delete_playlist(state: &Arc<AppState>, lib: &Library, params: &Params, 
         return Ok(json!({}));
     }
     let real_id: i64 = pid.parse().map_err(|_| SubError::new(70, "Playlist not found"))?;
-    state
-        .ib
-        .playlist_delete(real_id)
-        .await
-        .map_err(|e| SubError::new(0, format!("iBroadcast playlist delete failed: {e}")))?;
-    state.library.force(&state.ib).await;
-    state.store.add_mirror_event("deleted", &name, &pid, 0, 0, 0, false, &json!([]));
+    {
+        let _sync = crate::playlists::SYNC_LOCK.lock().await;
+        state.library.force(&state.ib).await;
+        let lib_now = state.library.snapshot();
+        let _map = state.store.all_sync_map();
+        if lib_now.playlists.get(&pid).map(Library::playlist_is_folder).unwrap_or(false) {
+            return Err(SubError::new(70, "Playlist not found"));
+        }
+        let name = real_playlist(&lib_now, &pid).map(|p| val_str(p, "name")).unwrap_or_default();
+        state
+            .ib
+            .playlist_delete(real_id)
+            .await
+            .map_err(|e| SubError::new(0, format!("iBroadcast playlist delete failed: {e}")))?;
+        state.library.force(&state.ib).await;
+        state.store.add_mirror_event("deleted", &name, &pid, 0, 0, 0, false, &json!([]));
+    }
     crate::folders::cleanup_deleted_playlist(state, real_id).await;
     Ok(json!({}))
 }

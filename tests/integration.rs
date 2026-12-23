@@ -158,6 +158,13 @@ struct Fake {
     dwn_likes: Vec<String>,
     dwn_deletes: Vec<String>,
     ib_playlist_update_fails: bool,
+    // Delays and call markers used to hold the playlist lock in a test.
+    trash_delay_ms: u64,
+    trash_started: usize,
+    trash_finished: usize,
+    updateplaylist_delay_ms: u64,
+    updateplaylist_started: usize,
+    updateplaylist_finished: usize,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -430,11 +437,34 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
         data.active_metadata_updates = data.active_metadata_updates.saturating_sub(1);
         return response;
     }
-    let mut data = fake.lock().unwrap();
-    if !data.valid_tokens.contains(&header_token(&headers)) {
-        return Json(json!({"result": false, "authenticated": false})).into_response();
+    let delay = {
+        let mut data = fake.lock().unwrap();
+        if !data.valid_tokens.contains(&header_token(&headers)) {
+            return Json(json!({"result": false, "authenticated": false})).into_response();
+        }
+        data.api_calls.push(mode.clone());
+        match mode.as_str() {
+            "trash" => {
+                data.trash_started += 1;
+                data.trash_delay_ms
+            }
+            "updateplaylist" => {
+                data.updateplaylist_started += 1;
+                data.updateplaylist_delay_ms
+            }
+            _ => 0,
+        }
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let mut data = fake.lock().unwrap();
+        match mode.as_str() {
+            "trash" => data.trash_finished += 1,
+            "updateplaylist" => data.updateplaylist_finished += 1,
+            _ => {}
+        }
     }
-    data.api_calls.push(mode.clone());
+    let mut data = fake.lock().unwrap();
     match mode.as_str() {
         "createplaylist" => {
             data.next_playlist_id += 1;
@@ -10088,4 +10118,705 @@ async fn incomplete_folder_is_never_synced_in_either_direction() {
     let items = lib_status["status"]["items"].as_array().unwrap();
     let inc_items: Vec<&Value> = items.iter().filter(|i| i["status"] == "incomplete").collect();
     assert_eq!(inc_items.len(), 4, "{items:?}");
+}
+
+#[tokio::test]
+async fn playlist_pass_during_replacement_keeps_new_track_id_and_all_songs() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    let map = ctx.state.store.all_sync_map();
+    let (dwn102, dwn103, rel102, rel103) = {
+        let row102 = map.get("102").expect("map 102");
+        let row103 = map.get("103").expect("map 103");
+        assert!(!row102.downtify_id.is_empty());
+        assert!(!row103.downtify_id.is_empty());
+        (
+            row102.downtify_id.clone(),
+            row103.downtify_id.clone(),
+            row102.relpath.clone(),
+            row103.relpath.clone(),
+        )
+    };
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_users = vec!["claire".into()];
+        f.dwn_tracks = vec![
+            dwn_track(&dwn102, &rel102, "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track(&dwn103, &rel103, "Low Only Song", "Low Artist", "Low Album", 1.0),
+        ];
+        f.dwn_playlists = vec![json!({
+            "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+            "manual": true, "can_edit_tracks": true, "liked": false,
+            "track_ids": [dwn102]
+        })];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = {
+        let f = ctx.fake.lock().unwrap();
+        f.playlists
+            .values()
+            .find(|p| !p.folder && p.name == "Road Trip")
+            .map(|p| p.id)
+            .expect("Road Trip playlist")
+    };
+
+    // Change the local audio for 102 and add 103 on the Downtify playlist at
+    // the same time. The replacement moves 102's playlist entry to the new ID.
+    let path102 = ctx.music_dir.join(&rel102);
+    std::fs::write(&path102, make_wav(3, 880.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Road Trip").unwrap();
+        row["track_ids"] = json!([dwn102, dwn103]);
+        f.trash_delay_ms = 400;
+        f.trash_started = 0;
+        f.trash_finished = 0;
+    }
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now: {value}");
+    for _ in 0..100 {
+        if ctx.fake.lock().unwrap().trash_started > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ctx.fake.lock().unwrap().trash_started > 0,
+        "replacement did not reach the trash step"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().trash_finished, 0, "trash delay must hold the playlist lock");
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let playlist_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/playlists/sync", None, &headers).await;
+        (status, value)
+    });
+    let mut st = Value::Null;
+    for _ in 0..200 {
+        let cur = get_status(&ctx, &cookie).await;
+        if cur["sync"]["running"].as_bool() == Some(false)
+            && cur["sync"]["last_run"].is_string()
+            && cur["sync"]["last_run"] != prev_run
+        {
+            st = cur;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "replacement sync: {st}");
+    let (status, playlist_value) = playlist_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "playlist sync during replacement: {playlist_value}");
+    assert!(
+        playlist_value["report"]["errors"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "{playlist_value}"
+    );
+    let (new_id, tracks) = {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.tracks.iter().find(|t| t.id == 102).unwrap().trashed, "old track 102 trashed");
+        let new_id = f
+            .tracks
+            .iter()
+            .find(|t| t.title == "Orig Song" && t.id != 102 && !t.trashed)
+            .map(|t| t.id)
+            .expect("new track");
+        (new_id, f.playlists[&road_id].tracks.clone())
+    };
+    assert_eq!(
+        tracks,
+        vec![new_id, 103],
+        "playlist must keep the new track ID and the other song, with no old ID"
+    );
+    assert!(ctx.state.store.get_sync_map("102").is_none());
+    assert!(ctx.state.store.get_sync_map(&new_id.to_string()).is_some());
+}
+
+#[tokio::test]
+async fn playlist_pass_during_dedupe_keeps_new_track_id_and_all_songs() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let keep_rel = "The Band/First Album/The Band - Server Song.wav";
+    let keep_abs = ctx.music_dir.join(keep_rel);
+    std::fs::write(&keep_abs, make_wav(2, 500.0)).unwrap();
+    let keep_size = std::fs::metadata(&keep_abs).unwrap().len() as i64;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Server Song".into(),
+            artist_id: 1,
+            album_id: 1,
+            track: 1,
+            length: 2,
+            genre: "Rock".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 7,
+            mime: "audio/wav".into(),
+            file: "/128/old/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 1000,
+        });
+        // Existing iBroadcast folder and playlist: playlist sync adopts the
+        // playlist in the owner's folder.
+        f.playlists.insert(490, FPlaylist {
+            id: 490,
+            name: "claire".into(),
+            tracks: vec![501],
+            description: String::new(),
+            public: false,
+            folder: true,
+        });
+        f.playlists.insert(501, FPlaylist {
+            id: 501,
+            name: "Road Trip".into(),
+            tracks: vec![104],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+        f.dwn_users = vec!["claire".into()];
+        let mut keep_track = dwn_track("t_keep", keep_rel, "Server Song", "The Band", "First Album", 2.0);
+        keep_track["size"] = json!(keep_size);
+        f.dwn_tracks = vec![
+            keep_track,
+            dwn_track("t_other", "Seed/101.wav", "Other Song", "Other Artist", "Other Album", 1.0),
+        ];
+        f.dwn_aliases.insert("t_old".to_string(), "t_keep".to_string());
+        f.dwn_playlists = vec![json!({
+            "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+            "manual": true, "can_edit_tracks": true, "liked": false,
+            "track_ids": ["t_keep", "t_other"]
+        })];
+        f.trash_delay_ms = 400;
+        f.trash_started = 0;
+        f.trash_finished = 0;
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song (old).wav");
+    seed_mapping(&ctx, "101", "t_other");
+
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let dedupe_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/library/dedupe", None, &headers).await;
+        (status, value)
+    });
+    for _ in 0..100 {
+        if ctx.fake.lock().unwrap().trash_started > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ctx.fake.lock().unwrap().trash_started > 0,
+        "dedupe replacement did not reach the trash step"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().trash_finished, 0, "trash delay must hold the playlist lock");
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let playlist_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/playlists/sync", None, &headers).await;
+        (status, value)
+    });
+    let (status, dedupe_value) = dedupe_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "dedupe: {dedupe_value}");
+    assert_eq!(dedupe_value["report"]["result"], json!("completed"), "{dedupe_value}");
+    assert_eq!(dedupe_value["report"]["replaced_ibroadcast"], json!(1), "{dedupe_value}");
+    assert_eq!(dedupe_value["report"]["playlist_updates"], json!(1), "{dedupe_value}");
+    let (status, playlist_value) = playlist_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "playlist sync during dedupe: {playlist_value}");
+    assert!(
+        playlist_value["report"]["errors"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "{playlist_value}"
+    );
+    let (new_id, tracks) = {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "old track 104 trashed");
+        let new_id = f
+            .tracks
+            .iter()
+            .find(|t| t.id >= 2000 && t.title == "Server Song" && !t.trashed)
+            .map(|t| t.id)
+            .expect("new kept track");
+        (new_id, f.playlists[&501].tracks.clone())
+    };
+    assert_eq!(
+        tracks,
+        vec![new_id, 101],
+        "playlist must keep the new track ID and the other mapped song"
+    );
+    assert!(ctx.state.store.get_sync_map("104").is_none());
+    assert!(ctx.state.store.get_sync_map(&new_id.to_string()).is_some());
+}
+
+fn dwn_playlist_json(name: &str, owner: &str, track_ids: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "display_name": name,
+        "owner": owner,
+        "manual": true,
+        "can_edit_tracks": true,
+        "liked": false,
+        "track_ids": track_ids
+    })
+}
+
+async fn setup_playlist_concurrency(ctx: &Ctx, cookie: &str) {
+    connect_ib(ctx, cookie).await;
+    connect_downtify(ctx, cookie).await;
+    for (ib, dwn) in [("101", "dwn101"), ("102", "dwn102"), ("103", "dwn103")] {
+        seed_mapping(ctx, ib, dwn);
+    }
+    let mut f = ctx.fake.lock().unwrap();
+    f.dwn_tracks = vec![
+        dwn_track("dwn101", "Seed/101.wav", "Server Song", "The Band", "First Album", 2.0),
+        dwn_track("dwn102", "Seed/102.wav", "Orig Song", "Second Artist", "Second Album", 1.0),
+        dwn_track("dwn103", "Seed/103.wav", "Low Only Song", "Low Artist", "Low Album", 1.0),
+    ];
+    f.dwn_users = vec!["claire".into()];
+}
+
+async fn wait_updateplaylist_started(ctx: &Ctx) {
+    for _ in 0..200 {
+        {
+            let f = ctx.fake.lock().unwrap();
+            if f.updateplaylist_started > 0 && f.updateplaylist_finished == 0 {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("playlist update did not start while holding the playlist lock");
+}
+
+fn playlist_id_by_name(ctx: &Ctx, name: &str) -> i64 {
+    let ids: Vec<i64> = {
+        let f = ctx.fake.lock().unwrap();
+        f.playlists
+            .values()
+            .filter(|p| !p.folder && p.name == name)
+            .map(|p| p.id)
+            .collect()
+    };
+    assert_eq!(ids.len(), 1, "expected one playlist named {name}, found {ids:?}");
+    ids[0]
+}
+
+fn folder_id_by_name(ctx: &Ctx, name: &str) -> i64 {
+    let ids: Vec<i64> = {
+        let f = ctx.fake.lock().unwrap();
+        f.playlists
+            .values()
+            .filter(|p| p.folder && p.name.eq_ignore_ascii_case(name))
+            .map(|p| p.id)
+            .collect()
+    };
+    assert_eq!(ids.len(), 1, "expected one folder named {name}, found {ids:?}");
+    ids[0]
+}
+
+fn spawn_api_post(
+    app: Router,
+    uri: &'static str,
+    cookie: String,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(async move {
+        let headers = vec![("cookie", cookie.as_str())];
+        let (status, value, _) = json_call(&app, "POST", uri, None, &headers).await;
+        (status, value)
+    })
+}
+
+fn spawn_subsonic_post(
+    app: Router,
+    method: &'static str,
+    extra: Vec<(&'static str, String)>,
+    body: String,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(async move {
+        let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let uri = subsonic_uri(method, "admin", "supersecret1", &extra_refs);
+        let (status, bytes, _) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(body),
+            Some("application/x-www-form-urlencoded"),
+            &[],
+        )
+        .await;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    })
+}
+
+fn spawn_subsonic_get(
+    app: Router,
+    method: &'static str,
+    extra: Vec<(&'static str, String)>,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(async move {
+        let extra_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let uri = subsonic_uri(method, "admin", "supersecret1", &extra_refs);
+        let (status, bytes, _) = call(&app, "GET", &uri, None, None, &[]).await;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    })
+}
+
+#[tokio::test]
+async fn subsonic_update_waits_for_playlist_sync_and_keeps_both_changes() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    setup_playlist_concurrency(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101"])];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = playlist_id_by_name(&ctx, "Road Trip");
+    let claire_id = folder_id_by_name(&ctx, "claire");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&road_id].tracks, vec![101]);
+        assert_eq!(f.playlists[&claire_id].tracks, vec![road_id]);
+    }
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101", "dwn102"])];
+        f.updateplaylist_delay_ms = 400;
+        f.updateplaylist_started = 0;
+        f.updateplaylist_finished = 0;
+    }
+    let sync_task = spawn_api_post(ctx.app.clone(), "/api/playlists/sync", cookie.clone());
+    wait_updateplaylist_started(&ctx).await;
+    let mut update_task = spawn_subsonic_post(
+        ctx.app.clone(),
+        "updatePlaylist",
+        vec![("playlistId", road_id.to_string())],
+        "songIdToAdd=103".to_string(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut update_task).await.is_err(),
+        "Subsonic update must wait while playlist sync holds the lock"
+    );
+    let (sync_status, sync_value) = tokio::time::timeout(Duration::from_secs(15), sync_task)
+        .await
+        .expect("playlist sync timed out")
+        .unwrap();
+    assert_eq!(sync_status, StatusCode::OK, "playlist sync: {sync_value}");
+    assert_eq!(sync_value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{sync_value}");
+    let (update_status, update_value) = tokio::time::timeout(Duration::from_secs(15), update_task)
+        .await
+        .expect("Subsonic update timed out")
+        .unwrap();
+    assert_eq!(update_status, StatusCode::OK, "Subsonic update: {update_value}");
+    assert_eq!(sub_body(&update_value)["status"], json!("ok"), "{update_value}");
+
+    let f = ctx.fake.lock().unwrap();
+    assert_eq!(f.playlists[&road_id].tracks, vec![101, 102, 103], "both writers' changes must remain");
+    assert_eq!(f.playlists[&claire_id].tracks, vec![road_id], "folder keeps the playlist");
+}
+
+#[tokio::test]
+async fn subsonic_create_waits_for_playlist_sync_and_both_playlists_remain() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    setup_playlist_concurrency(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101"])];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = playlist_id_by_name(&ctx, "Road Trip");
+    let claire_id = folder_id_by_name(&ctx, "claire");
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101", "dwn102"])];
+        f.updateplaylist_delay_ms = 400;
+        f.updateplaylist_started = 0;
+        f.updateplaylist_finished = 0;
+    }
+    let sync_task = spawn_api_post(ctx.app.clone(), "/api/playlists/sync", cookie.clone());
+    wait_updateplaylist_started(&ctx).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // Added after the running playlist pass fetched its list, so only the
+        // Subsonic create makes this playlist.
+        f.dwn_playlists.push(dwn_playlist_json("Claire Mix", "claire", &["dwn102", "dwn103"]));
+    }
+    let mut create_task = spawn_subsonic_post(
+        ctx.app.clone(),
+        "createPlaylist",
+        vec![("name", "Claire Mix".to_string())],
+        "songId=102&songId=103".to_string(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut create_task).await.is_err(),
+        "Subsonic create must wait while playlist sync holds the lock"
+    );
+    let (sync_status, sync_value) = tokio::time::timeout(Duration::from_secs(15), sync_task)
+        .await
+        .expect("playlist sync timed out")
+        .unwrap();
+    assert_eq!(sync_status, StatusCode::OK, "playlist sync: {sync_value}");
+    assert_eq!(sync_value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{sync_value}");
+    let (create_status, create_value) = tokio::time::timeout(Duration::from_secs(15), create_task)
+        .await
+        .expect("Subsonic create timed out")
+        .unwrap();
+    assert_eq!(create_status, StatusCode::OK, "Subsonic create: {create_value}");
+    assert_eq!(sub_body(&create_value)["status"], json!("ok"), "{create_value}");
+
+    let mix_id = playlist_id_by_name(&ctx, "Claire Mix");
+    let f = ctx.fake.lock().unwrap();
+    assert_eq!(f.playlists[&road_id].tracks, vec![101, 102], "running sync keeps its changes");
+    assert_eq!(f.playlists[&mix_id].tracks, vec![102, 103], "created playlist keeps its songs");
+    let mut folder_tracks = f.playlists[&claire_id].tracks.clone();
+    folder_tracks.sort();
+    let mut expected = vec![road_id, mix_id];
+    expected.sort();
+    assert_eq!(folder_tracks, expected, "both playlists are filed in claire's folder");
+}
+
+#[tokio::test]
+async fn subsonic_delete_waits_for_playlist_sync_and_cleans_folder() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    setup_playlist_concurrency(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![
+            dwn_playlist_json("Road Trip", "claire", &["dwn101"]),
+            dwn_playlist_json("Old Mix", "claire", &["dwn102"]),
+        ];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(2), "{value}");
+    let road_id = playlist_id_by_name(&ctx, "Road Trip");
+    let old_id = playlist_id_by_name(&ctx, "Old Mix");
+    let claire_id = folder_id_by_name(&ctx, "claire");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.playlists[&claire_id].tracks.contains(&road_id));
+        assert!(f.playlists[&claire_id].tracks.contains(&old_id));
+    }
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101", "dwn103"])];
+        f.updateplaylist_delay_ms = 400;
+        f.updateplaylist_started = 0;
+        f.updateplaylist_finished = 0;
+    }
+    let sync_task = spawn_api_post(ctx.app.clone(), "/api/playlists/sync", cookie.clone());
+    wait_updateplaylist_started(&ctx).await;
+    let mut delete_task = spawn_subsonic_get(
+        ctx.app.clone(),
+        "deletePlaylist",
+        vec![("id", old_id.to_string())],
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut delete_task).await.is_err(),
+        "Subsonic delete must wait while playlist sync holds the lock"
+    );
+    let (sync_status, sync_value) = tokio::time::timeout(Duration::from_secs(15), sync_task)
+        .await
+        .expect("playlist sync timed out")
+        .unwrap();
+    assert_eq!(sync_status, StatusCode::OK, "playlist sync: {sync_value}");
+    assert_eq!(sync_value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{sync_value}");
+    let (delete_status, delete_value) = tokio::time::timeout(Duration::from_secs(15), delete_task)
+        .await
+        .expect("Subsonic delete timed out")
+        .unwrap();
+    assert_eq!(delete_status, StatusCode::OK, "Subsonic delete: {delete_value}");
+    assert_eq!(sub_body(&delete_value)["status"], json!("ok"), "{delete_value}");
+
+    let f = ctx.fake.lock().unwrap();
+    assert!(!f.playlists.contains_key(&old_id), "deleted playlist is gone");
+    assert_eq!(f.playlists[&road_id].tracks, vec![101, 103], "running sync keeps its changes");
+    assert_eq!(f.playlists[&claire_id].tracks, vec![road_id], "folder no longer lists the deleted playlist");
+}
+
+#[tokio::test]
+async fn folder_sync_waits_for_playlist_update_and_files_correct_folders() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    setup_playlist_concurrency(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101"])];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = playlist_id_by_name(&ctx, "Road Trip");
+    let claire_id = folder_id_by_name(&ctx, "claire");
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_users = vec!["claire".into(), "marco".into(), "dana".into()];
+        f.dwn_usernames_enabled = true;
+        f.dwn_playlists = vec![
+            dwn_playlist_json("Road Trip", "claire", &["dwn101"]),
+            dwn_playlist_json("Chill", "marco", &["dwn102"]),
+        ];
+        f.playlists.insert(520, FPlaylist {
+            id: 520,
+            name: "Chill".into(),
+            tracks: vec![102],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+        f.updateplaylist_delay_ms = 400;
+        f.updateplaylist_started = 0;
+        f.updateplaylist_finished = 0;
+    }
+    let update_task = spawn_subsonic_post(
+        ctx.app.clone(),
+        "updatePlaylist",
+        vec![("playlistId", road_id.to_string())],
+        "songIdToAdd=103".to_string(),
+    );
+    wait_updateplaylist_started(&ctx).await;
+    let mut folder_task = spawn_api_post(ctx.app.clone(), "/api/mirror/folders", cookie.clone());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut folder_task).await.is_err(),
+        "folder sync must wait while the playlist update holds the lock"
+    );
+    let (update_status, update_value) = tokio::time::timeout(Duration::from_secs(15), update_task)
+        .await
+        .expect("Subsonic update timed out")
+        .unwrap();
+    assert_eq!(update_status, StatusCode::OK, "Subsonic update: {update_value}");
+    assert_eq!(sub_body(&update_value)["status"], json!("ok"), "{update_value}");
+    let (folder_status, folder_value) = tokio::time::timeout(Duration::from_secs(15), folder_task)
+        .await
+        .expect("folder sync timed out")
+        .unwrap();
+    assert_eq!(folder_status, StatusCode::OK, "folder sync: {folder_value}");
+    assert_eq!(folder_value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{folder_value}");
+    assert_eq!(folder_value["report"]["folders_created"], json!(2), "{folder_value}");
+    assert_eq!(folder_value["report"]["playlists_filed"], json!(1), "{folder_value}");
+
+    let marco_id = folder_id_by_name(&ctx, "marco");
+    let dana_id = folder_id_by_name(&ctx, "dana");
+    let f = ctx.fake.lock().unwrap();
+    assert_eq!(f.playlists[&road_id].tracks, vec![101, 103], "playlist update is kept");
+    assert_eq!(f.playlists[&520].tracks, vec![102], "unpaired playlist keeps its songs");
+    assert_eq!(f.playlists[&claire_id].tracks, vec![road_id], "claire's folder keeps only Road Trip");
+    assert_eq!(f.playlists[&marco_id].tracks, vec![520], "Chill is filed in marco's folder");
+    assert!(f.playlists[&dana_id].folder && f.playlists[&dana_id].tracks.is_empty(), "dana's folder is empty");
+}
+
+#[tokio::test]
+async fn multiple_subsonic_writers_keep_all_playlist_changes() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    setup_playlist_concurrency(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101"])];
+        f.playlists.insert(600, FPlaylist {
+            id: 600,
+            name: "Mix".into(),
+            tracks: vec![102],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = playlist_id_by_name(&ctx, "Road Trip");
+    let claire_id = folder_id_by_name(&ctx, "claire");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.playlists[&road_id].tracks, vec![101]);
+        assert_eq!(f.playlists[&600].tracks, vec![102]);
+        assert_eq!(f.playlists[&claire_id].tracks, vec![road_id]);
+    }
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![dwn_playlist_json("Road Trip", "claire", &["dwn101", "dwn102"])];
+        f.updateplaylist_delay_ms = 250;
+        f.updateplaylist_started = 0;
+        f.updateplaylist_finished = 0;
+    }
+    let sync_task = spawn_api_post(ctx.app.clone(), "/api/playlists/sync", cookie.clone());
+    wait_updateplaylist_started(&ctx).await;
+    let update_103 = spawn_subsonic_post(
+        ctx.app.clone(),
+        "updatePlaylist",
+        vec![("playlistId", "600".to_string())],
+        "songIdToAdd=103".to_string(),
+    );
+    let update_101 = spawn_subsonic_post(
+        ctx.app.clone(),
+        "updatePlaylist",
+        vec![("playlistId", "600".to_string())],
+        "songIdToAdd=101".to_string(),
+    );
+    let create_task = spawn_subsonic_post(
+        ctx.app.clone(),
+        "createPlaylist",
+        vec![("name", "Mix 2".to_string())],
+        "songId=102&songId=103".to_string(),
+    );
+    let (sync_status, sync_value) = tokio::time::timeout(Duration::from_secs(15), sync_task)
+        .await
+        .expect("playlist sync timed out")
+        .unwrap();
+    assert_eq!(sync_status, StatusCode::OK, "playlist sync: {sync_value}");
+    assert_eq!(sync_value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{sync_value}");
+    for (name, result) in [
+        ("update add 103", update_103),
+        ("update add 101", update_101),
+        ("create Mix 2", create_task),
+    ] {
+        let (status, value) = tokio::time::timeout(Duration::from_secs(15), result)
+            .await
+            .unwrap_or_else(|_| panic!("{name} timed out"))
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{name}: {value}");
+        assert_eq!(sub_body(&value)["status"], json!("ok"), "{name}: {value}");
+    }
+
+    let mix2_id = playlist_id_by_name(&ctx, "Mix 2");
+    let f = ctx.fake.lock().unwrap();
+    assert_eq!(f.playlists[&road_id].tracks, vec![101, 102], "running sync is not overwritten");
+    let mut mix_tracks = f.playlists[&600].tracks.clone();
+    mix_tracks.sort();
+    assert_eq!(mix_tracks, vec![101, 102, 103], "both adds to Mix remain, with no repeat");
+    assert_eq!(f.playlists[&mix2_id].tracks, vec![102, 103], "created Mix 2 keeps its songs");
+    assert_eq!(f.playlists[&claire_id].tracks, vec![road_id], "folder still holds only Road Trip");
 }

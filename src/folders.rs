@@ -24,7 +24,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Serializes folder writes so a Subsonic playlist write, the sync job and the
-/// Sync playlist folders button cannot create the same folder twice.
+/// Sync playlist folders button cannot create the same folder twice. Lock
+/// order: `playlists::SYNC_LOCK`, then this lock, then
+/// `AppState::sync_map_lock`. Callers that already hold `SYNC_LOCK` (the
+/// playlist pass and folder helpers it calls) must not take it again.
 static FOLDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub const K_DIRECTORY: &str = "downtify_playlist_directory";
@@ -162,6 +165,7 @@ pub async fn refresh_cache_quietly(state: &AppState) {
 /// filed (folders for all users are still checked). In dry-run mode nothing
 /// is written to iBroadcast; the events use `would_folder`.
 pub async fn sync_folders(state: &AppState, dry: bool, only: Option<(i64, String)>) -> FolderReport {
+    let _sync = crate::playlists::SYNC_LOCK.lock().await;
     let _guard = FOLDER_LOCK.lock().await;
     let dry = dry || crate::sync::dry_run_enabled(state);
     let mut report = FolderReport { dry_run: dry, ..Default::default() };
@@ -510,7 +514,8 @@ pub fn managed_folders(state: &AppState, lib: &Library) -> HashMap<i64, String> 
 
 /// Find or create the iBroadcast playlist folder for a Downtify user. An
 /// existing folder with the same name is reused and recorded as managed.
-/// Real writes only: preview What-if before calling this.
+/// Real writes only: preview What-if before calling this. The caller must
+/// hold `playlists::SYNC_LOCK`.
 pub async fn ensure_user_folder(state: &AppState, user: &str) -> Result<i64> {
     let _guard = FOLDER_LOCK.lock().await;
     let user = user.trim();
@@ -560,8 +565,9 @@ async fn empty_or_update_folder(
 }
 
 /// Remove a playlist from every managed folder except its target folder.
-/// Holds the folder lock so it cannot race with folder sync. Returns the
-/// names of the folders it was removed from.
+/// Holds the folder lock so it cannot race with folder sync. The caller must
+/// hold `playlists::SYNC_LOCK`. Returns the names of the folders it was
+/// removed from.
 pub async fn remove_from_other_managed_folders(
     state: &AppState,
     playlist_id: i64,
@@ -597,7 +603,8 @@ pub async fn remove_from_other_managed_folders(
 }
 
 /// Add a playlist to an iBroadcast folder if it is not already filed there.
-/// Returns true when a write was made.
+/// The caller must hold `playlists::SYNC_LOCK`. Returns true when a write was
+/// made.
 pub async fn file_in_folder(state: &AppState, folder_id: i64, playlist_id: i64) -> Result<bool> {
     let _guard = FOLDER_LOCK.lock().await;
     let lib = state.current_library().await;
@@ -663,6 +670,7 @@ pub async fn preview_playlist_folder(state: &AppState, playlist_name: &str, play
 /// iBroadcast removes a deleted playlist from the library, but a folder can
 /// keep its old child ID. Remove that stale ID from every folder.
 pub async fn cleanup_deleted_playlist(state: &AppState, playlist_id: i64) {
+    let _sync = crate::playlists::SYNC_LOCK.lock().await;
     let _guard = FOLDER_LOCK.lock().await;
     if crate::sync::dry_run_enabled(state) {
         return;
