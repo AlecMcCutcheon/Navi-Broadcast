@@ -3251,6 +3251,78 @@ async fn downloaded_file_with_wrong_extension_is_renamed_on_next_sync() {
 }
 
 #[tokio::test]
+async fn downloaded_file_with_old_track_id_name_is_renamed_on_next_sync() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    let clean_rel = "Low Artist/Low Album/Low Artist - Low Only Song.wav";
+    let old_rel = "Low Artist/Low Album/Low Artist - Low Only Song [103].wav";
+    let clean_abs = ctx.music_dir.join(clean_rel);
+    let old_abs = ctx.music_dir.join(old_rel);
+    assert!(clean_abs.is_file());
+    // Simulate a file downloaded by older code: the collision suffix put the
+    // iBroadcast track ID into the file name and the old local title tag, and
+    // Downtify listed it that way.
+    std::fs::rename(&clean_abs, &old_abs).unwrap();
+    edit_tags(&old_abs, |tag| tag.set_title("Low Only Song [103]".to_string()));
+    let mut row = ctx.state.store.get_sync_map("103").unwrap();
+    row.relpath = old_rel.to_string();
+    row.downtify_id = "t_old_id".to_string();
+    ctx.state.store.set_sync_map(&row).unwrap();
+    let dl = ctx.state.store.all_downloads().get("103").unwrap().clone();
+    ctx.state.store.set_download("103", old_rel, dl.size, dl.mtime, &dl.quality).unwrap();
+    let refresh_before;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks.retain(|t| t["file"] != json!(clean_rel));
+        f.dwn_tracks.push(dwn_track("t_old_id", old_rel, "Low Only Song", "Low Artist", "Low Album", 1.0));
+        refresh_before = f.dwn_events.iter().filter(|e| *e == "refresh").count();
+    }
+    let calls_before = ctx.fake.lock().unwrap().stream_calls.len();
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "must not download again: {st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(0), "must not upload again: {st}");
+    assert!(clean_abs.is_file(), "file was renamed to the clean name");
+    assert!(!old_abs.exists(), "old name with the track ID is gone");
+    let row = ctx.state.store.get_sync_map("103").unwrap();
+    assert_eq!(row.relpath, clean_rel);
+    assert_eq!(row.local_meta.title, "Low Only Song");
+    assert_ne!(row.downtify_id, "t_old_id", "map row uses the rescan track ID");
+    assert!(!row.downtify_id.is_empty());
+    let dl = ctx.state.store.all_downloads().get("103").cloned().unwrap();
+    assert_eq!(dl.relpath, clean_rel);
+    let tagged = lofty::read_from_path(&clean_abs).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("clean title tag");
+    assert_eq!(tag.title().as_deref(), Some("Low Only Song"));
+    assert_eq!(
+        ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 103).unwrap().title,
+        "Low Only Song",
+        "iBroadcast title was not changed"
+    );
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.stream_calls.len(), calls_before, "no extra stream request");
+        let rescans = f.dwn_events.iter().filter(|e| *e == "refresh").count();
+        assert!(rescans > refresh_before, "Downtify was rescanned after the rename");
+        assert!(
+            f.dwn_tracks.iter().any(|t| t["file"] == json!(clean_rel) && t["id"] == json!(row.downtify_id)),
+            "the new Downtify track is linked to the renamed file"
+        );
+    }
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("Removed the track ID from the downloaded file name"), "{logs}");
+    assert!(logs.contains("Removed track IDs from 1 downloaded file name(s)"), "{logs}");
+    assert!(logs.contains("Removed the track ID from the local title tag"), "{logs}");
+    assert!(logs.contains("Removed track IDs from 1 local title tag(s)"), "{logs}");
+}
+
+#[tokio::test]
 async fn failed_download_cover_fetch_is_repaired_on_next_sync() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());

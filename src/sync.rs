@@ -581,7 +581,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     );
     if !dry {
         if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib, None).await {
-            state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
+            state.sync.log(format!("Could not repair downloaded file names or extensions: {err}"));
         }
     }
     if state.sync.stop_requested() {
@@ -1622,7 +1622,7 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
     }
     link_pass(state, &lib, &dwn_snapshot, true, true).await;
     if let Err(err) = repair_extensions_and_refresh(state, &mut dwn_snapshot, &lib, None).await {
-        state.sync.log(format!("Could not repair downloaded file extensions: {err}"));
+        state.sync.log(format!("Could not repair downloaded file names or extensions: {err}"));
     }
     let plan = compute_plan_traced(state, &lib).await;
     if state.sync.stop_requested() {
@@ -2251,17 +2251,15 @@ fn cleanup_part_files(music_dir: &Path) -> usize {
     removed
 }
 
-/// Older downloads took the file name from iBroadcast's MIME type. Some songs
-/// are FLAC audio marked "audio/mpeg", so they were saved as ".mp3". Downtify
-/// and other scanners then ignore their tags and cover. Rename downloaded
-/// files whose extension does not match the real audio format.
-/// Wrong-extension files to repair. With `missing_cover_ids` none, only files
-/// Navi-Broadcast downloaded are repaired. With a set of Downtify track IDs,
-/// only linked rows for those tracks are repaired (the cover repair job).
-async fn repair_downloaded_extensions(
+/// Older downloads took the file name from iBroadcast's MIME type, so some FLAC
+/// files were saved as ".mp3" and scanners ignored their tags and cover. Older
+/// code also added a `[iBroadcastID]` suffix to file names to avoid overwriting
+/// a file with the same name. Rename a downloaded file once to fix both, and
+/// remove that old ID from a local title tag when it is present.
+async fn repair_downloaded_file_names(
     state: &Arc<AppState>,
     missing_cover_ids: Option<&HashSet<String>>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<(Vec<(String, String)>, usize, usize, usize)> {
     let incomplete_downtify: HashSet<String> = crate::downtify::stored_snapshot(state)
         .map(|s| {
             s.tracks
@@ -2283,26 +2281,39 @@ async fn repair_downloaded_extensions(
             .collect();
         track_ids.sort();
         for track_id in track_ids {
-            targets.push((track_id, None));
+            targets.push((track_id.clone(), downloads.get(&track_id).cloned()));
         }
     } else {
-        let mut track_ids: Vec<String> = downloads.keys().cloned().collect();
+        let mut track_ids: Vec<String> = map.keys().cloned().collect();
         track_ids.sort();
         for track_id in track_ids {
-            let Some(dl) = downloads.get(&track_id) else { continue };
-            // Files Navi-Broadcast did not download are left where the user put them.
-            if dl.quality == "existing" || dl.quality == "downtify" {
-                continue;
-            }
-            targets.push((track_id, Some(dl.clone())));
+            targets.push((track_id.clone(), downloads.get(&track_id).cloned()));
         }
     }
     let mut renamed: Vec<(String, String)> = Vec::new();
+    let mut id_fixed = 0usize;
+    let mut title_fixed = 0usize;
+    let mut ext_fixed = 0usize;
     for (track_id, dl) in targets {
         // Cover repair runs with What-if off, but the user can turn it on mid-run.
         if missing_cover_ids.is_some() && dry_run_enabled(state) {
             break;
         }
+        let downloaded = dl
+            .as_ref()
+            .map(|d| d.quality != "existing" && d.quality != "downtify")
+            .unwrap_or(false);
+        let known_elsewhere: HashSet<String> = map
+            .iter()
+            .filter(|(id, _)| id.as_str() != track_id.as_str())
+            .map(|(_, row)| crate::downtify::normalize_rel(&row.relpath))
+            .chain(
+                downloads
+                    .iter()
+                    .filter(|(id, _)| id.as_str() != track_id.as_str())
+                    .map(|(_, dl)| crate::downtify::normalize_rel(&dl.relpath)),
+            )
+            .collect();
         let Some(row) = map.get_mut(&track_id) else { continue };
         if crate::downtify::is_incomplete_path(&row.relpath) {
             continue;
@@ -2313,77 +2324,193 @@ async fn repair_downloaded_extensions(
         if lib_now.track(&track_id).map(ib_track_is_incomplete).unwrap_or(false) {
             continue;
         }
-        let ext = Path::new(&row.relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
-        if missing_cover_ids.is_none() && !row.props.format.is_empty() && extension_matches_format(&row.props.format, ext) {
+        let old_rel = row.relpath.clone();
+        let id_clean = if missing_cover_ids.is_none() {
+            strip_track_id_from_filename(&old_rel, &track_id)
+        } else {
+            None
+        };
+        let title_has_id = missing_cover_ids.is_none()
+            && strip_track_id_from_title(&row.local_meta.title, &track_id).is_some();
+        let old_ext = Path::new(&old_rel).extension().and_then(|e| e.to_str()).unwrap_or("");
+        let known_ext_ok = !row.props.format.is_empty() && extension_matches_format(&row.props.format, old_ext);
+        if missing_cover_ids.is_none() && id_clean.is_none() && !title_has_id && !downloaded {
             continue;
         }
-        let old_abs = state.cfg.music_dir.join(&row.relpath);
+        if missing_cover_ids.is_none() && id_clean.is_none() && !title_has_id && known_ext_ok {
+            continue;
+        }
+        let old_abs = state.cfg.music_dir.join(&old_rel);
         if !old_abs.is_file() {
             continue;
         }
-        let check = old_abs.clone();
-        let actual = tokio::task::spawn_blocking(move || {
-            read_tagged(&check).map(|tagged| format!("{:?}", tagged.file_type()))
-        })
-        .await
-        .unwrap_or(None);
-        let Some(format) = actual else { continue };
-        if extension_matches_format(&format, ext) {
+        let mut new_rel = id_clean.clone().unwrap_or_else(|| old_rel.clone());
+        let mut ext_changed = false;
+        if missing_cover_ids.is_some() || (downloaded && !known_ext_ok) {
+            let check = old_abs.clone();
+            let actual = tokio::task::spawn_blocking(move || {
+                read_tagged(&check).map(|tagged| format!("{:?}", tagged.file_type()))
+            })
+            .await
+            .unwrap_or(None);
+            if let Some(format) = actual {
+                if !extension_matches_format(&format, old_ext) {
+                    if let Some(want) = canonical_extension_for_format(&format) {
+                        let wanted = relpath_with_extension(&new_rel, want);
+                        if wanted != new_rel {
+                            new_rel = wanted;
+                            ext_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let path_changed = new_rel != old_rel;
+        if path_changed {
+            let wanted = new_rel.clone();
+            new_rel = allocate_target(&wanted, |candidate| {
+                known_elsewhere.contains(&crate::downtify::normalize_rel(candidate))
+                    || state.cfg.music_dir.join(candidate).exists()
+            });
+            if new_rel == old_rel || state.cfg.music_dir.join(&new_rel).exists() {
+                continue;
+            }
+        }
+        let new_abs = state.cfg.music_dir.join(&new_rel);
+        if path_changed {
+            if let Some(parent) = new_abs.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            if let Err(err) = tokio::fs::rename(&old_abs, &new_abs).await {
+                state.sync.log(format!("Could not rename downloaded file {old_rel}: {err}"));
+                continue;
+            }
+        }
+        let mut snapshot: Option<LocalSnapshot> = None;
+        let mut title_cleaned = false;
+        let need_title_check = missing_cover_ids.is_none()
+            && (id_clean.is_some() || title_has_id);
+        if need_title_check {
+            let check_abs = new_abs.clone();
+            let check_rel = new_rel.clone();
+            let mut after = tokio::task::spawn_blocking(move || local_snapshot(&check_abs, &check_rel))
+                .await
+                .unwrap_or(None);
+            if let Some(mut snap) = after.take() {
+                if let Some(clean_title) = strip_track_id_from_title(&snap.meta.title, &track_id) {
+                    let tags = DownloadTags {
+                        title: clean_title,
+                        artist: snap.meta.artist.clone(),
+                        album: snap.meta.album.clone(),
+                        album_artist: snap.meta.album_artist.clone(),
+                        genre: snap.meta.genre.clone(),
+                        year: snap.meta.year.max(0) as u32,
+                        track: snap.meta.track.max(0) as u32,
+                        isrc: snap.meta.isrc.clone(),
+                        cover: None,
+                    };
+                    let write_abs = new_abs.clone();
+                    match tokio::task::spawn_blocking(move || write_download_tags(&write_abs, &tags)).await {
+                        Ok(Ok(())) => {
+                            let reread_abs = new_abs.clone();
+                            let reread_rel = new_rel.clone();
+                            if let Some(fresh) = tokio::task::spawn_blocking(move || local_snapshot(&reread_abs, &reread_rel))
+                                .await
+                                .unwrap_or(None)
+                            {
+                                snap = fresh;
+                            }
+                            title_cleaned = true;
+                        }
+                        Ok(Err(err)) => state.sync.log(format!(
+                            "Could not remove the track ID from the title tag of {new_rel}: {err}"
+                        )),
+                        Err(err) => state.sync.log(format!(
+                            "Could not remove the track ID from the title tag of {new_rel}: {err}"
+                        )),
+                    }
+                }
+                snapshot = Some(snap);
+            }
+        }
+        let old_size = dl.as_ref().map(|d| d.size).unwrap_or(row.file_size);
+        let old_mtime = dl.as_ref().map(|d| d.mtime).unwrap_or(row.file_mtime);
+        let meta = std::fs::metadata(&new_abs).ok();
+        let mut size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(old_size);
+        let mut mtime = meta.as_ref().map(mtime_of).unwrap_or(old_mtime);
+        let mut ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
+        row.relpath = new_rel.clone();
+        if let Some(snap) = snapshot {
+            row.audio_md5 = snap.md5.clone();
+            row.props = snap.props.clone();
+            row.local_meta = snap.meta.clone();
+            size = snap.size;
+            mtime = snap.mtime;
+            ctime = snap.ctime;
+        }
+        row.file_size = size;
+        row.file_mtime = mtime;
+        row.file_ctime = ctime;
+        row.updated_at = now_iso();
+        if let Err(err) = state.store.set_sync_map(row) {
+            // Keep the file and the saved map in step if the database write fails.
+            if path_changed {
+                let _ = tokio::fs::rename(&new_abs, &old_abs).await;
+            }
+            state.sync.log(format!(
+                "Could not save the map after renaming {old_rel}; the old name was kept: {err}"
+            ));
             continue;
         }
-        let Some(want) = canonical_extension_for_format(&format) else { continue };
-        let old_rel = row.relpath.clone();
-        let new_rel = free_download_relpath(state, &relpath_with_extension(&old_rel, want), &track_id);
-        let new_abs = state.cfg.music_dir.join(&new_rel);
-        if let Some(parent) = new_abs.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+        if let Some(dl) = &dl {
+            let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
         }
-        match tokio::fs::rename(&old_abs, &new_abs).await {
-            Ok(()) => {
-                let meta = std::fs::metadata(&new_abs).ok();
-                let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or_else(|| dl.as_ref().map(|d| d.size).unwrap_or(row.file_size));
-                let mtime = meta.as_ref().map(mtime_of).unwrap_or_else(|| dl.as_ref().map(|d| d.mtime).unwrap_or(row.file_mtime));
-                let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
-                row.relpath = new_rel.clone();
-                row.file_size = size;
-                row.file_mtime = mtime;
-                row.file_ctime = ctime;
-                row.updated_at = now_iso();
-                if let Err(err) = state.store.set_sync_map(row) {
-                    // Keep the file and the saved map in step if the database write fails.
-                    let _ = tokio::fs::rename(&new_abs, &old_abs).await;
-                    state.sync.log(format!(
-                        "Could not save the map after renaming {old_rel}; the old name was kept: {err}"
-                    ));
-                    continue;
-                }
-                if let Some(dl) = &dl {
-                    let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
-                }
-                state.sync.log(format!(
-                    "Renamed downloaded file to match its audio format: {old_rel} -> {new_rel}"
-                ));
-                renamed.push((old_rel, new_rel));
-            }
-            Err(err) => state.sync.log(format!("Could not rename downloaded file {old_rel}: {err}")),
+        if path_changed && ext_changed {
+            state.sync.log(format!(
+                "Renamed downloaded file to match its audio format: {old_rel} -> {new_rel}"
+            ));
+            ext_fixed += 1;
+        }
+        if path_changed && id_clean.is_some() {
+            state.sync.log(format!(
+                "Removed the track ID from the downloaded file name: {old_rel} -> {new_rel}"
+            ));
+            id_fixed += 1;
+        }
+        if title_cleaned {
+            state.sync.log(format!("Removed the track ID from the local title tag: {new_rel}"));
+            title_fixed += 1;
+        }
+        if path_changed {
+            renamed.push((old_rel, new_rel));
         }
     }
-    Ok(renamed)
+    Ok((renamed, id_fixed, title_fixed, ext_fixed))
 }
 
-/// Repair wrong download extensions, ask Downtify to rescan until the renamed
-/// files are listed, then relink the map to the new path or Downtify track ID.
+/// Repair wrong download extensions and old track-ID names, ask Downtify to
+/// rescan until the renamed files are listed, then relink the map to the new
+/// path or Downtify track ID.
 async fn repair_extensions_and_refresh(
     state: &Arc<AppState>,
     dwn_snapshot: &mut DwnSnapshot,
     lib: &Arc<Library>,
     missing_cover_ids: Option<&HashSet<String>>,
 ) -> Result<usize> {
-    let renamed = repair_downloaded_extensions(state, missing_cover_ids).await?;
+    let (renamed, id_fixed, title_fixed, ext_fixed) =
+        repair_downloaded_file_names(state, missing_cover_ids).await?;
+    if ext_fixed > 0 {
+        state.sync.log(format!("Fixed extensions on {ext_fixed} downloaded file(s)"));
+    }
+    if id_fixed > 0 {
+        state.sync.log(format!("Removed track IDs from {id_fixed} downloaded file name(s)"));
+    }
+    if title_fixed > 0 {
+        state.sync.log(format!("Removed track IDs from {title_fixed} local title tag(s)"));
+    }
     if renamed.is_empty() {
         return Ok(0);
     }
-    state.sync.log(format!("Fixed extensions on {} downloaded file(s)", renamed.len()));
     let attempts = settings::downtify_confirm_attempts(state);
     let delay_ms = settings::downtify_confirm_delay_ms(state);
     let mut complete = false;
@@ -2443,23 +2570,67 @@ async fn repair_extensions_and_refresh(
     Ok(renamed.len())
 }
 
-fn unique_target(target: &str, track_id: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(target) {
-        return target.to_string();
-    }
+fn numbered_copy_target(target: &str, copy: usize) -> String {
     let path = Path::new(target);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
     let parent = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
     let name = if ext.is_empty() {
-        format!("{} [{}]", stem, track_id)
+        format!("{} ({})", stem, copy)
     } else {
-        format!("{} [{}].{}", stem, track_id, ext)
+        format!("{} ({}).{}", stem, copy, ext)
     };
     if parent.is_empty() {
         name
     } else {
         format!("{}/{}", parent, name)
+    }
+}
+
+/// Pick a free file path without putting an internal track ID in the name.
+fn allocate_target(target: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(target) {
+        return target.to_string();
+    }
+    for copy in 2..=9999 {
+        let candidate = numbered_copy_target(target, copy);
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    target.to_string()
+}
+
+fn unique_target(target: &str, taken: &HashSet<String>) -> String {
+    allocate_target(target, |candidate| taken.contains(candidate))
+}
+
+/// Remove an exact trailing `[iBroadcastID]` from a downloaded file name.
+fn strip_track_id_from_filename(relpath: &str, track_id: &str) -> Option<String> {
+    let path = Path::new(relpath);
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    let before = strip_track_id_from_title(stem, track_id)?;
+    let name = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{before}.{ext}"),
+        _ => before,
+    };
+    let parent = path.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    Some(if parent.is_empty() { name } else { format!("{}/{}", parent, name) })
+}
+
+/// Remove an exact trailing `[iBroadcastID]` from a title string.
+fn strip_track_id_from_title(title: &str, track_id: &str) -> Option<String> {
+    let trimmed = title.trim_end();
+    let close = trimmed.strip_suffix(']')?;
+    let open = close.rfind('[')?;
+    if &close[open + 1..] != track_id {
+        return None;
+    }
+    let before = trimmed[..open].trim_end();
+    if before.is_empty() {
+        None
+    } else {
+        Some(before.to_string())
     }
 }
 
@@ -2701,7 +2872,7 @@ fn plan_from(
                 continue;
             }
         }
-        let target = unique_target(&predicted, &track_id, &taken);
+        let target = unique_target(&predicted, &taken);
         taken.insert(target.clone());
         plan.to_download += 1;
         plan.items.push(PlanItem {
@@ -2834,21 +3005,8 @@ fn file_extension_mismatch(path: &Path, relpath: &str) -> bool {
 }
 
 /// Avoid overwriting another song when the correct extension makes a new path.
-fn free_download_relpath(state: &AppState, relpath: &str, track_id: &str) -> String {
-    if !state.cfg.music_dir.join(relpath).exists() {
-        return relpath.to_string();
-    }
-    let mut taken: HashSet<String> = HashSet::new();
-    taken.insert(relpath.to_string());
-    for n in 1..=1000 {
-        let suffix = if n == 1 { track_id.to_string() } else { format!("{track_id}-{n}") };
-        let candidate = unique_target(relpath, &suffix, &taken);
-        if !state.cfg.music_dir.join(&candidate).exists() {
-            return candidate;
-        }
-        taken.insert(candidate);
-    }
-    relpath.to_string()
+fn free_download_relpath(state: &AppState, relpath: &str) -> String {
+    allocate_target(relpath, |candidate| state.cfg.music_dir.join(candidate).exists())
 }
 
 fn swap_to_mp3(target: &str) -> String {
@@ -3207,7 +3365,6 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
                         let wanted_rel = free_download_relpath(
                             state,
                             &relpath_with_extension(&relpath, want),
-                            &track_id,
                         );
                         let wanted_abs = state.cfg.music_dir.join(&wanted_rel);
                         if let Some(parent) = wanted_abs.parent() {
@@ -9732,5 +9889,49 @@ mod tag_write_tests {
         assert_eq!(tag.artist().as_deref(), Some(old_artist.as_ref()));
         assert_eq!(tag.pictures().first().expect("cover").data(), b"REPAIREDCOVER");
         assert_no_trailing_id3v1(&path);
+    }
+}
+
+#[cfg(test)]
+mod download_name_tests {
+    use super::{numbered_copy_target, strip_track_id_from_filename, strip_track_id_from_title, unique_target};
+    use std::collections::HashSet;
+
+    #[test]
+    fn duplicate_download_name_uses_copy_number_not_track_id() {
+        let target = "Artist/Album/Artist - Song.wav";
+        let mut taken = HashSet::new();
+        assert_eq!(unique_target(target, &taken), target);
+        taken.insert(target.to_string());
+        assert_eq!(unique_target(target, &taken), "Artist/Album/Artist - Song (2).wav");
+        taken.insert("Artist/Album/Artist - Song (2).wav".to_string());
+        assert_eq!(unique_target(target, &taken), "Artist/Album/Artist - Song (3).wav");
+        assert_eq!(numbered_copy_target(target, 4), "Artist/Album/Artist - Song (4).wav");
+    }
+
+    #[test]
+    fn old_track_id_suffix_is_removed_only_when_it_matches_the_track() {
+        assert_eq!(
+            strip_track_id_from_filename(
+                "TLibs/Dark Knight (Uncut)/TLibs - Apologies [282226673].wav",
+                "282226673"
+            ),
+            Some("TLibs/Dark Knight (Uncut)/TLibs - Apologies.wav".to_string())
+        );
+        assert_eq!(
+            strip_track_id_from_filename("Artist/Album/Song [282226673].wav", "282226672"),
+            None
+        );
+        assert_eq!(strip_track_id_from_filename("Artist/Album/Song [Live].wav", "282226673"), None);
+        assert_eq!(strip_track_id_from_filename("Artist/Album/Song [1234].wav", "282226673"), None);
+        assert_eq!(
+            strip_track_id_from_filename("Artist/Album/[282226673].wav", "282226673"),
+            None
+        );
+        assert_eq!(
+            strip_track_id_from_title("Apologies [282226673]", "282226673"),
+            Some("Apologies".to_string())
+        );
+        assert_eq!(strip_track_id_from_title("Apologies [282226672]", "282226673"), None);
     }
 }

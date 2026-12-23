@@ -199,10 +199,10 @@ pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a 
 }
 
 /// Remove a trailing iBroadcast track ID in square brackets, for example
-/// `Apologies [282226673]`. Navi-Broadcast adds that suffix to downloaded file
-/// names, and some old files kept it in their local title tags. Only a
-/// trailing bracket with 5 or more digits is removed, so tags like `[Live]`
-/// stay part of the title.
+/// `Apologies [282226673]`. Older Navi-Broadcast versions added that suffix to
+/// downloaded file names, and some old files kept it in their local title
+/// tags. Only a trailing bracket with 5 or more digits is removed, so tags
+/// like `[Live]` stay part of the title.
 fn strip_track_id_suffix(title: &str) -> &str {
     let title = title.trim_end();
     let Some(close) = title.strip_suffix(']') else { return title };
