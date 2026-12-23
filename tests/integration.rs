@@ -158,6 +158,13 @@ struct Fake {
     dwn_likes: Vec<String>,
     dwn_deletes: Vec<String>,
     ib_playlist_update_fails: bool,
+    // Delays and call markers used to hold the playlist lock in a test.
+    trash_delay_ms: u64,
+    trash_started: usize,
+    trash_finished: usize,
+    updateplaylist_delay_ms: u64,
+    updateplaylist_started: usize,
+    updateplaylist_finished: usize,
 }
 
 type FakeRef = Arc<Mutex<Fake>>;
@@ -430,11 +437,34 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
         data.active_metadata_updates = data.active_metadata_updates.saturating_sub(1);
         return response;
     }
-    let mut data = fake.lock().unwrap();
-    if !data.valid_tokens.contains(&header_token(&headers)) {
-        return Json(json!({"result": false, "authenticated": false})).into_response();
+    let delay = {
+        let mut data = fake.lock().unwrap();
+        if !data.valid_tokens.contains(&header_token(&headers)) {
+            return Json(json!({"result": false, "authenticated": false})).into_response();
+        }
+        data.api_calls.push(mode.clone());
+        match mode.as_str() {
+            "trash" => {
+                data.trash_started += 1;
+                data.trash_delay_ms
+            }
+            "updateplaylist" => {
+                data.updateplaylist_started += 1;
+                data.updateplaylist_delay_ms
+            }
+            _ => 0,
+        }
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let mut data = fake.lock().unwrap();
+        match mode.as_str() {
+            "trash" => data.trash_finished += 1,
+            "updateplaylist" => data.updateplaylist_finished += 1,
+            _ => {}
+        }
     }
-    data.api_calls.push(mode.clone());
+    let mut data = fake.lock().unwrap();
     match mode.as_str() {
         "createplaylist" => {
             data.next_playlist_id += 1;
@@ -10088,4 +10118,251 @@ async fn incomplete_folder_is_never_synced_in_either_direction() {
     let items = lib_status["status"]["items"].as_array().unwrap();
     let inc_items: Vec<&Value> = items.iter().filter(|i| i["status"] == "incomplete").collect();
     assert_eq!(inc_items.len(), 4, "{items:?}");
+}
+
+#[tokio::test]
+async fn playlist_pass_during_replacement_keeps_new_track_id_and_all_songs() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+
+    let map = ctx.state.store.all_sync_map();
+    let (dwn102, dwn103, rel102, rel103) = {
+        let row102 = map.get("102").expect("map 102");
+        let row103 = map.get("103").expect("map 103");
+        assert!(!row102.downtify_id.is_empty());
+        assert!(!row103.downtify_id.is_empty());
+        (
+            row102.downtify_id.clone(),
+            row103.downtify_id.clone(),
+            row102.relpath.clone(),
+            row103.relpath.clone(),
+        )
+    };
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_users = vec!["claire".into()];
+        f.dwn_tracks = vec![
+            dwn_track(&dwn102, &rel102, "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track(&dwn103, &rel103, "Low Only Song", "Low Artist", "Low Album", 1.0),
+        ];
+        f.dwn_playlists = vec![json!({
+            "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+            "manual": true, "can_edit_tracks": true, "liked": false,
+            "track_ids": [dwn102]
+        })];
+    }
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "initial playlist sync: {value}");
+    assert_eq!(value["report"]["ib_created"], json!(1), "{value}");
+    let road_id = {
+        let f = ctx.fake.lock().unwrap();
+        f.playlists
+            .values()
+            .find(|p| !p.folder && p.name == "Road Trip")
+            .map(|p| p.id)
+            .expect("Road Trip playlist")
+    };
+
+    // Change the local audio for 102 and add 103 on the Downtify playlist at
+    // the same time. The replacement moves 102's playlist entry to the new ID.
+    let path102 = ctx.music_dir.join(&rel102);
+    std::fs::write(&path102, make_wav(3, 880.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Road Trip").unwrap();
+        row["track_ids"] = json!([dwn102, dwn103]);
+        f.trash_delay_ms = 400;
+        f.trash_started = 0;
+        f.trash_finished = 0;
+    }
+    let before = get_status(&ctx, &cookie).await;
+    let prev_run = before["sync"]["last_run"].clone();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now: {value}");
+    for _ in 0..100 {
+        if ctx.fake.lock().unwrap().trash_started > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ctx.fake.lock().unwrap().trash_started > 0,
+        "replacement did not reach the trash step"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().trash_finished, 0, "trash delay must hold the playlist lock");
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let playlist_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/playlists/sync", None, &headers).await;
+        (status, value)
+    });
+    let mut st = Value::Null;
+    for _ in 0..200 {
+        let cur = get_status(&ctx, &cookie).await;
+        if cur["sync"]["running"].as_bool() == Some(false)
+            && cur["sync"]["last_run"].is_string()
+            && cur["sync"]["last_run"] != prev_run
+        {
+            st = cur;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "replacement sync: {st}");
+    let (status, playlist_value) = playlist_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "playlist sync during replacement: {playlist_value}");
+    assert!(
+        playlist_value["report"]["errors"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "{playlist_value}"
+    );
+    let (new_id, tracks) = {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.tracks.iter().find(|t| t.id == 102).unwrap().trashed, "old track 102 trashed");
+        let new_id = f
+            .tracks
+            .iter()
+            .find(|t| t.title == "Orig Song" && t.id != 102 && !t.trashed)
+            .map(|t| t.id)
+            .expect("new track");
+        (new_id, f.playlists[&road_id].tracks.clone())
+    };
+    assert_eq!(
+        tracks,
+        vec![new_id, 103],
+        "playlist must keep the new track ID and the other song, with no old ID"
+    );
+    assert!(ctx.state.store.get_sync_map("102").is_none());
+    assert!(ctx.state.store.get_sync_map(&new_id.to_string()).is_some());
+}
+
+#[tokio::test]
+async fn playlist_pass_during_dedupe_keeps_new_track_id_and_all_songs() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let keep_rel = "The Band/First Album/The Band - Server Song.wav";
+    let keep_abs = ctx.music_dir.join(keep_rel);
+    std::fs::write(&keep_abs, make_wav(2, 500.0)).unwrap();
+    let keep_size = std::fs::metadata(&keep_abs).unwrap().len() as i64;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Server Song".into(),
+            artist_id: 1,
+            album_id: 1,
+            track: 1,
+            length: 2,
+            genre: "Rock".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 7,
+            mime: "audio/wav".into(),
+            file: "/128/old/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 1000,
+        });
+        // Existing iBroadcast folder and playlist: playlist sync adopts the
+        // playlist in the owner's folder.
+        f.playlists.insert(490, FPlaylist {
+            id: 490,
+            name: "claire".into(),
+            tracks: vec![501],
+            description: String::new(),
+            public: false,
+            folder: true,
+        });
+        f.playlists.insert(501, FPlaylist {
+            id: 501,
+            name: "Road Trip".into(),
+            tracks: vec![104],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+        f.dwn_users = vec!["claire".into()];
+        let mut keep_track = dwn_track("t_keep", keep_rel, "Server Song", "The Band", "First Album", 2.0);
+        keep_track["size"] = json!(keep_size);
+        f.dwn_tracks = vec![
+            keep_track,
+            dwn_track("t_other", "Seed/101.wav", "Other Song", "Other Artist", "Other Album", 1.0),
+        ];
+        f.dwn_aliases.insert("t_old".to_string(), "t_keep".to_string());
+        f.dwn_playlists = vec![json!({
+            "name": "Road Trip", "display_name": "Road Trip", "owner": "claire",
+            "manual": true, "can_edit_tracks": true, "liked": false,
+            "track_ids": ["t_keep", "t_other"]
+        })];
+        f.trash_delay_ms = 400;
+        f.trash_started = 0;
+        f.trash_finished = 0;
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song (old).wav");
+    seed_mapping(&ctx, "101", "t_other");
+
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let dedupe_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/library/dedupe", None, &headers).await;
+        (status, value)
+    });
+    for _ in 0..100 {
+        if ctx.fake.lock().unwrap().trash_started > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ctx.fake.lock().unwrap().trash_started > 0,
+        "dedupe replacement did not reach the trash step"
+    );
+    assert_eq!(ctx.fake.lock().unwrap().trash_finished, 0, "trash delay must hold the playlist lock");
+    let app = ctx.app.clone();
+    let cookie_owned = cookie.clone();
+    let playlist_task = tokio::spawn(async move {
+        let headers = vec![("cookie", cookie_owned.as_str())];
+        let (status, value, _) = json_call(&app, "POST", "/api/playlists/sync", None, &headers).await;
+        (status, value)
+    });
+    let (status, dedupe_value) = dedupe_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "dedupe: {dedupe_value}");
+    assert_eq!(dedupe_value["report"]["result"], json!("completed"), "{dedupe_value}");
+    assert_eq!(dedupe_value["report"]["replaced_ibroadcast"], json!(1), "{dedupe_value}");
+    assert_eq!(dedupe_value["report"]["playlist_updates"], json!(1), "{dedupe_value}");
+    let (status, playlist_value) = playlist_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "playlist sync during dedupe: {playlist_value}");
+    assert!(
+        playlist_value["report"]["errors"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "{playlist_value}"
+    );
+    let (new_id, tracks) = {
+        let f = ctx.fake.lock().unwrap();
+        assert!(f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "old track 104 trashed");
+        let new_id = f
+            .tracks
+            .iter()
+            .find(|t| t.id >= 2000 && t.title == "Server Song" && !t.trashed)
+            .map(|t| t.id)
+            .expect("new kept track");
+        (new_id, f.playlists[&501].tracks.clone())
+    };
+    assert_eq!(
+        tracks,
+        vec![new_id, 101],
+        "playlist must keep the new track ID and the other mapped song"
+    );
+    assert!(ctx.state.store.get_sync_map("104").is_none());
+    assert!(ctx.state.store.get_sync_map(&new_id.to_string()).is_some());
 }

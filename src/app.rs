@@ -18,6 +18,9 @@ pub struct AppState {
     pub sync: SyncManager,
     /// Serializes map edits that can happen beside download workers or a
     /// background sync pass during downloads.
+    /// Serializes multi-step sync map changes. Lock order: playlists
+    /// (`playlists::SYNC_LOCK`), then folders (`folders::FOLDER_LOCK`), then
+    /// this lock. Use `Store::update_sync_map` for one-row read-modify-write.
     pub sync_map_lock: tokio::sync::Mutex<()>,
     pub trace: TraceLog,
     pub started: Instant,

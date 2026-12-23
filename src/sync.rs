@@ -1534,19 +1534,19 @@ async fn save_confirmed_download(
     dwn_id: &str,
 ) -> Result<()> {
     let _map = state.sync_map_lock.lock().await;
-    let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
-        bail!(
+    match state.store.update_sync_map(&prepared.track_id, |row| {
+        row.downtify_id = dwn_id.to_string();
+        true
+    }) {
+        Ok(true) => {}
+        Ok(false) => bail!(
             "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
             prepared.relpath
-        );
-    };
-    row.downtify_id = dwn_id.to_string();
-    row.updated_at = now_iso();
-    if let Err(err) = state.store.set_sync_map(&row) {
-        bail!(
+        ),
+        Err(err) => bail!(
             "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
             prepared.relpath
-        );
+        ),
     }
     state.sync.log(format!("Downtify confirmed: {} -> {dwn_id}", prepared.relpath));
     Ok(())
@@ -2906,28 +2906,45 @@ async fn repair_downloaded_file_names(
         let mut size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(old_size);
         let mut mtime = meta.as_ref().map(mtime_of).unwrap_or(old_mtime);
         let mut ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
-        row.relpath = new_rel.clone();
-        if let Some(snap) = snapshot {
-            row.audio_md5 = snap.md5.clone();
-            row.props = snap.props.clone();
-            row.local_meta = snap.meta.clone();
+        let mut snap_fields = snapshot.as_ref().map(|snap| (snap.md5.clone(), snap.props.clone(), snap.meta.clone()));
+        if let Some(snap) = snapshot.as_ref() {
             size = snap.size;
             mtime = snap.mtime;
             ctime = snap.ctime;
         }
-        row.file_size = size;
-        row.file_mtime = mtime;
-        row.file_ctime = ctime;
-        row.updated_at = now_iso();
-        if let Err(err) = state.store.set_sync_map(row) {
-            // Keep the file and the saved map in step if the database write fails.
-            if path_changed {
-                let _ = tokio::fs::rename(&new_abs, &old_abs).await;
+        let saved = state.store.update_sync_map(&track_id, |stored| {
+            stored.relpath = new_rel.clone();
+            if let Some((md5, props, meta)) = snap_fields.take() {
+                stored.audio_md5 = md5;
+                stored.props = props;
+                stored.local_meta = meta;
             }
-            state.sync.log(format!(
-                "Could not save the map after renaming {old_rel}; the old name was kept: {err}"
-            ));
-            continue;
+            stored.file_size = size;
+            stored.file_mtime = mtime;
+            stored.file_ctime = ctime;
+            true
+        });
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                if path_changed {
+                    let _ = tokio::fs::rename(&new_abs, &old_abs).await;
+                }
+                state.sync.log(format!(
+                    "Could not save the map after renaming {old_rel}; the old name was kept: the map entry is gone"
+                ));
+                continue;
+            }
+            Err(err) => {
+                // Keep the file and the saved map in step if the database write fails.
+                if path_changed {
+                    let _ = tokio::fs::rename(&new_abs, &old_abs).await;
+                }
+                state.sync.log(format!(
+                    "Could not save the map after renaming {old_rel}; the old name was kept: {err}"
+                ));
+                continue;
+            }
         }
         if let Some(dl) = &dl {
             let _ = state.store.set_download(&track_id, &new_rel, size, mtime, &dl.quality);
@@ -3014,18 +3031,24 @@ async fn repair_extensions_and_refresh(
     let _ = crate::downtify::save_snapshot(state, dwn_snapshot);
     // Point each repaired map row at the Downtify track for its new path. This
     // also works when Downtify keeps the old missing track in its library.
-    let mut map = state.store.all_sync_map();
+    let map = state.store.all_sync_map();
     for (_, new_rel) in &renamed {
         let Some(new_id) = crate::downtify::track_id_for_file(dwn_snapshot, new_rel) else { continue };
         let wanted = crate::downtify::normalize_rel(new_rel);
-        if let Some(row) = map
-            .values_mut()
+        let found = map
+            .values()
             .find(|r| crate::downtify::normalize_rel(&r.relpath) == wanted)
-        {
-            if row.downtify_id != new_id {
-                row.downtify_id = new_id;
-                row.updated_at = now_iso();
-                let _ = state.store.set_sync_map(row);
+            .map(|r| (r.track_id.clone(), r.downtify_id.clone()));
+        if let Some((track_id, old_id)) = found {
+            if old_id != new_id {
+                let new_id_owned = new_id.to_string();
+                let _ = state.store.update_sync_map(&track_id, move |stored| {
+                    if stored.downtify_id != old_id {
+                        return false;
+                    }
+                    stored.downtify_id = new_id_owned;
+                    true
+                });
             }
         }
     }
@@ -4254,6 +4277,24 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
     })
 }
 
+fn same_file_identity(a: &LocalSnapshot, b: &LocalSnapshot) -> bool {
+    a.md5 == b.md5
+        && a.size == b.size
+        && (a.mtime - b.mtime).abs() <= 0.001
+        && (a.ctime - b.ctime).abs() <= 0.001
+}
+
+/// Re-read a local file right before a write or send. True only when its size,
+/// mtime, ctime and audio MD5 still match the snapshot the job read.
+async fn local_still_matches(state: &Arc<AppState>, relpath: &str, expected: &LocalSnapshot) -> bool {
+    let abs = state.cfg.music_dir.join(relpath);
+    let rel = relpath.to_string();
+    match tokio::task::spawn_blocking(move || local_snapshot(&abs, &rel)).await.unwrap_or(None) {
+        Some(now) => same_file_identity(&now, expected),
+        None => false,
+    }
+}
+
 fn remote_meta_for(lib: &Library, track: &Value) -> RemoteMeta {
     let album_id = val_id(track, "album_id");
     let album = lib.album(&album_id);
@@ -4374,7 +4415,19 @@ async fn register_existing_mappings(state: &Arc<AppState>, lib: &Library, plan: 
         }
         let Some(track) = lib.track(&item.track_id) else { continue };
         let Some(map_row) = build_map_row(state, lib, track, relpath).await else { continue };
-        if state.store.set_sync_map(&map_row).is_ok() {
+        let existed = existing.contains_key(&item.track_id);
+        let saved = if existed {
+            matches!(
+                state.store.update_sync_map(&item.track_id, |stored| {
+                    *stored = map_row.clone();
+                    true
+                }),
+                Ok(true)
+            )
+        } else {
+            state.store.set_sync_map(&map_row).is_ok()
+        };
+        if saved {
             if !dry {
                 let _ = state.store.set_download(&item.track_id, relpath, map_row.file_size, map_row.file_mtime, "existing");
             }
@@ -4429,7 +4482,7 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
         by_file.entry(crate::downtify::normalize_rel(&t.file)).or_insert(t);
     }
     let mut moved = 0usize;
-    for mut row in rows {
+    for row in rows {
         if crate::downtify::is_incomplete_path(&row.relpath) {
             continue;
         }
@@ -4445,9 +4498,14 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
                 // Remember the old ID before clearing it: after a Downtify
                 // merge the old ID can still name the kept file.
                 crate::dedupe::remember_dead_downtify_id(state, &row.track_id, &row.downtify_id);
-                row.downtify_id.clear();
-                row.updated_at = now_iso();
-                let _ = state.store.set_sync_map(&row);
+                let old_id = row.downtify_id.clone();
+                let _ = state.store.update_sync_map(&row.track_id, move |stored| {
+                    if stored.downtify_id != old_id {
+                        return false;
+                    }
+                    stored.downtify_id.clear();
+                    true
+                });
             }
             continue;
         };
@@ -4455,34 +4513,47 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
             continue;
         }
         let file = crate::downtify::normalize_rel(&d.file);
-        let mut changed = false;
-        if row.downtify_id != d.id {
-            row.downtify_id = d.id.clone();
-            changed = true;
-        }
-        if !file.is_empty() && file != row.relpath && state.cfg.music_dir.join(&file).is_file() {
-            let abs = state.cfg.music_dir.join(&file);
-            let meta = std::fs::metadata(&abs).ok();
-            let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(row.file_size);
-            let mtime = meta.as_ref().map(mtime_of).unwrap_or(row.file_mtime);
-            // A rename changes ctime on some file systems; keep the saved file
-            // facts in step so the moved file still counts as synced.
-            let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime);
-            let quality = downloads
-                .get(&row.track_id)
-                .map(|d| d.quality.clone())
-                .unwrap_or_else(|| "existing".to_string());
-            row.relpath = file;
-            row.file_size = size;
-            row.file_mtime = mtime;
-            row.file_ctime = ctime;
-            changed = true;
-            moved += 1;
-            let _ = state.store.set_download(&row.track_id, &row.relpath, size, mtime, &quality);
-        }
-        if changed {
-            row.updated_at = now_iso();
-            let _ = state.store.set_sync_map(&row);
+        let id_changed = row.downtify_id != d.id;
+        let file_changed = !file.is_empty() && file != row.relpath && state.cfg.music_dir.join(&file).is_file();
+        if id_changed || file_changed {
+            let (size, mtime, ctime) = if file_changed {
+                let abs = state.cfg.music_dir.join(&file);
+                let meta = std::fs::metadata(&abs).ok();
+                (
+                    meta.as_ref().map(|m| m.len() as i64).unwrap_or(row.file_size),
+                    meta.as_ref().map(mtime_of).unwrap_or(row.file_mtime),
+                    // A rename changes ctime on some file systems; keep the saved
+                    // file facts in step so the moved file still counts as synced.
+                    meta.as_ref().map(crate::util::file_ctime).unwrap_or(row.file_ctime),
+                )
+            } else {
+                (row.file_size, row.file_mtime, row.file_ctime)
+            };
+            let new_id = d.id.clone();
+            let new_file = file.clone();
+            let _ = state.store.update_sync_map(&row.track_id, move |stored| {
+                let mut any = false;
+                if id_changed && stored.downtify_id != new_id {
+                    stored.downtify_id = new_id;
+                    any = true;
+                }
+                if file_changed {
+                    stored.relpath = new_file;
+                    stored.file_size = size;
+                    stored.file_mtime = mtime;
+                    stored.file_ctime = ctime;
+                    any = true;
+                }
+                any
+            });
+            if file_changed {
+                let quality = downloads
+                    .get(&row.track_id)
+                    .map(|d| d.quality.clone())
+                    .unwrap_or_else(|| "existing".to_string());
+                moved += 1;
+                let _ = state.store.set_download(&row.track_id, &file, size, mtime, &quality);
+            }
         }
     }
     ApplyReport {
@@ -4560,11 +4631,18 @@ async fn link_pass(
         if let Some(tid) = by_relpath.get(&file).cloned() {
             let playable = lib.track(&tid).map(Library::is_playable).unwrap_or(false);
             if playable {
-                if let Some(row) = map.get_mut(&tid) {
-                    if row.downtify_id.is_empty() {
+                if map.get(&tid).map(|row| row.downtify_id.is_empty()).unwrap_or(false) {
+                    let linked = state.store.update_sync_map(&tid, |row| {
+                        if !row.downtify_id.is_empty() {
+                            return false;
+                        }
                         row.downtify_id = d.id.clone();
-                        row.updated_at = now_iso();
-                        let _ = state.store.set_sync_map(row);
+                        true
+                    });
+                    if matches!(linked, Ok(true)) {
+                        if let Some(row) = map.get_mut(&tid) {
+                            row.downtify_id = d.id.clone();
+                        }
                         linked_now.insert(d.id.clone());
                         new_links += 1;
                         if trace_matches {
@@ -4915,9 +4993,28 @@ async fn link_pass(
             }
         };
         row.downtify_id = d.id.clone();
-        if let Err(err) = state.store.set_sync_map(&row) {
-            state.sync.log(format!("Could not save map row for {}: {err}", row.relpath));
-            continue;
+        let existed = map.contains_key(&tid);
+        let saved = if existed {
+            state.store.update_sync_map(&tid, |stored| {
+                if !stored.downtify_id.is_empty() && snap_ids.contains(stored.downtify_id.as_str()) {
+                    return false;
+                }
+                *stored = row.clone();
+                true
+            })
+        } else {
+            state.store.set_sync_map(&row).map(|_| true)
+        };
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                state.sync.log(format!("Map row for {} changed during link; skipped", row.relpath));
+                continue;
+            }
+            Err(err) => {
+                state.sync.log(format!("Could not save map row for {}: {err}", row.relpath));
+                continue;
+            }
         }
         map.insert(tid.clone(), row.clone());
         by_relpath.insert(rel.clone(), tid.clone());
@@ -5582,7 +5679,14 @@ async fn compute_update_plan_custom(
             row.relpath = relpath.clone();
             relpath_changed = true;
             if persist {
-                let _ = state.store.set_sync_map(&row);
+                let new_rel = relpath.clone();
+                let _ = state.store.update_sync_map(&row.track_id, move |stored| {
+                    if stored.relpath == new_rel {
+                        return false;
+                    }
+                    stored.relpath = new_rel;
+                    true
+                });
             }
         }
         let size = fs.len() as i64;
@@ -5622,9 +5726,30 @@ async fn compute_update_plan_custom(
                 row.file_ctime = local.ctime;
                 row.props = local.props.clone();
                 row.local_meta = local.meta.clone();
-                row.remote = remote;
+                row.remote = remote.clone();
                 if persist {
-                    let _ = state.store.set_sync_map(&row);
+                    let new_rel = relpath.clone();
+                    let md5 = local.md5.clone();
+                    let size = local.size;
+                    let mtime = local.mtime;
+                    let ctime = local.ctime;
+                    let props = local.props.clone();
+                    let meta = local.meta.clone();
+                    let saved_remote = remote.clone();
+                    let _ = state.store.update_sync_map(&row.track_id, move |stored| {
+                        if !stored.audio_md5.is_empty() {
+                            return false;
+                        }
+                        stored.relpath = new_rel;
+                        stored.audio_md5 = md5;
+                        stored.file_size = size;
+                        stored.file_mtime = mtime;
+                        stored.file_ctime = ctime;
+                        stored.props = props;
+                        stored.local_meta = meta;
+                        stored.remote = saved_remote;
+                        true
+                    });
                 }
                 plan.unchanged += 1;
                 continue;
@@ -6240,8 +6365,44 @@ async fn compute_update_plan_custom(
                 || old_pending != row.remote.artwork_pending
                 || identity_changed
             {
-                row.updated_at = now_iso();
-                let _ = state.store.set_sync_map(&row);
+                let new_rel = relpath.clone();
+                let clear_artwork_pending = legacy_artwork_baseline
+                    || (old_pending && (remote.artwork_id <= 0 || local_cover_touched));
+                let local_identity = local_opt.as_ref().map(|local| {
+                    (local.md5.clone(), local.size, local.mtime, local.ctime, local.props.clone())
+                });
+                let _ = state.store.update_sync_map(&row.track_id, |stored| {
+                    let mut changed = false;
+                    if relpath_changed && stored.relpath != new_rel {
+                        stored.relpath = new_rel.clone();
+                        changed = true;
+                    }
+                    if let Some((md5, size, mtime, ctime, props)) = local_identity {
+                        let same_identity = stored.audio_md5 == old_md5
+                            && stored.file_size == old_size
+                            && (stored.file_mtime - old_mtime).abs() <= 0.001
+                            && (stored.file_ctime - old_ctime).abs() <= 0.001;
+                        if same_identity {
+                            stored.audio_md5 = md5;
+                            stored.file_size = size;
+                            stored.file_mtime = mtime;
+                            stored.file_ctime = ctime;
+                            stored.props = props;
+                            changed = true;
+                        }
+                    }
+                    if merge_agreed_baseline(stored, local_meta, &remote) {
+                        changed = true;
+                    }
+                    if clear_artwork_pending
+                        && (stored.remote.artwork_id != remote.artwork_id || stored.remote.artwork_pending)
+                    {
+                        stored.remote.artwork_id = remote.artwork_id;
+                        stored.remote.artwork_pending = false;
+                        changed = true;
+                    }
+                    changed
+                });
             }
         }
         if let Some(item) = push_item {
@@ -6497,6 +6658,7 @@ struct Touched {
     relpath: String,
     local: LocalSnapshot,
     pushed: Vec<String>,
+    artwork_id: Option<i64>,
     artist: String,
     title: String,
 }
@@ -6514,21 +6676,14 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
     let fresh_lib = state.library.snapshot();
     let mut last_error = None;
     for t in touched {
-        let Some(mut row) = state.store.get_sync_map(&t.track_id) else { continue };
-        row.relpath = t.relpath.clone();
-        row.local_meta = t.local.meta.clone();
-        row.props = t.local.props.clone();
-        row.audio_md5 = t.local.md5.clone();
-        if let Ok(md) = std::fs::metadata(state.cfg.music_dir.join(&t.relpath)) {
-            row.file_size = md.len() as i64;
-            row.file_mtime = mtime_of(&md);
-            row.file_ctime = crate::util::file_ctime(&md);
-        }
+        let Some(saved_row) = state.store.get_sync_map(&t.track_id) else { continue };
+        let old_isrc = saved_row.remote.meta.isrc.clone();
+        let mut confirmed_fields: Vec<String> = Vec::new();
         let mut unconfirmed: Vec<String> = Vec::new();
         let mut isrc_check_failed: Option<String> = None;
+        let mut fresh_remote: Option<RemoteMeta> = None;
         if let Some(track) = fresh_lib.track(&t.track_id) {
             let mut remote = remote_meta_for(&fresh_lib, track);
-            let old_isrc = row.remote.meta.isrc.clone();
             if let Ok(track_id) = t.track_id.parse::<i64>() {
                 let mut read = state.ib.get_track_userdata(track_id).await;
                 if let Ok(items) = &read {
@@ -6568,19 +6723,57 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
                 } else {
                     t.local.meta.field(f) == remote.meta.field(f)
                 };
-                if !confirmed {
+                if confirmed {
+                    confirmed_fields.push(f.clone());
+                } else {
                     unconfirmed.push(f.clone());
                 }
             }
-            row.remote = remote;
-            if let Some(err) = isrc_check_failed {
+            fresh_remote = Some(remote);
+            if let Some(err) = &isrc_check_failed {
                 state.sync.log(format!(
                     "Could not check the iBroadcast ISRC for {} - {}; it will be checked again on the next sync: {err}",
                     t.artist, t.title
                 ));
             }
         }
-        let _ = state.store.set_sync_map(&row);
+        // Only the values actually sent move the baseline, never a later file
+        // or library re-read. A change made during the send still differs from
+        // the baseline and is picked up by the next plan.
+        let _ = state.store.update_sync_map(&t.track_id, |row| {
+            row.relpath = t.relpath.clone();
+            row.local_meta = t.local.meta.clone();
+            row.props = t.local.props.clone();
+            row.audio_md5 = t.local.md5.clone();
+            row.file_size = t.local.size;
+            row.file_mtime = t.local.mtime;
+            row.file_ctime = t.local.ctime;
+            for f in &confirmed_fields {
+                let sent = t.local.meta.field(f);
+                if f == "isrc" {
+                    row.remote.meta.isrc = t.local.meta.isrc.trim().to_string();
+                } else if f == "album_year" {
+                    row.remote.album_year = t.local.meta.year;
+                } else if f == "year" {
+                    row.remote.meta.year = t.local.meta.year;
+                    if let Some(fresh) = fresh_remote.as_ref() {
+                        row.remote.album_year = fresh.album_year;
+                    }
+                } else {
+                    set_meta_field(&mut row.remote.meta, f, &sent);
+                    if f == "album" {
+                        if let Some(fresh) = fresh_remote.as_ref() {
+                            row.remote.album_id = fresh.album_id.clone();
+                        }
+                    }
+                }
+            }
+            if let Some(id) = t.artwork_id {
+                row.remote.artwork_id = id;
+                row.remote.artwork_pending = false;
+            }
+            true
+        });
         if !unconfirmed.is_empty() {
             if !t.pushed.is_empty() {
                 counts.metadata = counts.metadata.saturating_sub(1);
@@ -6844,20 +7037,21 @@ pub async fn replace_mapped_audio_with_file(
             .map(|row| !row.audio_md5.trim().is_empty() && row.audio_md5.trim().eq_ignore_ascii_case(&local.md5))
             .unwrap_or(false);
     if same_as_old {
-        if let Some(mut row) = old_row {
+        if let Some(_row) = old_row {
             let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(local.size);
             let mtime = meta.as_ref().map(mtime_of).unwrap_or(local.mtime);
             let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(local.ctime);
-            row.relpath = relpath.clone();
-            row.downtify_id = live_downtify_id.to_string();
-            row.audio_md5 = local.md5.clone();
-            row.file_size = size;
-            row.file_mtime = mtime;
-            row.file_ctime = ctime;
-            row.props = local.props.clone();
-            row.local_meta = local.meta.clone();
-            row.updated_at = now_iso();
-            state.store.set_sync_map(&row)?;
+            state.store.update_sync_map(old_key, |row| {
+                row.relpath = relpath.clone();
+                row.downtify_id = live_downtify_id.to_string();
+                row.audio_md5 = local.md5.clone();
+                row.file_size = size;
+                row.file_mtime = mtime;
+                row.file_ctime = ctime;
+                row.props = local.props.clone();
+                row.local_meta = local.meta.clone();
+                true
+            })?;
             let quality = state
                 .store
                 .all_downloads()
@@ -6889,11 +7083,11 @@ pub async fn replace_mapped_audio_with_file(
         Err(_) => load_pending(state).get(old_key).map(|p| p.new_id),
     };
     if let Some(new_id) = new_id_for_map {
-        if let Some(mut row) = state.store.get_sync_map(&new_id.to_string()) {
+        let _ = state.store.update_sync_map(&new_id.to_string(), |row| {
             row.downtify_id = live_downtify_id.to_string();
             row.relpath = relpath.clone();
-            let _ = state.store.set_sync_map(&row);
-        }
+            true
+        });
     }
     drop(temp);
     let (new_track_id, playlists_updated) = result?;
@@ -6913,7 +7107,6 @@ async fn finish_replacement(
     artwork_cache: &ArtworkCache,
 ) -> Result<usize> {
     let live = state.library.snapshot();
-    let playlists = playlists_with_track(&live, old_id);
     let old_track = live.track(old_key).cloned();
     let old_remote = old_track.as_ref().map(|t| remote_meta_for(&live, t)).unwrap_or_default();
     let old_rating = old_track.as_ref().map(|t| val_i64(t, "rating")).unwrap_or(0);
@@ -6976,66 +7169,72 @@ async fn finish_replacement(
             state.sync.log(format!("Uploaded replacement {new_id}, but could not copy its rating: {err}"));
         }
     }
-    // Move the old track to the trash once (skip when that already happened).
-    let old_gone = fresh.track(old_key).map(|t| val_truthy(t, "trashed")).unwrap_or(true);
-    if !old_gone {
-        state.ib.trash_tracks(&[old_id]).await.with_context(|| {
-            format!("could not move old track {old_id} to trash; the next sync will try again without uploading again")
-        })?;
-    }
-    // Point playlists at the new track.
+    // Re-read the library and map under the playlist lock, then trash the old
+    // track, update playlists and move the map row in one step. A playlist
+    // pass cannot start in the middle and drop the new track ID.
     let mut playlist_error: Option<String> = None;
     let mut playlists_updated = 0usize;
-    for (pid, tracks) in &playlists {
-        let updated: Vec<i64> = tracks.iter().map(|id| if *id == old_id { new_id } else { *id }).collect();
-        match state.ib.playlist_update(*pid, Some(&updated), None, None).await {
-            Ok(()) => playlists_updated += 1,
-            Err(err) => {
-                state.sync.log(format!("Replaced track in iBroadcast, but could not update playlist {pid}: {err}"));
-                playlist_error = Some(format!("playlist {pid}: {err}"));
+    {
+        let _playlists = crate::playlists::SYNC_LOCK.lock().await;
+        let _ = state.library.refresh(&state.ib, true, 0).await;
+        let fresh = state.library.snapshot();
+        let _map_now = state.store.all_sync_map();
+        // Move the old track to the trash once (skip when that already happened).
+        let old_gone = fresh.track(old_key).map(|t| val_truthy(t, "trashed")).unwrap_or(true);
+        if !old_gone {
+            state.ib.trash_tracks(&[old_id]).await.with_context(|| {
+                format!("could not move old track {old_id} to trash; the next sync will try again without uploading again")
+            })?;
+        }
+        // Point playlists at the new track. Build the list from the fresh library.
+        let playlists = playlists_with_track(&fresh, old_id);
+        for (pid, tracks) in &playlists {
+            let updated: Vec<i64> = tracks.iter().map(|id| if *id == old_id { new_id } else { *id }).collect();
+            match state.ib.playlist_update(*pid, Some(&updated), None, None).await {
+                Ok(()) => playlists_updated += 1,
+                Err(err) => {
+                    state.sync.log(format!("Replaced track in iBroadcast, but could not update playlist {pid}: {err}"));
+                    playlist_error = Some(format!("playlist {pid}: {err}"));
+                }
             }
         }
+        let _ = state.library.refresh(&state.ib, true, 0).await;
+        let fresh = state.library.snapshot();
+        let mut remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
+        remote.meta.isrc = desired.isrc.clone();
+        let old_quality = state
+            .store
+            .all_downloads()
+            .get(old_key)
+            .map(|d| d.quality.clone())
+            .unwrap_or_else(|| "orig".to_string());
+        let _map = state.sync_map_lock.lock().await;
+        // On a retry the old row is already gone; keep the Downtify ID saved on
+        // the new row (such as the kept file after a Downtify merge).
+        let old_downtify_id = state
+            .store
+            .get_sync_map(old_key)
+            .map(|r| r.downtify_id)
+            .or_else(|| state.store.get_sync_map(&new_key).map(|r| r.downtify_id))
+            .unwrap_or_default();
+        state.store.set_download(&new_key, relpath, local.size, local.mtime, &old_quality)?;
+        state.store.delete_download(old_key);
+        state.store.delete_sync_map(old_key);
+        state.store.set_sync_map(&SyncMapRow {
+            track_id: new_key.clone(),
+            relpath: relpath.to_string(),
+            downtify_id: old_downtify_id,
+            audio_md5: local.md5.clone(),
+            file_size: local.size,
+            file_mtime: local.mtime,
+            file_ctime: local.ctime,
+            props: local.props.clone(),
+            local_meta: local.meta.clone(),
+            remote,
+            updated_at: now_iso(),
+        })?;
+        state.store.set_track_alias(old_key, &new_key)?;
     }
-    let _ = state.library.refresh(&state.ib, true, 0).await;
-    let fresh = state.library.snapshot();
-    let mut remote = fresh.track(&new_key).map(|t| remote_meta_for(&fresh, t)).unwrap_or_default();
-    remote.meta.isrc = desired.isrc.clone();
-    let abs = state.cfg.music_dir.join(relpath);
-    let meta_now = std::fs::metadata(&abs).ok();
-    let size = meta_now.as_ref().map(|m| m.len() as i64).unwrap_or(local.size);
-    let mtime = meta_now.as_ref().map(mtime_of).unwrap_or(local.mtime);
-    let ctime = meta_now.as_ref().map(crate::util::file_ctime).unwrap_or(local.ctime);
-    let old_quality = state
-        .store
-        .all_downloads()
-        .get(old_key)
-        .map(|d| d.quality.clone())
-        .unwrap_or_else(|| "orig".to_string());
-    // On a retry the old row is already gone; keep the Downtify ID saved on
-    // the new row (such as the kept file after a Downtify merge).
-    let old_downtify_id = state
-        .store
-        .get_sync_map(old_key)
-        .map(|r| r.downtify_id)
-        .or_else(|| state.store.get_sync_map(&new_key).map(|r| r.downtify_id))
-        .unwrap_or_default();
-    state.store.set_download(&new_key, relpath, size, mtime, &old_quality)?;
-    state.store.delete_download(old_key);
-    state.store.delete_sync_map(old_key);
-    state.store.set_sync_map(&SyncMapRow {
-        track_id: new_key.clone(),
-        relpath: relpath.to_string(),
-        downtify_id: old_downtify_id,
-        audio_md5: local.md5.clone(),
-        file_size: size,
-        file_mtime: mtime,
-        file_ctime: ctime,
-        props: local.props.clone(),
-        local_meta: local.meta.clone(),
-        remote,
-        updated_at: now_iso(),
-    })?;
-    state.store.set_track_alias(old_key, &new_key)?;
     if let Some(err) = playlist_error {
         bail!("audio was replaced, but the playlist update failed ({err}); the next sync will retry the playlist update");
     }
@@ -8450,14 +8649,20 @@ async fn finish_confirmed_upload(
     // same Downtify track. Unlink it; the confirmed upload is the right row.
     {
         let _map = state.sync_map_lock.lock().await;
-        for mut row in state.store.all_sync_map().into_values() {
+        let found_key = found_id.to_string();
+        for row in state.store.all_sync_map().into_values() {
             if crate::downtify::is_incomplete_path(&row.relpath) {
                 continue;
             }
-            if row.downtify_id == d.id && row.track_id != found_id.to_string() {
-                row.downtify_id.clear();
-                row.updated_at = now_iso();
-                let _ = state.store.set_sync_map(&row);
+            if row.downtify_id == d.id && row.track_id != found_key {
+                let _ = state.store.update_sync_map(&row.track_id, |stored| {
+                    if stored.downtify_id == d.id && stored.track_id != found_key {
+                        stored.downtify_id.clear();
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }
@@ -9227,18 +9432,19 @@ async fn upload_missing_inner(state: &Arc<AppState>, dry: bool) -> Result<Upload
 /// Apply iBroadcast tag and cover edits to a mapped local file. Only the listed
 /// fields change; the audio, other tags and any local edits stay as they are.
 async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem) -> Result<()> {
-    let Some(mut row) = state.store.get_sync_map(&item.track_id) else {
+    let Some(row) = state.store.get_sync_map(&item.track_id) else {
         bail!("mapped song not found in the map");
     };
+    let relpath = row.relpath.clone();
     let Some(track) = lib.track(&item.track_id) else {
         bail!("iBroadcast song is gone");
     };
     let mut remote = remote_meta_for(lib, track);
-    let abs = state.cfg.music_dir.join(&row.relpath);
+    let abs = state.cfg.music_dir.join(&relpath);
     let task_abs = abs.clone();
-    let task_rel = row.relpath.clone();
+    let task_rel = relpath.clone();
     let Some(before) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
-        bail!("file is no longer readable: {}", row.relpath);
+        bail!("file is no longer readable: {}", relpath);
     };
     if item.fields.iter().any(|f| f == "isrc") {
         let track_id = item
@@ -9281,60 +9487,103 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
             _ => {}
         }
     }
+    let mut written_cover_hash: Option<String> = None;
     if item.artwork {
         let (data, mime) = fetch_remote_cover(state, lib, track)
             .await
             .ok_or_else(|| anyhow!("could not fetch the iBroadcast cover"))?;
+        written_cover_hash = Some(cover_fingerprint(&mime, &data));
         tags.cover = Some((data, mime));
+    }
+    // Check iBroadcast again right before writing the local file. A field or
+    // cover that changed since the plan read it must not be overwritten.
+    let live_lib = state.library.snapshot();
+    let Some(live_track) = live_lib.track(&item.track_id) else {
+        bail!("iBroadcast song is gone");
+    };
+    let live_remote = remote_meta_for(&live_lib, live_track);
+    for f in &item.fields {
+        if f == "isrc" {
+            let track_id = item
+                .track_id
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| anyhow!("bad iBroadcast track id {}", item.track_id))?;
+            let items = state
+                .ib
+                .get_track_userdata(track_id)
+                .await
+                .map_err(|err| anyhow!("could not re-check the iBroadcast ISRC before writing: {err}"))?;
+            let live_isrc = isrc_from_userdata(&items);
+            if live_isrc != remote.meta.isrc {
+                bail!("iBroadcast changed isrc while the local file was being prepared; it was not written");
+            }
+            continue;
+        }
+        if remote_field(&remote, f) != remote_field(&live_remote, f) {
+            bail!("iBroadcast changed {f} while the local file was being prepared; it was not written");
+        }
+    }
+    if item.artwork && live_remote.artwork_id != remote.artwork_id {
+        bail!("iBroadcast changed the cover while the local file was being prepared; it was not written");
+    }
+    // Check the local file again right before writing. This is mandatory: a
+    // file edit that arrived while the cover or ISRC was fetched must win.
+    if !local_still_matches(state, &relpath, &before).await {
+        bail!("local file changed while iBroadcast edits were being prepared; it was not written");
     }
     let write_abs = abs.clone();
     tokio::task::spawn_blocking(move || write_download_tags(&write_abs, &tags))
         .await
         .map_err(|err| anyhow!("tag writer stopped: {err}"))?
-        .with_context(|| format!("write local file {}", row.relpath))?;
+        .with_context(|| format!("write local file {relpath}"))?;
     let task_abs = abs.clone();
-    let task_rel = row.relpath.clone();
+    let task_rel = relpath.clone();
     let Some(after) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
-        bail!("file is no longer readable after updating: {}", row.relpath);
+        bail!("file is no longer readable after updating: {relpath}");
     };
-    // Keep the old file identity baseline here. The re-plan after pulls reads
-    // the changed file once, so local edits that were already in it are still
-    // found and sent to iBroadcast. With no local edits left, the re-plan moves
-    // the baseline up to date by itself.
-    let old_cover_hash = row.props.cover_hash.clone();
-    let old_has_cover = row.props.has_cover;
-    row.props = after.props.clone();
-    if !item.artwork {
-        // Only a pulled cover moves the saved cover baseline; a local cover
-        // change on the same file must still be found after the tag pull.
-        row.props.cover_hash = old_cover_hash;
-        row.props.has_cover = old_has_cover;
-    }
-    for f in &item.fields {
-        if f == "title" && !item.new_title.is_empty() {
-            // Keep the saved title baselines. After a local-only title fix the
-            // re-plan sees the clean file and does not push. When both sides
-            // had the prefix, the re-plan sends the clean title to iBroadcast.
-            continue;
+    // Keep the old file identity and cover baseline here unless a cover was
+    // actually written. The re-plan after pulls reads the changed file once,
+    // so local edits that were already in it are still found and sent to
+    // iBroadcast. With no local edits left, the re-plan moves the baseline up
+    // to date by itself. Only the values actually written move the baselines,
+    // never a later re-read.
+    let saved = state.store.update_sync_map(&item.track_id, |row| {
+        if let Some(hash) = &written_cover_hash {
+            row.props.has_cover = true;
+            row.props.cover_hash = hash.clone();
         }
-        let value = remote_field(&remote, f);
-        set_meta_field(&mut row.local_meta, f, &value);
-        if f == "year" {
-            row.remote.meta.year = remote.meta.year;
-            row.remote.album_year = remote.album_year;
-        } else {
-            set_meta_field(&mut row.remote.meta, f, &remote.meta.field(f));
+        for f in &item.fields {
+            if f == "title" && !item.new_title.is_empty() {
+                // Keep the saved title baselines. After a local-only title fix the
+                // re-plan sees the clean file and does not push. When both sides
+                // had the prefix, the re-plan sends the clean title to iBroadcast.
+                continue;
+            }
+            let value = remote_field(&remote, f);
+            set_meta_field(&mut row.local_meta, f, &value);
+            if f == "year" {
+                row.remote.meta.year = remote.meta.year;
+                row.remote.album_year = remote.album_year;
+            } else {
+                set_meta_field(&mut row.remote.meta, f, &remote.meta.field(f));
+            }
         }
+        if item.artwork {
+            row.remote.artwork_id = remote.artwork_id;
+            row.remote.artwork_pending = false;
+        }
+        true
+    });
+    match saved {
+        Ok(true) => {}
+        Ok(false) => bail!("the map entry is gone"),
+        Err(err) => return Err(err.into()),
     }
-    if item.artwork {
-        row.remote.artwork_id = remote.artwork_id;
-        row.remote.artwork_pending = false;
-    }
-    row.updated_at = now_iso();
-    state.store.set_sync_map(&row)?;
-    let quality = state.store.all_downloads().get(&row.track_id).map(|d| d.quality.clone());
+    let quality = state.store.all_downloads().get(&item.track_id).map(|d| d.quality.clone());
     if let Some(quality) = quality {
-        let _ = state.store.set_download(&row.track_id, &row.relpath, after.size, after.mtime, &quality);
+        let _ = state.store.set_download(&item.track_id, &relpath, after.size, after.mtime, &quality);
     }
     Ok(())
 }
@@ -9533,6 +9782,13 @@ async fn apply_update_plan(
                             ..Default::default()
                         };
                     }
+                    if !local_still_matches(&state, &item.relpath, &local).await {
+                        state.sync.log(format!(
+                            "Skipped audio replacement for {}: the local file changed; the next sync will pick it up",
+                            item.relpath
+                        ));
+                        return PushEffect::default();
+                    }
                     return match replace_audio_track(&state, &item.track_id, track_id, &item.relpath, &local, &resolver, &artwork_cache).await {
                         Ok(()) => PushEffect { audio: 1, ..Default::default() },
                         Err(err) => {
@@ -9543,8 +9799,16 @@ async fn apply_update_plan(
                 }
                 let mut pushed: Vec<String> = Vec::new();
                 let mut did_artwork = false;
+                let mut pushed_artwork_id: Option<i64> = None;
                 let mut errors: Vec<String> = Vec::new();
                 if item.action == "metadata" && !item.fields.is_empty() {
+                    if !local_still_matches(&state, &item.relpath, &local).await {
+                        state.sync.log(format!(
+                            "Skipped metadata update for {}: the local file changed; the next sync will pick it up",
+                            item.relpath
+                        ));
+                        return PushEffect::default();
+                    }
                     let standard_fields: Vec<String> = item
                         .fields
                         .iter()
@@ -9564,10 +9828,22 @@ async fn apply_update_plan(
                         }
                     }
                 }
+                let mut cover_skipped_for_change = false;
                 if errors.is_empty() && (item.artwork || item.action == "artwork") {
-                    match push_artwork(&state, track_id, &local, &artwork_cache).await {
-                        Ok(_) => did_artwork = true,
-                        Err(err) => errors.push(format!("cover: {err}")),
+                    if local_still_matches(&state, &item.relpath, &local).await {
+                        match push_artwork(&state, track_id, &local, &artwork_cache).await {
+                            Ok(id) => {
+                                did_artwork = true;
+                                pushed_artwork_id = Some(id);
+                            }
+                            Err(err) => errors.push(format!("cover: {err}")),
+                        }
+                    } else {
+                        cover_skipped_for_change = true;
+                        state.sync.log(format!(
+                            "Skipped cover update for {}: the local file changed; the next sync will pick it up",
+                            item.relpath
+                        ));
                     }
                 }
                 if !errors.is_empty() {
@@ -9586,6 +9862,9 @@ async fn apply_update_plan(
                         }),
                     );
                     return PushEffect { failed: 1, last_error: Some(msg), ..Default::default() };
+                }
+                if pushed.is_empty() && !did_artwork && cover_skipped_for_change {
+                    return PushEffect::default();
                 }
                 if !pushed.is_empty() {
                     state.sync.log(format!("Updated metadata in iBroadcast: {} - {} ({})", item.artist, item.title, pushed.join(", ")));
@@ -9624,6 +9903,7 @@ async fn apply_update_plan(
                         relpath: item.relpath.clone(),
                         local,
                         pushed,
+                        artwork_id: pushed_artwork_id,
                         artist: item.artist.clone(),
                         title: item.title.clone(),
                     }),
@@ -10150,25 +10430,19 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
                         match write {
                             Err(error) => CoverFixOutcome::Failed { candidate: cand, error },
                             Ok(()) => {
-                                let saved = match state.store.get_sync_map(&cand.track_id) {
-                                    Some(mut row) => {
-                                        row.props.has_cover = true;
-                                        row.props.cover_hash = hash;
-                                        row.remote.artwork_id = cand.artwork_id;
-                                        row.remote.artwork_pending = false;
-                                        if row.downtify_id.is_empty() {
-                                            row.downtify_id = cand.downtify_id.clone();
-                                        }
-                                        row.updated_at = now_iso();
-                                        let mut saved = state.store.set_sync_map(&row);
-                                        if saved.is_err() {
-                                            saved = state.store.set_sync_map(&row);
-                                        }
-                                        saved.map_err(|err| {
-                                            format!("cover was written, but the map could not be saved: {err}")
-                                        })
+                                let saved = match state.store.update_sync_map(&cand.track_id, |row| {
+                                    row.props.has_cover = true;
+                                    row.props.cover_hash = hash.clone();
+                                    row.remote.artwork_id = cand.artwork_id;
+                                    row.remote.artwork_pending = false;
+                                    if row.downtify_id.is_empty() {
+                                        row.downtify_id = cand.downtify_id.clone();
                                     }
-                                    None => Err("cover was written, but the map entry is gone".to_string()),
+                                    true
+                                }) {
+                                    Ok(true) => Ok(()),
+                                    Ok(false) => Err("cover was written, but the map entry is gone".to_string()),
+                                    Err(err) => Err(format!("cover was written, but the map could not be saved: {err}")),
                                 };
                                 match saved {
                                     Ok(()) => CoverFixOutcome::Fixed { candidate: cand },

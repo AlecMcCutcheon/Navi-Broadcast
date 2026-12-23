@@ -28,7 +28,11 @@ pub const K_STATE: &str = "playlist_sync_state";
 pub const K_STATUS: &str = "playlist_sync_status";
 const LIKED_NAME: &str = "Downtify Liked Songs";
 
-static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes every iBroadcast playlist track-list write (track lists and
+/// playlist folders). Lock order: playlists (`SYNC_LOCK`), then
+/// `folders::FOLDER_LOCK`, then `AppState::sync_map_lock`. Never take this
+/// lock twice: tokio mutexes are not reentrant.
+pub(crate) static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// One Downtify playlist linked to one iBroadcast playlist, with the source
