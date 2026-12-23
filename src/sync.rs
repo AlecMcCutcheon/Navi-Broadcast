@@ -3428,7 +3428,7 @@ struct LocalSnapshot {
     cover: Option<(Vec<u8>, String)>,
 }
 
-fn md5_file(path: &Path) -> Option<String> {
+pub(crate) fn md5_file(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Md5::new();
@@ -3720,6 +3720,9 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
             // it is stale: the track was deleted, or a move plus tag edit gave the
             // file a new ID. Clearing it lets the next link pass match the song again.
             if !row.downtify_id.is_empty() && !by_id.contains_key(row.downtify_id.as_str()) {
+                // Remember the old ID before clearing it: after a Downtify
+                // merge the old ID can still name the kept file.
+                crate::dedupe::remember_dead_downtify_id(state, &row.track_id, &row.downtify_id);
                 row.downtify_id.clear();
                 row.updated_at = now_iso();
                 let _ = state.store.set_sync_map(&row);
@@ -5694,7 +5697,21 @@ async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
             continue;
         }
         let Ok(old_id) = old_key.parse::<i64>() else { continue };
-        let abs = state.cfg.music_dir.join(&p.relpath);
+        let shared = state.cfg.music_dir.join(&p.relpath);
+        let source = if shared.is_file() {
+            Ok((shared, None))
+        } else if crate::downtify::is_outside_shared_folder(&p.relpath) {
+            upload_source_path(state, &p.relpath, &format!("resume-{}", p.new_id)).await
+        } else {
+            Err(anyhow::anyhow!("file is missing"))
+        };
+        let (abs, _temp) = match source {
+            Ok(value) => value,
+            Err(err) => {
+                state.sync.log(format!("Earlier replacement for {} cannot continue: {err}", p.relpath));
+                continue;
+            }
+        };
         let task_abs = abs.clone();
         let task_rel = p.relpath.clone();
         let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
@@ -5705,7 +5722,7 @@ async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
         let resolver = ArtistResolver::new(&live);
         let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         match finish_replacement(state, &old_key, old_id, p.new_id, &p.relpath, &local, &resolver, &artwork_cache).await {
-            Ok(()) => resumed += 1,
+            Ok(_) => resumed += 1,
             Err(err) => state.sync.log(format!("Could not finish earlier replacement for {}: {err}", p.relpath)),
         }
     }
@@ -5735,9 +5752,33 @@ async fn replace_audio_track(
     resolver: &ArtistResolver,
     artwork_cache: &ArtworkCache,
 ) -> Result<()> {
+    let abs = state.cfg.music_dir.join(relpath);
+    replace_audio_track_from(state, track_id, old_id, relpath, &abs, local, resolver, artwork_cache)
+        .await
+        .map(|_| ())
+}
+
+/// Upload audio from `abs` as a new iBroadcast track in place of `old_id`.
+/// `relpath` is the Downtify library path saved in the sync map. Returns the
+/// new track ID and the number of iBroadcast playlists updated.
+async fn replace_audio_track_from(
+    state: &Arc<AppState>,
+    track_id: &str,
+    old_id: i64,
+    relpath: &str,
+    abs: &Path,
+    local: &LocalSnapshot,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
+) -> Result<(i64, usize)> {
     let pending = load_pending(state);
     if let Some(p) = pending.get(track_id) {
-        return finish_replacement(state, track_id, old_id, p.new_id, &p.relpath, local, resolver, artwork_cache).await;
+        let new_id = p.new_id;
+        let pending_rel = p.relpath.clone();
+        let playlists =
+            finish_replacement(state, track_id, old_id, new_id, &pending_rel, local, resolver, artwork_cache)
+                .await?;
+        return Ok((new_id, playlists));
     }
     // Do not upload audio that iBroadcast already has. This also catches an earlier
     // upload that timed out locally but did reach iBroadcast. If the checksum
@@ -5750,9 +5791,8 @@ async fn replace_audio_track(
     if md5s.contains(&local.md5.to_lowercase()) {
         bail!("this audio is already in iBroadcast (same file checksum), so it was not uploaded again; check iBroadcast for an existing copy");
     }
-    let abs = state.cfg.music_dir.join(relpath);
     let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
-    let new_id = match state.ib.upload_audio(&abs, &filename, relpath).await? {
+    let new_id = match state.ib.upload_audio(abs, &filename, relpath).await? {
         crate::ibclient::UploadAudioResult::Accepted(Some(id)) => id,
         crate::ibclient::UploadAudioResult::Accepted(None) => {
             bail!("iBroadcast accepted the upload but did not name the new track. Check iBroadcast before the next sync.");
@@ -5767,7 +5807,114 @@ async fn replace_audio_track(
         pending.insert(track_id.to_string(), PendingReplacement { new_id, relpath: relpath.to_string() });
         save_pending(state, &pending);
     }
-    finish_replacement(state, track_id, old_id, new_id, relpath, local, resolver, artwork_cache).await
+    let playlists = finish_replacement(state, track_id, old_id, new_id, relpath, local, resolver, artwork_cache).await?;
+    Ok((new_id, playlists))
+}
+
+/// Outcome of replacing one iBroadcast track with a Downtify file.
+pub struct ReplaceOutcome {
+    pub new_track_id: i64,
+    pub playlists_updated: usize,
+}
+
+/// Make one iBroadcast track match a live Downtify file after Downtify's
+/// duplicate merge kept a different file. If the audio is already the same,
+/// only the local map rows move to the kept file. Otherwise the kept file is
+/// uploaded as a new iBroadcast track, the old track is trashed, playlists move
+/// to the new track, and map/download rows follow it.
+pub async fn replace_mapped_audio_with_file(
+    state: &Arc<AppState>,
+    old_key: &str,
+    old_id: i64,
+    live_downtify_id: &str,
+    live_file: &str,
+) -> Result<ReplaceOutcome> {
+    let relpath = crate::downtify::normalize_rel(live_file);
+    if relpath.is_empty() || crate::downtify::is_incomplete_path(&relpath) {
+        bail!("file is in an incomplete folder and is not changed: {live_file}");
+    }
+    let shared = state.cfg.music_dir.join(&relpath);
+    let (abs, temp) = if shared.is_file() {
+        (shared, None)
+    } else if crate::downtify::is_outside_shared_folder(&relpath) {
+        let tmp = upload_temp_path(state, live_downtify_id, &relpath);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        let guard = TempSource { path: tmp.clone() };
+        crate::downtify::download_media(state, &relpath, &tmp)
+            .await
+            .with_context(|| format!("could not read the kept file from Downtify: {relpath}"))?;
+        (tmp, Some(guard))
+    } else {
+        bail!("the kept file is missing from the shared music folder: {relpath}");
+    };
+    let meta = std::fs::metadata(&abs).ok();
+    let task_abs = abs.clone();
+    let task_rel = relpath.clone();
+    let local = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel))
+        .await
+        .unwrap_or(None)
+        .with_context(|| format!("could not read the kept audio file: {relpath}"))?;
+    let old_row = state.store.get_sync_map(old_key);
+    let same_as_old = !load_pending(state).contains_key(old_key)
+        && old_row
+            .as_ref()
+            .map(|row| !row.audio_md5.trim().is_empty() && row.audio_md5.trim().eq_ignore_ascii_case(&local.md5))
+            .unwrap_or(false);
+    if same_as_old {
+        if let Some(mut row) = old_row {
+            let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(local.size);
+            let mtime = meta.as_ref().map(mtime_of).unwrap_or(local.mtime);
+            let ctime = meta.as_ref().map(crate::util::file_ctime).unwrap_or(local.ctime);
+            row.relpath = relpath.clone();
+            row.downtify_id = live_downtify_id.to_string();
+            row.audio_md5 = local.md5.clone();
+            row.file_size = size;
+            row.file_mtime = mtime;
+            row.file_ctime = ctime;
+            row.props = local.props.clone();
+            row.local_meta = local.meta.clone();
+            row.updated_at = now_iso();
+            state.store.set_sync_map(&row)?;
+            let quality = state
+                .store
+                .all_downloads()
+                .get(old_key)
+                .map(|d| d.quality.clone())
+                .unwrap_or_else(|| {
+                    if crate::downtify::is_outside_shared_folder(&relpath) {
+                        "downtify".to_string()
+                    } else {
+                        "existing".to_string()
+                    }
+                });
+            let _ = state.store.set_download(old_key, &relpath, size, mtime, &quality);
+            state.sync.log(format!(
+                "iBroadcast track {old_id} already has the same audio as Downtify's kept file {relpath}; updated its map row without uploading"
+            ));
+            return Ok(ReplaceOutcome { new_track_id: old_id, playlists_updated: 0 });
+        }
+    }
+    let live = state.library.snapshot();
+    let resolver = ArtistResolver::new(&live);
+    let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let result =
+        replace_audio_track_from(state, old_key, old_id, &relpath, &abs, &local, &resolver, &artwork_cache).await;
+    // finish_replacement saves the new map row with the old Downtify ID. Point
+    // it at the kept Downtify file, also when only the playlist update failed.
+    let new_id_for_map = match &result {
+        Ok((id, _)) => Some(*id),
+        Err(_) => load_pending(state).get(old_key).map(|p| p.new_id),
+    };
+    if let Some(new_id) = new_id_for_map {
+        if let Some(mut row) = state.store.get_sync_map(&new_id.to_string()) {
+            row.downtify_id = live_downtify_id.to_string();
+            row.relpath = relpath.clone();
+            let _ = state.store.set_sync_map(&row);
+        }
+    }
+    drop(temp);
+    let (new_track_id, playlists_updated) = result?;
+    Ok(ReplaceOutcome { new_track_id, playlists_updated })
 }
 
 /// Second half of an audio replacement: tags, cover, rating, trash, playlists, map.
@@ -5781,7 +5928,7 @@ async fn finish_replacement(
     local: &LocalSnapshot,
     resolver: &ArtistResolver,
     artwork_cache: &ArtworkCache,
-) -> Result<()> {
+) -> Result<usize> {
     let live = state.library.snapshot();
     let playlists = playlists_with_track(&live, old_id);
     let old_track = live.track(old_key).cloned();
@@ -5855,11 +6002,15 @@ async fn finish_replacement(
     }
     // Point playlists at the new track.
     let mut playlist_error: Option<String> = None;
+    let mut playlists_updated = 0usize;
     for (pid, tracks) in &playlists {
         let updated: Vec<i64> = tracks.iter().map(|id| if *id == old_id { new_id } else { *id }).collect();
-        if let Err(err) = state.ib.playlist_update(*pid, Some(&updated), None, None).await {
-            state.sync.log(format!("Replaced track in iBroadcast, but could not update playlist {pid}: {err}"));
-            playlist_error = Some(format!("playlist {pid}: {err}"));
+        match state.ib.playlist_update(*pid, Some(&updated), None, None).await {
+            Ok(()) => playlists_updated += 1,
+            Err(err) => {
+                state.sync.log(format!("Replaced track in iBroadcast, but could not update playlist {pid}: {err}"));
+                playlist_error = Some(format!("playlist {pid}: {err}"));
+            }
         }
     }
     let _ = state.library.refresh(&state.ib, true, 0).await;
@@ -5877,7 +6028,14 @@ async fn finish_replacement(
         .get(old_key)
         .map(|d| d.quality.clone())
         .unwrap_or_else(|| "orig".to_string());
-    let old_downtify_id = state.store.get_sync_map(old_key).map(|r| r.downtify_id).unwrap_or_default();
+    // On a retry the old row is already gone; keep the Downtify ID saved on
+    // the new row (such as the kept file after a Downtify merge).
+    let old_downtify_id = state
+        .store
+        .get_sync_map(old_key)
+        .map(|r| r.downtify_id)
+        .or_else(|| state.store.get_sync_map(&new_key).map(|r| r.downtify_id))
+        .unwrap_or_default();
     state.store.set_download(&new_key, relpath, size, mtime, &old_quality)?;
     state.store.delete_download(old_key);
     state.store.delete_sync_map(old_key);
@@ -5906,9 +6064,9 @@ async fn finish_replacement(
     }
     state.sync.log(format!(
         "Replaced audio in iBroadcast: {relpath} (new track {new_id}; old track {old_id} moved to trash{})",
-        if playlists.is_empty() { String::new() } else { format!("; {} playlist(s) updated", playlists.len()) }
+        if playlists_updated == 0 { String::new() } else { format!("; {playlists_updated} playlist(s) updated") }
     ));
-    Ok(())
+    Ok(playlists_updated)
 }
 
 // -- Upload new Downtify songs to iBroadcast ---------------------------------
@@ -6012,6 +6170,11 @@ pub struct UploadPlan {
     /// Unlinked Downtify files whose path is inside an `incomplete` folder.
     #[serde(default)]
     pub incomplete_skipped: usize,
+    /// Downtify copies that its duplicate review would merge into another
+    /// file. Only the copy Downtify recommends keeping is uploaded; the rest
+    /// wait until the merge is done in Downtify.
+    #[serde(default)]
+    pub pending_merge_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -6032,6 +6195,8 @@ pub struct UploadReport {
     pub duplicates_skipped: usize,
     #[serde(default)]
     pub incomplete_skipped: usize,
+    #[serde(default)]
+    pub pending_merge_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -6226,13 +6391,17 @@ impl UploadClaims {
 /// folders (through `GET /media/<path>`), or nowhere.
 pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadPlan {
     let mut plan = UploadPlan { enabled: two_way_enabled(state), ..Default::default() };
+    // Copies that Downtify's duplicate review would merge into another file.
+    // Their map rows must not hide the recommended copy: upload sync uploads
+    // only the copy Downtify suggests keeping while the group waits for merge.
+    let pending_merge = crate::dedupe::duplicate_keepers(&snap.tracks);
     // A Downtify ID in the map counts as linked, the same rule Library & sync
     // status uses (a trashed iBroadcast copy shows there as "iBroadcast song gone").
     let linked: HashSet<String> = state
         .store
         .all_sync_map()
         .into_values()
-        .filter(|r| !r.downtify_id.is_empty())
+        .filter(|r| !r.downtify_id.is_empty() && !pending_merge.contains_key(&r.downtify_id))
         .map(|r| r.downtify_id)
         .collect();
     // Signatures of songs already linked in the map. A duplicate Downtify copy
@@ -6258,6 +6427,7 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         let map = state.store.all_sync_map();
         for row in map.values() {
             if row.downtify_id.is_empty()
+                || pending_merge.contains_key(&row.downtify_id)
                 || crate::downtify::is_incomplete_path(&row.relpath)
                 || incomplete_downtify.contains(row.downtify_id.as_str())
             {
@@ -6317,6 +6487,10 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         plan.only_downtify += 1;
         if crate::downtify::is_incomplete_path(&file) {
             plan.incomplete_skipped += 1;
+            continue;
+        }
+        if pending_merge.contains_key(&d.id) {
+            plan.pending_merge_skipped += 1;
             continue;
         }
         let ck = crate::dedupe::content_key(&d.file, d.size);
@@ -6398,6 +6572,12 @@ fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
         state.sync.log(format!(
             "Upload to iBroadcast: skipped {} track(s) in an incomplete folder",
             plan.incomplete_skipped
+        ));
+    }
+    if plan.pending_merge_skipped > 0 {
+        state.sync.log(format!(
+            "Upload to iBroadcast: skipped {} duplicate copy(ies) waiting for Downtify's duplicate merge; only the copy Downtify recommends keeping is uploaded",
+            plan.pending_merge_skipped
         ));
     }
 }
@@ -7399,10 +7579,22 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
     if r.unavailable > 0 {
         m.push_str(&format!(" {} Downtify song(s) have no readable file.", r.unavailable));
     }
+    if !dry && r.pending_merge_skipped > 0 {
+        m.push_str(&format!(
+            " {} duplicate Downtify copy(ies) wait for Downtify's duplicate merge and were skipped.",
+            r.pending_merge_skipped
+        ));
+    }
     if r.incomplete_skipped > 0 {
         m.push_str(&format!(
             " {} Downtify song(s) in an incomplete folder were skipped.",
             r.incomplete_skipped
+        ));
+    }
+    if dry && r.pending_merge_skipped > 0 {
+        m.push_str(&format!(
+            " {} duplicate Downtify copy(ies) wait for Downtify's duplicate merge and are skipped.",
+            r.pending_merge_skipped
         ));
     }
     m
@@ -7640,6 +7832,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     report.uploadable = plan.items.len();
     report.duplicates_skipped = plan.duplicates_skipped;
     report.incomplete_skipped = plan.incomplete_skipped;
+    report.pending_merge_skipped = plan.pending_merge_skipped;
     report.in_shared_folder = plan.in_shared_folder;
     report.from_downtify = plan.from_downtify;
     report.unavailable = plan.unavailable;
@@ -7657,6 +7850,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
             "from_downtify": plan.from_downtify,
             "unavailable": plan.unavailable,
             "incomplete_skipped": plan.incomplete_skipped,
+            "pending_merge_skipped": plan.pending_merge_skipped,
             "items": plan.items.iter().map(|i| json!({
                 "downtify_id": i.downtify_id,
                 "title": i.title,
@@ -7747,6 +7941,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     report.uploadable = plan2.items.len();
     report.duplicates_skipped = plan2.duplicates_skipped;
     report.incomplete_skipped = plan2.incomplete_skipped;
+    report.pending_merge_skipped = plan2.pending_merge_skipped;
     report.remaining = plan2.items.len();
     report.result = if stopped_for_dry {
         "dry-run".to_string()

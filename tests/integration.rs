@@ -96,6 +96,8 @@ struct Fake {
     stream_calls: Vec<String>,
     api_calls: Vec<String>,
     dwn_tracks: Vec<Value>,
+    // Downtify merge aliases: old track ID -> kept track ID.
+    dwn_aliases: HashMap<String, String>,
     dwn_users: Vec<String>,
     dwn_usernames_enabled: bool,
     dwn_playlists: Vec<Value>,
@@ -924,6 +926,36 @@ fn fake_scan_dwn(f: &mut Fake) {
     }
 }
 
+/// Add the playlist names for each track the way Downtify's library API does.
+fn with_dwn_playlists(tracks: &[Value], playlists: &[Value]) -> Vec<Value> {
+    tracks
+        .iter()
+        .map(|track| {
+            let id = track["id"].as_str().unwrap_or("");
+            let names: Vec<String> = playlists
+                .iter()
+                .filter_map(|playlist| {
+                    let has = playlist["track_ids"]
+                        .as_array()
+                        .map(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+                        .unwrap_or(false);
+                    if !has {
+                        return None;
+                    }
+                    let name = playlist["display_name"]
+                        .as_str()
+                        .or_else(|| playlist["name"].as_str())
+                        .unwrap_or("");
+                    (!name.is_empty()).then(|| name.to_string())
+                })
+                .collect();
+            let mut row = track.clone();
+            row["playlists"] = json!(names);
+            row
+        })
+        .collect()
+}
+
 async fn fake_dwn_library(
     State(fake): State<FakeRef>,
     headers: HeaderMap,
@@ -947,7 +979,7 @@ async fn fake_dwn_library(
     let cursor = f.dwn_cursor;
     let full = since <= 0 || since > cursor;
     if full {
-        let tracks = f.dwn_tracks.clone();
+        let tracks = with_dwn_playlists(&f.dwn_tracks, &f.dwn_playlists);
         f.dwn_pending.clear();
         (
             StatusCode::OK,
@@ -955,13 +987,40 @@ async fn fake_dwn_library(
         )
             .into_response()
     } else {
-        let tracks = if since < cursor { std::mem::take(&mut f.dwn_pending) } else { Vec::new() };
+        let pending = if since < cursor { std::mem::take(&mut f.dwn_pending) } else { Vec::new() };
+        let tracks = with_dwn_playlists(&pending, &f.dwn_playlists);
         (
             StatusCode::OK,
             Json(json!({"cursor": cursor, "full": false, "tracks": tracks, "deleted": []})),
         )
             .into_response()
     }
+}
+
+/// Downtify's track lookup keeps merged IDs working: an old track ID answers
+/// with the row of the file it was merged into.
+async fn fake_dwn_track(State(fake): State<FakeRef>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let f = fake.lock().unwrap();
+    if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
+    }
+    let kept_id = if f.dwn_tracks.iter().any(|track| track["id"] == id) {
+        Some(id.clone())
+    } else {
+        f.dwn_aliases.get(&id).cloned()
+    };
+    let Some(row) = kept_id
+        .and_then(|kept| f.dwn_tracks.iter().find(|track| track["id"] == kept))
+        .cloned()
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Track not found"}))).into_response();
+    };
+    let Some(mut row) = row.as_object().cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": "Track not found"}))).into_response();
+    };
+    row.insert("id".to_string(), json!(id));
+    Json(Value::Object(row)).into_response()
 }
 
 async fn fake_dwn_users(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
@@ -1204,6 +1263,7 @@ fn fake_router(fake: FakeRef) -> Router {
         .route("/downtify/api/auth/token", post(fake_dwn_token))
         .route("/downtify/api/me", get(fake_dwn_me))
         .route("/downtify/api/v1/library", get(fake_dwn_library))
+        .route("/downtify/api/v1/tracks/{id}", get(fake_dwn_track))
         .route("/downtify/api/users", get(fake_dwn_users))
         .route("/downtify/api/v1/usernames", get(fake_dwn_usernames))
         .route("/downtify/api/v1/playlists", get(fake_dwn_playlists).post(fake_dwn_playlist_create))
@@ -4318,21 +4378,30 @@ async fn upload_skips_same_run_tag_duplicate() {
     let ch = cookie_header(&cookie);
     seed_upload_base(&ctx, &cookie).await;
 
-    // Different audio bytes and file names, same track number, title, artist
-    // and album: iBroadcast would remove one as a tag duplicate.
+    // Different audio bytes and file names, same embedded track number, title,
+    // artist and album: iBroadcast would remove one as a tag duplicate. The
+    // lengths differ by more than 3 seconds so they are not a Downtify Doctor
+    // duplicate group.
     let rel1 = "Twin Tag/One/Twin Artist - Twin Tag Song.wav";
-    let rel2 = "Twin Tag/Two/Twin Artist - Twin Tag Song.wav";
+    let rel2 = "Twin Tag/Two/Twin Artist - Twin Tag Song (alt).wav";
     for (rel, freq) in [(rel1, 600.0), (rel2, 610.0)] {
         let abs = ctx.music_dir.join(rel);
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
         std::fs::write(&abs, make_wav(1, freq)).unwrap();
+        edit_tags(&abs, |tag| {
+            use lofty::tag::Accessor as _;
+            tag.set_title("Twin Tag Song".to_string());
+            tag.set_artist("Twin Artist".to_string());
+            tag.set_album("Album T".to_string());
+            tag.set_track(1);
+        });
     }
     {
         let mut f = ctx.fake.lock().unwrap();
         f.upload_delay_ms = 40;
         f.dwn_tracks = base_dwn_tracks(vec![
             dwn_track("t_tag1", rel1, "Twin Tag Song", "Twin Artist", "Album T", 1.0),
-            dwn_track("t_tag2", rel2, "Twin Tag Song", "Twin Artist", "Album T", 1.0),
+            dwn_track("t_tag2", rel2, "Twin Tag Song", "Twin Artist", "Album T", 5.0),
         ]);
     }
     connect_downtify(&ctx, &cookie).await;
@@ -7634,7 +7703,7 @@ async fn download_worker_skips_a_song_that_is_mapped_before_it_starts() {
 }
 
 #[tokio::test]
-async fn duplicate_cleanup_removes_files_and_trashes_extra_ibroadcast_copy() {
+async fn duplicate_check_matches_downtify_doctor_and_changes_no_downtify_files() {
     let ctx = setup_ctx().await;
     let cookie = setup_admin(&ctx).await;
     let ch = cookie_header(&cookie);
@@ -7651,10 +7720,10 @@ async fn duplicate_cleanup_removes_files_and_trashes_extra_ibroadcast_copy() {
     let orig_rel = "The Band/First Album/The Band - Server Song.wav";
     let dup_rel = "The Band/First Album/Unknown/The Band - Server Song copy.wav";
     let dup2_rel = "The Band/First Album/Other/The Band - Server Song.wav";
-    for rel in [dup_rel, dup2_rel] {
+    for (rel, freq) in [(dup_rel, 440.0), (dup2_rel, 445.0)] {
         let abs = ctx.music_dir.join(rel);
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
-        std::fs::write(&abs, make_wav(2, 440.0)).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
     }
     {
         let mut f = ctx.fake.lock().unwrap();
@@ -7699,16 +7768,28 @@ async fn duplicate_cleanup_removes_files_and_trashes_extra_ibroadcast_copy() {
                 track["size"] = json!(meta.len() as i64);
             }
         }
-        f.dwn_playlists = vec![json!({
-            "name": "Favorites",
-            "display_name": "Favorites",
-            "liked": false,
-            "manual": true,
-            "mine": true,
-            "can_edit_tracks": true,
-            "owner": "admin",
-            "track_ids": ["t_dup"]
-        })];
+        f.dwn_playlists = vec![
+            json!({
+                "name": "Favorites",
+                "display_name": "Favorites",
+                "liked": false,
+                "manual": true,
+                "mine": true,
+                "can_edit_tracks": true,
+                "owner": "admin",
+                "track_ids": ["t_dup"]
+            }),
+            json!({
+                "name": "Keepers",
+                "display_name": "Keepers",
+                "liked": false,
+                "manual": true,
+                "mine": true,
+                "can_edit_tracks": true,
+                "owner": "admin",
+                "track_ids": ["t_orig"]
+            }),
+        ];
         f.dwn_likes = vec!["t_dup".to_string()];
     }
     connect_downtify(&ctx, &cookie).await;
@@ -7730,11 +7811,22 @@ async fn duplicate_cleanup_removes_files_and_trashes_extra_ibroadcast_copy() {
         .collect();
     assert!(extras.contains(&dup_rel) && extras.contains(&dup2_rel), "{plan}");
     assert_eq!(plan["groups"][0]["keep_ibroadcast_id"], json!("101"), "{plan}");
+    assert_eq!(plan["groups"][0]["keep_playlists"], json!(["Keepers"]), "{plan}");
     assert_eq!(plan["groups"][0]["extra_ibroadcast_ids"], json!(["104"]), "{plan}");
+    // Files are listed in Downtify's Doctor order: largest first, then path.
+    assert_eq!(plan["groups"][0]["files"].as_array().unwrap().len(), 3, "{plan}");
+    assert_eq!(plan["groups"][0]["files"][0]["file"], json!(orig_rel), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][0]["playlists"], json!(["Keepers"]), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][0]["keep"], json!(true), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][1]["file"], json!(dup2_rel), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][1]["playlists"], json!([]), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][2]["file"], json!(dup_rel), "{plan}");
+    assert_eq!(plan["groups"][0]["files"][2]["playlists"], json!(["Favorites"]), "{plan}");
 
-    // Upload sync skips the unlinked duplicate copy instead of uploading it.
+    // Upload sync skips the unlinked duplicate copy that waits for the merge.
     let (_, up_prev, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
-    assert_eq!(up_prev["uploads"]["duplicates_skipped"], json!(1), "{up_prev}");
+    assert_eq!(up_prev["uploads"]["duplicates_skipped"], json!(0), "{up_prev}");
+    assert_eq!(up_prev["uploads"]["pending_merge_skipped"], json!(2), "{up_prev}");
     assert_eq!(up_prev["uploads"]["items"].as_array().unwrap().len(), 0, "{up_prev}");
 
     // What-if only previews.
@@ -7749,47 +7841,42 @@ async fn duplicate_cleanup_removes_files_and_trashes_extra_ibroadcast_copy() {
     let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
     assert_eq!(status, StatusCode::OK);
 
+    // Unmerged duplicate groups are reported only: no Downtify file, playlist,
+    // like or merge record changes, and no iBroadcast track is trashed.
     let (status, done, _) = json_call(&ctx.app, "POST", "/api/library/dedupe", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "dedupe: {done}");
     let report = &done["report"];
-    assert_eq!(report["result"], json!("completed"), "{done}");
-    assert_eq!(report["deleted_files"], json!(2), "{report}");
-    assert_eq!(report["trashed_ibroadcast"], json!(1), "{report}");
-    assert_eq!(report["removed_map_rows"], json!(1), "{report}");
+    assert_eq!(report["result"], json!("nothing to do"), "{done}");
+    assert_eq!(report["groups"], json!(1), "{report}");
+    assert_eq!(report["extra_files"], json!(2), "{report}");
+    assert_eq!(report["trashed_ibroadcast"], json!(0), "{report}");
+    assert_eq!(report["replaced_ibroadcast"], json!(0), "{report}");
+    assert_eq!(report["removed_map_rows"], json!(0), "{report}");
     assert_eq!(report["relinked_maps"], json!(0), "{report}");
-    assert_eq!(report["playlist_updates"], json!(2), "{report}");
-    assert!(!ctx.music_dir.join(dup_rel).exists(), "extra copy deleted");
-    assert!(!ctx.music_dir.join(dup2_rel).exists(), "unlinked extra copy deleted");
-    assert!(ctx.music_dir.join(orig_rel).is_file(), "kept copy stays");
+    assert_eq!(report["playlist_updates"], json!(0), "{report}");
+    assert!(ctx.music_dir.join(dup_rel).is_file(), "extra copy stays for Downtify's merge");
+    assert!(ctx.music_dir.join(dup2_rel).is_file(), "unlinked extra copy stays for Downtify's merge");
+    assert!(ctx.music_dir.join(orig_rel).is_file(), "recommended copy stays");
     {
         let f = ctx.fake.lock().unwrap();
-        assert!(
-            f.dwn_tracks.iter().all(|t| t["id"] != "t_dup" && t["id"] != "t_dup2"),
-            "extra Downtify tracks removed: {:?}",
-            f.dwn_tracks
-        );
-        assert!(f.dwn_tracks.iter().any(|t| t["id"] == "t_orig"));
-        assert!(f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "extra iBroadcast track trashed");
-        assert_eq!(f.playlists[&501].tracks, vec![101], "iBroadcast playlist moved to kept track");
+        assert!(f.dwn_deletes.is_empty(), "Navi-Broadcast must not delete Downtify files");
+        assert!(f.dwn_playlist_writes.is_empty(), "Navi-Broadcast must not edit Downtify playlists or likes");
+        assert!(f.dwn_events.iter().all(|e| e != "reconcile"), "Navi-Broadcast must not reconcile Downtify");
+        assert_eq!(f.dwn_tracks.len(), 3, "all Downtify tracks stay: {:?}", f.dwn_tracks);
+        assert_eq!(f.dwn_likes, vec!["t_dup".to_string()], "Downtify likes unchanged");
         let favorites = f.dwn_playlists.iter().find(|p| p["name"] == "Favorites").unwrap();
-        let fav_tracks: Vec<&str> = favorites["track_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert_eq!(fav_tracks, vec!["t_orig"], "Downtify playlist moved to kept track");
-        assert!(f.dwn_likes.contains(&"t_orig".to_string()), "like moved to kept track: {:?}", f.dwn_likes);
-        assert!(f.dwn_events.iter().any(|e| e == "reconcile"), "library reconciled after delete");
+        assert_eq!(favorites["track_ids"], json!(["t_dup"]), "Downtify playlist unchanged");
+        assert!(!f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "extra iBroadcast track stays until the merge");
+        assert_eq!(f.playlists[&501].tracks, vec![104], "iBroadcast playlist unchanged until the merge");
     }
-    assert!(ctx.state.store.get_sync_map("104").is_none(), "extra iBroadcast map row removed");
-    let row101 = ctx.state.store.get_sync_map("101").expect("kept map row");
+    assert!(ctx.state.store.get_sync_map("104").is_some(), "extra iBroadcast map row stays until the merge");
+    let row101 = ctx.state.store.get_sync_map("101").expect("recommended map row");
     assert_eq!(row101.relpath, orig_rel);
     assert_eq!(row101.downtify_id, "t_orig");
 
     let (status, again, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "clean preview: {again}");
-    assert_eq!(again["plan"]["summary"]["groups"], json!(0), "{again}");
+    assert_eq!(again["plan"]["summary"]["groups"], json!(1), "{again}");
     assert_eq!(again["plan"]["summary"]["stale_ibroadcast"], json!(0), "{again}");
     let (_, plan_after, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
     assert_eq!(plan_after["plan"]["to_download"], json!(0), "{plan_after}");
@@ -7890,6 +7977,10 @@ async fn duplicate_cleanup_trashes_stale_ibroadcast_copy_and_relinks_old_map() {
     seed_map_at(&ctx, "101", "t_orig", orig_rel);
     seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song.wav");
     seed_map_at(&ctx, "105", "t_lost_old", "Old/Lost Artist - Lost Song.wav");
+    // Same base name and size as the moved live file: the audio is unchanged.
+    let mut row105_saved = ctx.state.store.get_sync_map("105").unwrap();
+    row105_saved.file_size = std::fs::metadata(&lost_abs).unwrap().len() as i64;
+    ctx.state.store.set_sync_map(&row105_saved).unwrap();
 
     let (status, preview, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "stale preview: {preview}");
@@ -7920,18 +8011,23 @@ async fn duplicate_cleanup_trashes_stale_ibroadcast_copy_and_relinks_old_map() {
     // the stale rows back to test that duplicate cleanup itself relinks them.
     seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song.wav");
     seed_map_at(&ctx, "105", "t_lost_old", "Old/Lost Artist - Lost Song.wav");
+    let mut row105_saved = ctx.state.store.get_sync_map("105").unwrap();
+    row105_saved.file_size = std::fs::metadata(&lost_abs).unwrap().len() as i64;
+    ctx.state.store.set_sync_map(&row105_saved).unwrap();
 
     let (status, done, _) = json_call(&ctx.app, "POST", "/api/library/dedupe", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "dedupe cleanup: {done}");
     let report = &done["report"];
     assert_eq!(report["result"], json!("completed"), "{done}");
-    assert_eq!(report["deleted_files"], json!(0), "{report}");
+    assert_eq!(report["replaced_ibroadcast"], json!(0), "{report}");
     assert_eq!(report["trashed_ibroadcast"], json!(1), "{report}");
     assert_eq!(report["relinked_maps"], json!(1), "{report}");
     assert_eq!(report["removed_map_rows"], json!(1), "{report}");
     assert_eq!(report["playlist_updates"], json!(1), "{report}");
     {
         let f = ctx.fake.lock().unwrap();
+        assert!(f.dwn_deletes.is_empty(), "Navi-Broadcast must not delete Downtify files");
+        assert!(f.dwn_playlist_writes.is_empty(), "Navi-Broadcast must not change Downtify playlists or likes");
         assert!(f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "duplicate iBroadcast track trashed");
         assert!(!f.tracks.iter().find(|t| t.id == 105).unwrap().trashed, "relinked iBroadcast track kept");
         assert_eq!(f.playlists[&501].tracks, vec![101], "playlist moved from stale duplicate to kept track");
@@ -7963,11 +8059,7 @@ async fn duplicate_cleanup_keeps_ibroadcast_track_when_playlist_update_fails() {
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
         std::fs::write(&abs, make_wav(1, freq)).unwrap();
     }
-    let orig_rel = "The Band/First Album/The Band - Server Song.wav";
-    let dup_rel = "The Band/First Album/Unknown/The Band - Server Song copy.wav";
-    let dup_abs = ctx.music_dir.join(dup_rel);
-    std::fs::create_dir_all(dup_abs.parent().unwrap()).unwrap();
-    std::fs::write(&dup_abs, make_wav(2, 440.0)).unwrap();
+    let keep_rel = "The Band/First Album/The Band - Server Song.wav";
     {
         let mut f = ctx.fake.lock().unwrap();
         f.ib_playlist_update_fails = true;
@@ -8001,10 +8093,14 @@ async fn duplicate_cleanup_keeps_ibroadcast_track_when_playlist_update_fails() {
                 folder: false,
             },
         );
-        f.dwn_tracks = vec![
-            dwn_track("t_orig", orig_rel, "Server Song", "The Band", "First Album", 2.0),
-            dwn_track("t_dup", dup_rel, "Server Song", "The Band", "First Album", 2.0),
-        ];
+        f.dwn_tracks = vec![dwn_track(
+            "t_keep",
+            keep_rel,
+            "Server Song",
+            "The Band",
+            "First Album",
+            2.0,
+        )];
         for track in &mut f.dwn_tracks {
             let rel = track["file"].as_str().unwrap().to_string();
             if let Ok(meta) = std::fs::metadata(ctx.music_dir.join(rel)) {
@@ -8013,20 +8109,21 @@ async fn duplicate_cleanup_keeps_ibroadcast_track_when_playlist_update_fails() {
         }
     }
     connect_downtify(&ctx, &cookie).await;
-    seed_map_at(&ctx, "101", "t_orig", orig_rel);
-    seed_map_at(&ctx, "104", "t_dup", dup_rel);
+    seed_map_at(&ctx, "101", "t_keep", keep_rel);
+    // Track 104's old file was merged away by Downtify. Track 101 is the
+    // healthy link for the kept file, so track 104 is an extra copy to trash.
+    seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song.wav");
 
     let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/dedupe", None, &ch).await;
     assert_eq!(status, StatusCode::OK, "first run: {first}");
     let report = &first["report"];
     assert_eq!(report["result"], json!("completed with errors"), "{report}");
     assert!(report["errors"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{report}");
-    assert_eq!(report["deleted_files"], json!(1), "{report}");
     assert_eq!(report["trashed_ibroadcast"], json!(0), "playlist failure must block the trash: {report}");
-    assert!(!dup_abs.exists(), "extra Downtify file is removed");
     assert!(!ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 104).unwrap().trashed, "extra iBroadcast track stays");
     assert_eq!(ctx.fake.lock().unwrap().playlists[&501].tracks, vec![104], "failed playlist update leaves old playlist");
     assert!(ctx.state.store.get_sync_map("104").is_some(), "map row kept for retry");
+    assert!(ctx.fake.lock().unwrap().dwn_deletes.is_empty(), "Downtify files are unchanged");
 
     // The next run retries the playlist move and then trashes the track.
     ctx.fake.lock().unwrap().ib_playlist_update_fails = false;
@@ -8039,6 +8136,336 @@ async fn duplicate_cleanup_keeps_ibroadcast_track_when_playlist_update_fails() {
     assert!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 104).unwrap().trashed, "extra track trashed after retry");
     assert_eq!(ctx.fake.lock().unwrap().playlists[&501].tracks, vec![101], "playlist moved to kept track");
     assert!(ctx.state.store.get_sync_map("104").is_none(), "map row removed after trash");
+}
+
+#[tokio::test]
+async fn duplicate_cleanup_replaces_ibroadcast_track_with_downtify_kept_file() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    for (rel, freq) in [
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", 550.0),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.mp3", 660.0),
+    ] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    let keep_rel = "The Band/First Album/The Band - Server Song.wav";
+    let keep_abs = ctx.music_dir.join(keep_rel);
+    std::fs::write(&keep_abs, make_wav(2, 500.0)).unwrap();
+    let keep_size = std::fs::metadata(&keep_abs).unwrap().len() as i64;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Server Song".into(),
+            artist_id: 1,
+            album_id: 1,
+            track: 1,
+            length: 2,
+            genre: "Rock".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 7,
+            mime: "audio/wav".into(),
+            file: "/128/old/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 1000,
+        });
+        f.playlists.insert(
+            501,
+            FPlaylist {
+                id: 501,
+                name: "Road Trip".into(),
+                tracks: vec![104],
+                description: String::new(),
+                public: false,
+                folder: false,
+            },
+        );
+        // Downtify merged the old duplicate t_old into t_keep and kept an alias.
+        f.dwn_tracks = vec![{
+            let mut track = dwn_track("t_keep", keep_rel, "Server Song", "The Band", "First Album", 2.0);
+            track["size"] = json!(keep_size);
+            track
+        }];
+        f.dwn_aliases.insert("t_old".to_string(), "t_keep".to_string());
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_map_at(&ctx, "104", "t_old", "Old/The Band - Server Song (old).wav");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "replace preview: {preview}");
+    let plan = &preview["plan"];
+    assert_eq!(plan["summary"]["groups"], json!(0), "{plan}");
+    assert_eq!(plan["summary"]["stale_ibroadcast"], json!(1), "{plan}");
+    assert_eq!(plan["summary"]["stale_to_replace"], json!(1), "{plan}");
+    let item = &plan["stale_ibroadcast"][0];
+    assert_eq!(item["ibroadcast_id"], json!("104"), "{item}");
+    assert_eq!(item["action"], json!("replace"), "{item}");
+    assert_eq!(item["live_downtify_id"], json!("t_keep"), "{item}");
+    assert_eq!(item["live_file"], json!(keep_rel), "{item}");
+
+    let (status, done, _) = json_call(&ctx.app, "POST", "/api/library/dedupe", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "replace run: {done}");
+    let report = &done["report"];
+    assert_eq!(report["result"], json!("completed"), "{report}");
+    assert_eq!(report["replaced_ibroadcast"], json!(1), "{report}");
+    assert_eq!(report["trashed_ibroadcast"], json!(0), "{report}");
+    assert_eq!(report["playlist_updates"], json!(1), "{report}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls, vec![keep_rel.to_string()], "the kept file was uploaded once");
+        assert!(f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "old iBroadcast track trashed");
+        let new_track = f.tracks.iter().find(|t| t.id == 2001).expect("uploaded kept file");
+        assert!(!new_track.trashed, "new track stays active");
+        assert_eq!(new_track.title, "Server Song");
+        assert_eq!(f.artists.get(&new_track.artist_id).map(String::as_str), Some("The Band"));
+        assert_eq!(f.albums.get(&new_track.album_id).unwrap().name, "First Album");
+        assert_eq!(f.orig.get(&2001), Some(&std::fs::read(&keep_abs).unwrap()), "kept audio uploaded");
+        assert_eq!(f.playlists[&501].tracks, vec![2001], "playlist moved to the new track");
+        assert!(f.dwn_deletes.is_empty(), "Navi-Broadcast must not delete Downtify files");
+        assert!(f.dwn_playlist_writes.is_empty(), "Navi-Broadcast must not change Downtify playlists or likes");
+        assert_eq!(f.dwn_tracks.len(), 1, "Downtify library unchanged");
+    }
+    assert!(ctx.state.store.get_sync_map("104").is_none(), "old map row removed");
+    let row = ctx.state.store.get_sync_map("2001").expect("new map row");
+    assert_eq!(row.downtify_id, "t_keep");
+    assert_eq!(row.relpath, keep_rel);
+    let download = ctx.state.store.all_downloads().get("2001").cloned().expect("new download row");
+    assert_eq!(download.relpath, keep_rel);
+    assert!(ctx.state.store.all_downloads().get("104").is_none(), "old download row removed");
+    assert!(ctx.state.store.get_setting("pending_replacements").is_none(), "no pending replacement left");
+
+    let (status, again, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "clean preview: {again}");
+    assert_eq!(again["plan"]["summary"]["groups"], json!(0), "{again}");
+    assert_eq!(again["plan"]["summary"]["stale_ibroadcast"], json!(0), "{again}");
+}
+
+#[tokio::test]
+async fn duplicate_upload_plan_uploads_only_downtify_recommended_copy() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel_a = "Dup Artist/Dup Album/A/Dup Artist - Dup Song.wav";
+    let rel_b = "Dup Artist/Dup Album/B/Dup Artist - Dup Song.wav";
+    let rel_keep = "Dup Artist/Dup Album/Z/Dup Artist - Dup Song.wav";
+    for (rel, freq) in [(rel_a, 510.0), (rel_b, 520.0), (rel_keep, 530.0)] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        // The smallest file is in the most playlists, so it is the copy
+        // Downtify's Doctor recommends keeping.
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t_a", rel_a, "Dup Song", "Dup Artist", "Dup Album", 1.0),
+            dwn_track("t_b", rel_b, "Dup Song", "Dup Artist", "Dup Album", 1.0),
+            dwn_track("t_keep", rel_keep, "Dup Song", "Dup Artist", "Dup Album", 1.0),
+        ]);
+        for track in &mut f.dwn_tracks {
+            let rel = track["file"].as_str().unwrap().to_string();
+            if let Ok(meta) = std::fs::metadata(ctx.music_dir.join(rel)) {
+                track["size"] = json!(meta.len() as i64);
+            }
+        }
+        f.dwn_playlists = vec![
+            json!({
+                "name": "P1", "display_name": "P1", "liked": false, "manual": true,
+                "mine": true, "can_edit_tracks": true, "owner": "admin",
+                "track_ids": ["t_a", "t_keep"]
+            }),
+            json!({
+                "name": "P2", "display_name": "P2", "liked": false, "manual": true,
+                "mine": true, "can_edit_tracks": true, "owner": "admin",
+                "track_ids": ["t_keep"]
+            }),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    let uploads = &preview["uploads"];
+    assert_eq!(uploads["pending_merge_skipped"], json!(2), "{uploads}");
+    assert_eq!(uploads["duplicates_skipped"], json!(0), "{uploads}");
+    let items = uploads["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{uploads}");
+    assert_eq!(items[0]["downtify_id"], json!("t_keep"), "{uploads}");
+    assert_eq!(items[0]["file"], json!(rel_keep), "{uploads}");
+
+    let (status, up, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {up}");
+    assert_eq!(up["report"]["result"], json!("completed"), "{up}");
+    assert_eq!(up["report"]["uploaded"], json!(1), "{up}");
+    assert_eq!(up["report"]["pending_merge_skipped"], json!(2), "{up}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls, vec![rel_keep.to_string()], "only the recommended copy is uploaded");
+    assert!(
+        ctx.state.store.all_sync_map().values().all(|r| r.downtify_id != "t_a" && r.downtify_id != "t_b"),
+        "extra copies are not linked while they wait for the merge"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_upload_plan_uploads_keeper_even_when_extra_copy_is_linked() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let keep_rel = "Dup Artist/Dup Album/Z/Dup Artist - Dup Song.wav";
+    let extra_rel = "Dup Artist/Dup Album/A/Dup Artist - Dup Song.wav";
+    for (rel, freq) in [(keep_rel, 540.0), (extra_rel, 550.0)] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    let keep_size = std::fs::metadata(ctx.music_dir.join(keep_rel)).unwrap().len() as i64;
+    let extra_size = std::fs::metadata(ctx.music_dir.join(extra_rel)).unwrap().len() as i64;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = base_dwn_tracks(vec![
+            {
+                let mut track = dwn_track("t_keep", keep_rel, "Dup Song", "Dup Artist", "Dup Album", 1.0);
+                track["size"] = json!(keep_size);
+                track
+            },
+            {
+                let mut track = dwn_track("t_extra", extra_rel, "Dup Song", "Dup Artist", "Dup Album", 1.0);
+                track["size"] = json!(extra_size);
+                track
+            },
+        ]);
+        f.dwn_playlists = vec![
+            json!({
+                "name": "P1", "display_name": "P1", "liked": false, "manual": true,
+                "mine": true, "can_edit_tracks": true, "owner": "admin",
+                "track_ids": ["t_keep", "t_extra"]
+            }),
+            json!({
+                "name": "P2", "display_name": "P2", "liked": false, "manual": true,
+                "mine": true, "can_edit_tracks": true, "owner": "admin",
+                "track_ids": ["t_keep"]
+            }),
+        ];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    // Existing iBroadcast track 101 is linked to the extra copy, not the keeper.
+    seed_map_at(&ctx, "101", "t_extra", extra_rel);
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    let uploads = &preview["uploads"];
+    let items = uploads["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["downtify_id"] == "t_keep"),
+        "keeper must stay uploadable when the extra copy is linked: {uploads}"
+    );
+    assert!(
+        items.iter().all(|item| item["downtify_id"] != "t_extra"),
+        "extra copy waits for the merge: {uploads}"
+    );
+
+    let (status, up, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {up}");
+    assert_eq!(up["report"]["uploaded"], json!(1), "{up}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls, vec![keep_rel.to_string()]);
+    let map = ctx.state.store.all_sync_map();
+    assert_eq!(map.get("101").map(|r| r.downtify_id.as_str()), Some("t_extra"));
+    assert!(map.values().any(|r| r.downtify_id == "t_keep"), "keeper linked after upload");
+}
+
+#[tokio::test]
+async fn duplicate_cleanup_uses_saved_old_downtify_id_for_merge_alias() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    for (rel, freq) in [
+        ("Second Artist/Second Album/Second Artist - Orig Song.wav", 550.0),
+        ("Low Artist/Low Album/Low Artist - Low Only Song.mp3", 660.0),
+    ] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    let keep_rel = "Merge Artist/Merge Album/Merge Artist - Merged Song.wav";
+    let other_rel = "Merge Artist/Merge Album/Alt/Merge Artist - Merged Song.wav";
+    for rel in [keep_rel, other_rel] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(2, 520.0)).unwrap();
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(4, "Merge Artist".into());
+        f.albums.insert(
+            4,
+            FAlbum {
+                id: 4,
+                name: "Merge Album".into(),
+                artist_id: 4,
+                year: 2020,
+                tracks: vec![104],
+                rating: 0,
+            },
+        );
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Merged Song".into(),
+            artist_id: 4,
+            album_id: 4,
+            track: 1,
+            length: 2,
+            genre: "Pop".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 9,
+            mime: "audio/wav".into(),
+            file: "/128/old/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 1000,
+        });
+        f.dwn_tracks = vec![
+            dwn_track("t_keep", keep_rel, "Merged Song", "Merge Artist", "Merge Album", 2.0),
+            dwn_track("t_other", other_rel, "Merged Song", "Merge Artist", "Merge Album", 2.5),
+        ];
+        f.dwn_aliases.insert("t_old".to_string(), "t_keep".to_string());
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_map_at(&ctx, "101", "t_keep", keep_rel);
+    // A regular sync already cleared the merged track's old Downtify ID; the
+    // saved old ID still resolves to the kept file through Downtify's alias.
+    seed_map_at(&ctx, "104", "", "Old/Merge Artist - Merged Song.wav");
+    ctx.state
+        .store
+        .set_json("downtify_dead_ids", &json!({ "104": "t_old" }))
+        .unwrap();
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "alias preview: {preview}");
+    let plan = &preview["plan"];
+    assert_eq!(plan["summary"]["stale_ibroadcast"], json!(1), "{plan}");
+    let item = &plan["stale_ibroadcast"][0];
+    assert_eq!(item["ibroadcast_id"], json!("104"), "{item}");
+    assert_eq!(item["action"], json!("trash"), "{item}");
+    assert_eq!(item["live_downtify_id"], json!("t_keep"), "{item}");
+    assert_eq!(item["live_file"], json!(keep_rel), "{item}");
+    assert_eq!(item["keep_ibroadcast_id"], json!("101"), "{item}");
 }
 
 #[tokio::test]

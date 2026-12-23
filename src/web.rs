@@ -673,8 +673,8 @@ async fn api_library_fix_covers(State(state): State<Arc<AppState>>, headers: Hea
     }
 }
 
-/// Preview duplicate Downtify files and stale iBroadcast duplicate tracks.
-/// Read-only; refreshes the two libraries first.
+/// Preview duplicate Downtify files with Downtify's keep advice and merged
+/// iBroadcast duplicate tracks. Read-only; refreshes the two libraries first.
 async fn api_library_duplicates(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     match crate::dedupe::preview(&state).await {
@@ -687,9 +687,10 @@ async fn api_library_duplicates(State(state): State<Arc<AppState>>, headers: Hea
     }
 }
 
-/// Remove duplicate Downtify files, move playlists to the kept copy, and trash
-/// extra iBroadcast copies without starting a Doctor job. Respects What-if and
-/// refuses to run while another sync-like job is running.
+/// Clean up iBroadcast copies of Downtify files that were already merged: move
+/// playlists, trash extra iBroadcast tracks, and upload Downtify's kept file
+/// when it differs. Never changes Downtify files or Downtify's merge state.
+/// Respects What-if and refuses to run while another sync-like job is running.
 async fn api_library_dedupe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
     match crate::dedupe::deduplicate_library(&state).await {

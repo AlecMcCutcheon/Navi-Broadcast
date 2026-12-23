@@ -81,6 +81,10 @@ pub struct DwnTrack {
     /// saved snapshots that were written before this field was read.
     #[serde(default)]
     pub has_cover: Option<bool>,
+    /// Playlist names that include this file, when Downtify sends them in the
+    /// library row. Empty for older saved snapshots.
+    #[serde(default)]
+    pub playlists: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -422,6 +426,20 @@ fn parse_track(raw: &Value) -> Option<DwnTrack> {
         duration: value_f64(raw.get("duration")),
         size: value_i64(raw.get("size")),
         has_cover: raw.get("has_cover").and_then(|v| v.as_bool()),
+        playlists: raw
+            .get("playlists")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                let mut names: Vec<String> = Vec::new();
+                for item in items {
+                    let name = value_string(Some(item));
+                    if !name.is_empty() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                names
+            })
+            .unwrap_or_default(),
     };
     if track.id.is_empty() || track.file.is_empty() {
         return None;
@@ -785,18 +803,6 @@ pub async fn fetch_playlists(state: &AppState) -> Result<Vec<DwnPlaylistInfo>> {
     Ok(playlists)
 }
 
-/// Delete library files in one Downtify request. Returns the reply with a
-/// `results` map of `{file: {deleted, released, error}}`.
-pub async fn delete_library_files(state: &AppState, files: &[String]) -> Result<Value> {
-    write_request(state, reqwest::Method::DELETE, "/delete/batch", Some(json!({ "files": files }))).await
-}
-
-/// Ask Downtify to reconcile stored paths, playlist catalog rows and M3U/Navidrome
-/// playlists after files changed on disk.
-pub async fn reconcile_library(state: &AppState) -> Result<Value> {
-    write_request(state, reqwest::Method::POST, "/api/library/reconcile", None).await
-}
-
 /// Read the connected account's liked Downtify track IDs (best effort).
 pub async fn fetch_likes(state: &AppState) -> Result<Vec<String>> {
     if !is_connected(state) {
@@ -921,6 +927,46 @@ pub async fn rescan_snapshot(state: &AppState) -> Result<DwnSnapshot> {
     save_live_snapshot(state, true).await
 }
 
+/// Read one track row from `GET /api/v1/tracks/{id}`. Downtify keeps an alias
+/// for a file that was merged into another copy or replaced, so an old track ID
+/// can still answer with the file that replaced it. Returns None for an unknown
+/// or removed ID.
+pub async fn resolve_track(state: &AppState, track_id: &str) -> Result<Option<DwnTrack>> {
+    if !is_connected(state) {
+        bail!("Downtify is not connected. Add the Downtify URL and login first.");
+    }
+    let id = track_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let base = saved_url(state);
+    let url = format!("{}/api/v1/tracks/{}", base, percent_encode_segment(id));
+    let mut req = state.http.get(&url).timeout(DIRECTORY_TIMEOUT);
+    if let Some(t) = auth_token(state) {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = req.send().await.with_context(|| format!("cannot reach Downtify at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if status.as_u16() == 404 || status.as_u16() == 410 {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            bail!("Downtify refused the saved login/token while reading a track. Reconnect Downtify.");
+        }
+        bail!("Downtify track lookup returned HTTP {status}");
+    }
+    let value: Value = serde_json::from_str(&text).context("Downtify track reply is not valid JSON")?;
+    let mut track = parse_track(&value);
+    if let Some(track) = track.as_mut() {
+        if track.id.is_empty() {
+            track.id = id.to_string();
+        }
+    }
+    Ok(track)
+}
+
 /// Ask Downtify to rescan its music folder now and return library changes after
 /// `since`. Used after each download to wait for the new file's Downtify ID.
 pub async fn poll_library_changes(state: &AppState, since: i64) -> Result<DwnChange> {
@@ -1005,6 +1051,21 @@ mod tests {
             file: file.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn track_parse_reads_playlist_names() {
+        let raw = json!({
+            "id": "t1",
+            "file": "The Band/First Album/The Band - Song.flac",
+            "title": "Song",
+            "artist": "The Band",
+            "duration": 200,
+            "size": 1234,
+            "playlists": ["Road Trip", "Favorites", "Road Trip", ""]
+        });
+        let parsed = parse_track(&raw).expect("track parses");
+        assert_eq!(parsed.playlists, vec!["Road Trip".to_string(), "Favorites".to_string()]);
     }
 
     #[test]

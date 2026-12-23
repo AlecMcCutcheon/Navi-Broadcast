@@ -1,21 +1,19 @@
-//! Duplicate cleanup through the Downtify and iBroadcast APIs.
+//! Duplicate check and iBroadcast cleanup through the Downtify and iBroadcast
+//! APIs, without changing anything on the Downtify side.
 //!
-//! The Doctor's duplicate review removes duplicates only after it can publish
-//! its library. This module does the same cleanup from Navi-Broadcast without
-//! starting a Doctor job:
-//!
-//! 1. Find duplicate Downtify files with the same rules as Downtify's
-//!    library usage report: same file name and size, or the same artist/title
-//!    with lengths within 3 seconds.
-//! 2. Keep one copy per group (a copy already linked in the sync map is
-//!    preferred, then the largest file, then a shared-folder file).
-//! 3. Move editable Downtify playlist entries to the kept copy, delete the
-//!    extra files through `DELETE /delete/batch`, and reconcile the library.
-//! 4. Move iBroadcast playlists to the kept song, trash the extra iBroadcast
-//!    copies, and drop their map rows so download sync does not fetch them
-//!    again.
-//! 5. Relink stale map rows after an earlier cleanup, or trash iBroadcast
-//!    copies that duplicate a song already linked to another iBroadcast song.
+//! 1. Find duplicate Downtify files with the same rules as Downtify's Doctor:
+//!    same file name and size, or the same artist/title with lengths within
+//!    3 seconds. The copy Downtify suggests keeping is the copy in the most
+//!    playlists, then the largest file (then the first path).
+//! 2. While a duplicate group waits for a merge in Downtify, upload sync only
+//!    uploads the suggested copy and leaves the extra copies alone.
+//! 3. After a merge in Downtify, find iBroadcast tracks whose mapped file is
+//!    gone but whose song is still in Downtify (by the merge alias that the
+//!    Downtify API keeps, or by the song and length). Move iBroadcast playlists
+//!    to the kept copy, trash extra iBroadcast copies, relink a moved copy, or
+//!    replace a wrong iBroadcast copy with the file Downtify kept.
+//! 4. Navi-Broadcast never deletes Downtify files and never changes Downtify's
+//!    merge state. Merge duplicates in Downtify's Doctor.
 //!
 //! With What-if on this only previews and changes nothing.
 
@@ -25,6 +23,7 @@ use crate::library::Library;
 use crate::store::{AudioProps, SyncMapRow};
 use crate::util::{now_iso, now_iso_ms, val_f64, val_id, val_str};
 use anyhow::{Context, Result};
+use futures_util::{stream, StreamExt};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -207,153 +206,19 @@ impl UnionFind {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Plan and report types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct DuplicateFileItem {
-    pub id: String,
-    pub file: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration: f64,
-    pub size: i64,
-    pub linked_ibroadcast_id: Option<String>,
-    pub keep: bool,
+/// File order Downtify's Doctor uses inside a duplicate group: largest file
+/// first, then path.
+fn downtify_file_order(a: &DwnTrack, b: &DwnTrack) -> std::cmp::Ordering {
+    b.size
+        .cmp(&a.size)
+        .then_with(|| downtify::normalize_rel(&a.file).cmp(&downtify::normalize_rel(&b.file)))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct DuplicateGroup {
-    /// "exact" (same file name and size) or "likely" (same artist/title and
-    /// length within 3 seconds).
-    pub kind: String,
-    pub title: String,
-    pub artist: String,
-    /// Bytes freed by removing the extra copies.
-    pub bytes: i64,
-    pub keep: String,
-    pub keep_id: String,
-    pub keep_ibroadcast_id: Option<String>,
-    pub extras: Vec<String>,
-    pub extra_downtify_ids: Vec<String>,
-    pub extra_ibroadcast_ids: Vec<String>,
-    pub files: Vec<DuplicateFileItem>,
-}
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct StaleDuplicate {
-    pub ibroadcast_id: String,
-    pub old_file: String,
-    pub old_downtify_id: String,
-    pub title: String,
-    pub artist: String,
-    pub live_downtify_id: String,
-    pub live_file: String,
-    /// "trash" when another iBroadcast track is linked to the live file;
-    /// "relink" when this iBroadcast track should follow the live file.
-    pub action: String,
-    pub keep_ibroadcast_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct DedupeSummary {
-    pub groups: usize,
-    pub extra_files: usize,
-    pub bytes_free: i64,
-    pub extra_ibroadcast_tracks: usize,
-    pub stale_ibroadcast: usize,
-    pub stale_to_trash: usize,
-    pub stale_to_relink: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct DedupePlan {
-    pub generated_at: String,
-    pub dry_run: bool,
-    pub ibroadcast_connected: bool,
-    pub summary: DedupeSummary,
-    pub groups: Vec<DuplicateGroup>,
-    pub stale_ibroadcast: Vec<StaleDuplicate>,
-}
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct DedupeReport {
-    pub result: String,
-    pub dry_run: bool,
-    pub groups: usize,
-    pub extra_files: usize,
-    pub deleted_files: usize,
-    pub playlist_updates: usize,
-    pub trashed_ibroadcast: usize,
-    pub removed_map_rows: usize,
-    pub relinked_maps: usize,
-    pub stale_duplicates_cleaned: usize,
-    pub errors: Vec<String>,
-    pub message: String,
-}
-
-// ---------------------------------------------------------------------------
-// Build a plan
-// ---------------------------------------------------------------------------
-
-fn linked_rows_for_track(track: &DwnTrack, map_rows: &[SyncMapRow], playable: &HashSet<String>, check_playable: bool) -> Vec<String> {
-    let file = downtify::normalize_rel(&track.file);
-    let mut ids: Vec<String> = Vec::new();
-    for row in map_rows {
-        if row.track_id.is_empty() {
-            continue;
-        }
-        let rel = downtify::normalize_rel(&row.relpath);
-        if downtify::is_incomplete_path(&rel) {
-            continue;
-        }
-        let matches = row.downtify_id == track.id || rel == file;
-        if !matches {
-            continue;
-        }
-        if check_playable && !playable.contains(&row.track_id) {
-            continue;
-        }
-        if !ids.contains(&row.track_id) {
-            ids.push(row.track_id.clone());
-        }
-    }
-    ids.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
-    ids
-}
-
-fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> DedupePlan {
-    let map_rows_all = state.store.all_sync_map();
-    let mut map_rows: Vec<SyncMapRow> = map_rows_all.into_values().collect();
-    map_rows.retain(|row| !downtify::is_incomplete_path(&row.relpath));
-    map_rows.sort_by(|a, b| a.track_id.cmp(&b.track_id));
-
-    let mut tracks: Vec<DwnTrack> = snap.tracks.clone();
-    tracks.retain(|t| {
-        !t.id.is_empty()
-            && !downtify::normalize_rel(&t.file).is_empty()
-            && !downtify::is_incomplete_path(&t.file)
-    });
-    tracks.sort_by(|a, b| {
-        downtify::normalize_rel(&a.file)
-            .cmp(&downtify::normalize_rel(&b.file))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    let ib_checked = lib.is_some() && state.ib.connected();
-    let playable: HashSet<String> = lib
-        .map(|l| l.playable_tracks().into_iter().map(|t| val_id(t, "id")).collect())
-        .unwrap_or_default();
-
-    let linked_by_track: Vec<Vec<String>> = tracks
-        .iter()
-        .map(|t| linked_rows_for_track(t, &map_rows, &playable, ib_checked))
-        .collect();
-
-    // Union duplicate files: same base name and size, or same song key with
-    // neighbouring lengths within 3 seconds (a chain like Downtify's report).
+/// Union duplicate live Downtify tracks with Downtify's Doctor rules: the same
+/// base file name and size, or the same artist/title with a chain of lengths
+/// within 3 seconds. Files in an incomplete folder are ignored.
+fn group_tracks(tracks: &[DwnTrack]) -> Vec<Vec<usize>> {
     let count = tracks.len();
     let mut uf = UnionFind::new(count);
     let mut by_content: HashMap<String, Vec<usize>> = HashMap::new();
@@ -410,44 +275,245 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
             }
         }
     }
-
     let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
     for index in 0..count {
         let root = uf.find(index);
         members.entry(root).or_default().push(index);
     }
+    let mut groups: Vec<Vec<usize>> = members.into_values().filter(|indexes| indexes.len() > 1).collect();
+    for indexes in &mut groups {
+        indexes.sort_unstable();
+    }
+    groups
+}
 
-    let mut groups: Vec<DuplicateGroup> = Vec::new();
-    for mut indexes in members.into_values() {
-        if indexes.len() <= 1 {
+/// Order one group like Downtify's Doctor (largest first, then path) and pick
+/// the copy its duplicate review suggests keeping: the copy in the most
+/// playlists, ties going to the first file in that order (the largest).
+fn keep_index_for_group(tracks: &[DwnTrack], mut indexes: Vec<usize>) -> (usize, Vec<usize>) {
+    indexes.sort_by(|&a, &b| downtify_file_order(&tracks[a], &tracks[b]));
+    let mut keep = indexes[0];
+    let mut best_playlists = tracks[keep].playlists.len();
+    for &index in &indexes[1..] {
+        let count = tracks[index].playlists.len();
+        if count > best_playlists {
+            keep = index;
+            best_playlists = count;
+        }
+    }
+    (keep, indexes)
+}
+
+/// Map each live Downtify track ID that Downtify's duplicate review would merge
+/// away to the ID of the copy it suggests keeping. Upload sync uses this to
+/// upload only the suggested copy while a duplicate group waits for a merge.
+pub fn duplicate_keepers(tracks: &[DwnTrack]) -> HashMap<String, String> {
+    let live: Vec<DwnTrack> = tracks
+        .iter()
+        .filter(|t| {
+            !t.id.is_empty()
+                && !downtify::normalize_rel(&t.file).is_empty()
+                && !downtify::is_incomplete_path(&t.file)
+        })
+        .cloned()
+        .collect();
+    let mut out = HashMap::new();
+    for indexes in group_tracks(&live) {
+        let (keep, ordered) = keep_index_for_group(&live, indexes);
+        let keep_id = live[keep].id.clone();
+        if keep_id.is_empty() {
             continue;
         }
-        indexes.sort_by(|&a, &b| {
-            downtify::normalize_rel(&tracks[a].file).cmp(&downtify::normalize_rel(&tracks[b].file))
-        });
-        let mut ordered = indexes.clone();
-        ordered.sort_by(|&a, &b| {
-            let linked_a = !linked_by_track[a].is_empty();
-            let linked_b = !linked_by_track[b].is_empty();
-            linked_b
-                .cmp(&linked_a)
-                .then_with(|| tracks[b].size.cmp(&tracks[a].size))
-                .then_with(|| {
-                    let outside_a = downtify::is_outside_shared_folder(&tracks[a].file);
-                    let outside_b = downtify::is_outside_shared_folder(&tracks[b].file);
-                    outside_a.cmp(&outside_b)
-                })
-                .then_with(|| {
-                    downtify::normalize_rel(&tracks[a].file).cmp(&downtify::normalize_rel(&tracks[b].file))
-                })
-        });
-        let keep_index = ordered[0];
-        let mut extra_indexes: Vec<usize> = ordered[1..].to_vec();
+        for index in ordered {
+            if index != keep && !live[index].id.is_empty() {
+                out.insert(live[index].id.clone(), keep_id.clone());
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Plan and report types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct DuplicateFileItem {
+    pub id: String,
+    pub file: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub size: i64,
+    /// Playlist names Downtify lists for this file. Used for the keep advice.
+    pub playlists: Vec<String>,
+    pub linked_ibroadcast_id: Option<String>,
+    pub keep: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct DuplicateGroup {
+    /// "exact" (same file name and size) or "likely" (same artist/title and
+    /// length within 3 seconds).
+    pub kind: String,
+    pub title: String,
+    pub artist: String,
+    /// Bytes Downtify's Doctor reports as freeable: all sizes except the largest.
+    pub bytes: i64,
+    /// The file Downtify's Doctor suggests keeping: the copy in the most
+    /// playlists, then the largest file, then the first path.
+    pub keep: String,
+    pub keep_id: String,
+    pub keep_playlists: Vec<String>,
+    pub keep_ibroadcast_id: Option<String>,
+    /// The other copies to merge into `keep` in Downtify.
+    pub extras: Vec<String>,
+    pub extra_downtify_ids: Vec<String>,
+    pub extra_ibroadcast_ids: Vec<String>,
+    /// All copies in Downtify's file order: largest first, then path.
+    pub files: Vec<DuplicateFileItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct StaleDuplicate {
+    pub ibroadcast_id: String,
+    pub old_file: String,
+    pub old_downtify_id: String,
+    pub title: String,
+    pub artist: String,
+    pub live_downtify_id: String,
+    pub live_file: String,
+    /// "trash" when another iBroadcast track is linked to the live file;
+    /// "relink" when the audio is the same and this iBroadcast track should
+    /// follow the live file; "replace" when the live file is different and
+    /// must be uploaded in place of this iBroadcast track.
+    pub action: String,
+    pub keep_ibroadcast_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct DedupeSummary {
+    pub groups: usize,
+    pub extra_files: usize,
+    pub bytes_free: i64,
+    pub extra_ibroadcast_tracks: usize,
+    pub stale_ibroadcast: usize,
+    pub stale_to_trash: usize,
+    pub stale_to_relink: usize,
+    pub stale_to_replace: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct DedupePlan {
+    pub generated_at: String,
+    pub dry_run: bool,
+    pub ibroadcast_connected: bool,
+    pub summary: DedupeSummary,
+    pub groups: Vec<DuplicateGroup>,
+    pub stale_ibroadcast: Vec<StaleDuplicate>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct DedupeReport {
+    pub result: String,
+    pub dry_run: bool,
+    pub groups: usize,
+    pub extra_files: usize,
+    pub playlist_updates: usize,
+    pub trashed_ibroadcast: usize,
+    /// Wrong iBroadcast copies replaced with the file Downtify kept.
+    #[serde(default)]
+    pub replaced_ibroadcast: usize,
+    pub removed_map_rows: usize,
+    pub relinked_maps: usize,
+    pub stale_duplicates_cleaned: usize,
+    pub errors: Vec<String>,
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Build a plan
+// ---------------------------------------------------------------------------
+
+fn linked_rows_for_track(track: &DwnTrack, map_rows: &[SyncMapRow], playable: &HashSet<String>, check_playable: bool) -> Vec<String> {
+    let file = downtify::normalize_rel(&track.file);
+    let mut ids: Vec<String> = Vec::new();
+    for row in map_rows {
+        if row.track_id.is_empty() {
+            continue;
+        }
+        let rel = downtify::normalize_rel(&row.relpath);
+        if downtify::is_incomplete_path(&rel) {
+            continue;
+        }
+        let matches = row.downtify_id == track.id || rel == file;
+        if !matches {
+            continue;
+        }
+        if check_playable && !playable.contains(&row.track_id) {
+            continue;
+        }
+        if !ids.contains(&row.track_id) {
+            ids.push(row.track_id.clone());
+        }
+    }
+    ids.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
+    ids
+}
+
+fn build_plan(
+    state: &AppState,
+    snap: &DwnSnapshot,
+    lib: Option<&Library>,
+    dead_ids: &HashMap<String, String>,
+    merge_hints: &HashMap<String, String>,
+) -> DedupePlan {
+    let map_rows_all = state.store.all_sync_map();
+    let mut map_rows: Vec<SyncMapRow> = map_rows_all.into_values().collect();
+    map_rows.retain(|row| !downtify::is_incomplete_path(&row.relpath));
+    map_rows.sort_by(|a, b| a.track_id.cmp(&b.track_id));
+
+    let mut tracks: Vec<DwnTrack> = snap.tracks.clone();
+    tracks.retain(|t| {
+        !t.id.is_empty()
+            && !downtify::normalize_rel(&t.file).is_empty()
+            && !downtify::is_incomplete_path(&t.file)
+    });
+    tracks.sort_by(|a, b| {
+        downtify::normalize_rel(&a.file)
+            .cmp(&downtify::normalize_rel(&b.file))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let ib_checked = lib.is_some() && state.ib.connected();
+    let playable: HashSet<String> = lib
+        .map(|l| l.playable_tracks().into_iter().map(|t| val_id(t, "id")).collect())
+        .unwrap_or_default();
+
+    let linked_by_track: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| linked_rows_for_track(t, &map_rows, &playable, ib_checked))
+        .collect();
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for indexes in group_tracks(&tracks) {
+        let content_keys: HashSet<String> = indexes
+            .iter()
+            .map(|&index| content_key(&tracks[index].file, tracks[index].size))
+            .collect();
+        let kind = if content_keys.len() == 1 && !content_keys.contains("") {
+            "exact"
+        } else {
+            "likely"
+        };
+        let (keep_index, ordered) = keep_index_for_group(&tracks, indexes);
+        let keep = &tracks[keep_index];
+        let keep_ib = linked_by_track[keep_index].first().cloned();
+        let mut extra_indexes: Vec<usize> = ordered.iter().copied().filter(|&i| i != keep_index).collect();
         extra_indexes.sort_by(|&a, &b| {
             downtify::normalize_rel(&tracks[a].file).cmp(&downtify::normalize_rel(&tracks[b].file))
         });
-        let keep = &tracks[keep_index];
-        let keep_ib = linked_by_track[keep_index].first().cloned();
 
         let mut extra_ib: Vec<String> = Vec::new();
         let mut extra_downtify: Vec<String> = Vec::new();
@@ -462,20 +528,12 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
             }
         }
 
-        let content_keys: HashSet<String> = indexes
-            .iter()
-            .map(|&index| content_key(&tracks[index].file, tracks[index].size))
-            .collect();
-        let kind = if content_keys.len() == 1 && !content_keys.contains("") {
-            "exact"
-        } else {
-            "likely"
-        };
-        let bytes: i64 = extra_indexes.iter().map(|&index| tracks[index].size.max(0)).sum();
+        // Bytes Downtify's Doctor reports as freeable: every file except the
+        // largest one.
+        let sizes: Vec<i64> = ordered.iter().map(|&index| tracks[index].size.max(0)).collect();
+        let bytes: i64 = sizes.iter().sum::<i64>() - sizes.iter().copied().max().unwrap_or(0);
         let mut files: Vec<DuplicateFileItem> = Vec::new();
-        let mut file_order = vec![keep_index];
-        file_order.extend(extra_indexes.iter().copied());
-        for index in file_order {
+        for &index in &ordered {
             let track = &tracks[index];
             files.push(DuplicateFileItem {
                 id: track.id.clone(),
@@ -485,6 +543,7 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
                 album: track.album.clone(),
                 duration: track.duration,
                 size: track.size,
+                playlists: track.playlists.clone(),
                 linked_ibroadcast_id: linked_by_track[index].first().cloned(),
                 keep: index == keep_index,
             });
@@ -496,6 +555,7 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
             bytes,
             keep: downtify::normalize_rel(&keep.file),
             keep_id: keep.id.clone(),
+            keep_playlists: keep.playlists.clone(),
             keep_ibroadcast_id: keep_ib,
             extras: extra_indexes
                 .iter()
@@ -508,53 +568,64 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
     }
     groups.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.keep.cmp(&b.keep)));
 
-    // Find iBroadcast tracks whose mapped file was already removed but whose
-    // song still exists in Downtify. If that live song is linked to another
-    // iBroadcast track, the old track is a stale duplicate to trash. If the
-    // live song is not linked yet, point the existing map row at it.
+    // Find iBroadcast tracks whose mapped Downtify file is gone but whose song
+    // is still in Downtify. That happens after Downtify's Doctor merges a
+    // duplicate into the kept copy. No Downtify files or merge records are
+    // changed here. Old Downtify IDs can still answer with the file they were
+    // merged into (`merge_hints`), and the song name plus length is the
+    // fallback.
     let mut stale: Vec<StaleDuplicate> = Vec::new();
     if ib_checked {
         let lib = lib.expect("checked above");
-        let live_by_id: HashMap<&str, &DwnTrack> = tracks.iter().map(|t| (t.id.as_str(), t)).collect();
-        let live_by_file: HashMap<String, &DwnTrack> = tracks
+        let live_by_id: HashMap<&str, usize> = tracks
             .iter()
-            .map(|t| (downtify::normalize_rel(&t.file), t))
+            .enumerate()
+            .map(|(index, track)| (track.id.as_str(), index))
             .collect();
-        let live_files: HashSet<String> = live_by_file.keys().cloned().collect();
-
-        let mut live_ib_by_track: HashMap<String, String> = HashMap::new();
+        let live_by_file: HashMap<String, usize> = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (downtify::normalize_rel(&track.file), index))
+            .collect();
+        let mut live_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, track) in tracks.iter().enumerate() {
+            let key = song_key(&track.artist, &track.title);
+            if key != "|" && !track.title.trim().is_empty() {
+                live_by_key.entry(key).or_default().push(index);
+            }
+        }
+        // Only rows whose saved path is still the live file are healthy links.
+        let mut healthy_by_track: HashMap<usize, Vec<String>> = HashMap::new();
         for row in &map_rows {
             if row.track_id.parse::<i64>().is_err() || !playable.contains(&row.track_id) {
                 continue;
             }
-            let live = (!row.downtify_id.is_empty())
-                .then(|| live_by_id.get(row.downtify_id.as_str()).copied())
-                .flatten()
-                .or_else(|| live_by_file.get(&downtify::normalize_rel(&row.relpath)).copied());
-            if let Some(track) = live {
-                live_ib_by_track.entry(track.id.clone()).or_insert_with(|| row.track_id.clone());
+            let rel = downtify::normalize_rel(&row.relpath);
+            if rel.is_empty() {
+                continue;
+            }
+            if let Some(&index) = live_by_file.get(&rel) {
+                healthy_by_track.entry(index).or_default().push(row.track_id.clone());
             }
         }
-        let linked_track_ids: HashSet<String> = live_ib_by_track.values().cloned().collect();
-        let mut live_by_key: HashMap<String, Vec<&DwnTrack>> = HashMap::new();
-        for track in &tracks {
-            let key = song_key(&track.artist, &track.title);
-            if key != "|" {
-                live_by_key.entry(key).or_default().push(track);
-            }
+        for links in healthy_by_track.values_mut() {
+            links.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
+            links.dedup();
         }
 
-        for row in &map_rows {
-            if row.track_id.parse::<i64>().is_err() {
+        struct StaleCandidate {
+            row_index: usize,
+            target: usize,
+            same_content: bool,
+        }
+        let mut md5_cache: HashMap<usize, Option<String>> = HashMap::new();
+        let mut candidates: Vec<StaleCandidate> = Vec::new();
+        for (row_index, row) in map_rows.iter().enumerate() {
+            if row.track_id.parse::<i64>().is_err() || !playable.contains(&row.track_id) {
                 continue;
             }
             let rel = downtify::normalize_rel(&row.relpath);
-            if live_files.contains(&rel)
-                || (!row.downtify_id.is_empty() && live_by_id.contains_key(row.downtify_id.as_str()))
-            {
-                continue;
-            }
-            if linked_track_ids.contains(&row.track_id) {
+            if rel.is_empty() || live_by_file.contains_key(&rel) {
                 continue;
             }
             let Some(ib_track) = lib.track(&row.track_id) else { continue };
@@ -572,42 +643,138 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
             if title.trim().is_empty() || duration <= 0.0 {
                 continue;
             }
-            let key = song_key(&artist, &title);
-            if key == "|" {
-                continue;
+            let mut target = None;
+            if !row.downtify_id.is_empty() {
+                target = live_by_id.get(row.downtify_id.as_str()).copied();
             }
-            let Some(candidates) = live_by_key.get(&key) else { continue };
-            let matches: Vec<&DwnTrack> = candidates
-                .iter()
-                .copied()
-                .filter(|track| track.duration > 0.0 && (track.duration - duration).abs() <= 3.0)
-                .collect();
-            if matches.len() != 1 {
-                continue;
+            if target.is_none() {
+                let old_id = if !row.downtify_id.is_empty() {
+                    Some(row.downtify_id.as_str())
+                } else {
+                    dead_ids.get(&row.track_id).map(String::as_str)
+                };
+                if let Some(file) = old_id.and_then(|id| merge_hints.get(id)) {
+                    target = live_by_file.get(&downtify::normalize_rel(file)).copied();
+                }
             }
-            let live = matches[0];
-            let (action, keep_ib) = if let Some(existing) = live_ib_by_track.get(&live.id) {
-                if existing == &row.track_id {
+            if target.is_none() {
+                let key = song_key(&artist, &title);
+                if key == "|" {
                     continue;
                 }
-                ("trash".to_string(), existing.clone())
-            } else {
-                live_ib_by_track.insert(live.id.clone(), row.track_id.clone());
-                ("relink".to_string(), String::new())
+                if let Some(indexes) = live_by_key.get(&key) {
+                    let matches: Vec<usize> = indexes
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            tracks[i].duration > 0.0 && (tracks[i].duration - duration).abs() <= 3.0
+                        })
+                        .collect();
+                    if matches.len() == 1 {
+                        target = Some(matches[0]);
+                    }
+                }
+            }
+            let Some(target) = target else { continue };
+            let live = &tracks[target];
+            if downtify::is_incomplete_path(&live.file) {
+                continue;
+            }
+            let live_file = downtify::normalize_rel(&live.file);
+            if live_file == rel {
+                continue;
+            }
+            // Same audio as the live file when the base name and size match,
+            // or the saved MD5 matches the live file in the shared folder.
+            let mut same_content = {
+                let old_key = content_key(&row.relpath, row.file_size);
+                let live_key = content_key(&live.file, live.size);
+                !old_key.is_empty() && old_key == live_key
             };
-            stale.push(StaleDuplicate {
-                ibroadcast_id: row.track_id.clone(),
-                old_file: rel,
-                old_downtify_id: row.downtify_id.clone(),
-                title,
-                artist,
-                live_downtify_id: live.id.clone(),
-                live_file: downtify::normalize_rel(&live.file),
-                action,
-                keep_ibroadcast_id: keep_ib,
+            if !same_content && !row.audio_md5.trim().is_empty() {
+                let live_md5 = md5_cache
+                    .entry(target)
+                    .or_insert_with(|| {
+                        let abs = state.cfg.music_dir.join(&live_file);
+                        crate::sync::md5_file(&abs)
+                    })
+                    .clone();
+                if let Some(md5) = live_md5 {
+                    same_content = md5.eq_ignore_ascii_case(row.audio_md5.trim());
+                }
+            }
+            candidates.push(StaleCandidate {
+                row_index,
+                target,
+                same_content,
             });
         }
-        stale.sort_by(|a, b| a.ibroadcast_id.cmp(&b.ibroadcast_id));
+        candidates.sort_by(|a, b| {
+            let id_a = map_rows[a.row_index].track_id.parse::<i64>().unwrap_or(i64::MAX);
+            let id_b = map_rows[b.row_index].track_id.parse::<i64>().unwrap_or(i64::MAX);
+            id_a.cmp(&id_b)
+                .then_with(|| map_rows[a.row_index].track_id.cmp(&map_rows[b.row_index].track_id))
+        });
+        let mut by_target: HashMap<usize, Vec<StaleCandidate>> = HashMap::new();
+        for candidate in candidates {
+            by_target.entry(candidate.target).or_default().push(candidate);
+        }
+        let mut items: Vec<StaleDuplicate> = Vec::new();
+        for (target, rows_for_target) in by_target {
+            let live = &tracks[target];
+            let live_file = downtify::normalize_rel(&live.file);
+            let make_item = |row: &SyncMapRow, action: &str, keep: String| -> StaleDuplicate {
+                let ib_track = lib.track(&row.track_id);
+                StaleDuplicate {
+                    ibroadcast_id: row.track_id.clone(),
+                    old_file: downtify::normalize_rel(&row.relpath),
+                    old_downtify_id: row.downtify_id.clone(),
+                    title: ib_track.map(|t| val_str(t, "title")).unwrap_or_default(),
+                    artist: ib_track.map(|t| lib.track_artist(t)).unwrap_or_default(),
+                    live_downtify_id: live.id.clone(),
+                    live_file: live_file.clone(),
+                    action: action.to_string(),
+                    keep_ibroadcast_id: keep,
+                }
+            };
+            if let Some(healthy) = healthy_by_track.get(&target).and_then(|ids| ids.first()) {
+                for candidate in rows_for_target {
+                    let row = &map_rows[candidate.row_index];
+                    if row.track_id == *healthy {
+                        continue;
+                    }
+                    items.push(make_item(row, "trash", healthy.clone()));
+                }
+                continue;
+            }
+            let primary = rows_for_target
+                .iter()
+                .find(|candidate| candidate.same_content)
+                .or_else(|| rows_for_target.first())
+                .expect("a target group has at least one row");
+            let primary_row = &map_rows[primary.row_index];
+            if primary.same_content {
+                for candidate in &rows_for_target {
+                    if candidate.row_index == primary.row_index {
+                        continue;
+                    }
+                    items.push(make_item(
+                        &map_rows[candidate.row_index],
+                        "trash",
+                        primary_row.track_id.clone(),
+                    ));
+                }
+                items.push(make_item(primary_row, "relink", String::new()));
+            } else {
+                // The kept file is different from the file behind this
+                // iBroadcast track. Upload the kept file and trash this copy.
+                // Other stale copies wait for the next run, when the new track
+                // is the healthy link for this file.
+                items.push(make_item(primary_row, "replace", String::new()));
+            }
+        }
+        items.sort_by_key(|item| item.ibroadcast_id.parse::<i64>().unwrap_or(i64::MAX));
+        stale = items;
     }
 
     let extra_ib_set: HashSet<&String> = groups
@@ -622,6 +789,7 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
         stale_ibroadcast: stale.len(),
         stale_to_trash: stale.iter().filter(|item| item.action == "trash").count(),
         stale_to_relink: stale.iter().filter(|item| item.action == "relink").count(),
+        stale_to_replace: stale.iter().filter(|item| item.action == "replace").count(),
     };
 
     DedupePlan {
@@ -637,6 +805,133 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
 // ---------------------------------------------------------------------------
 // Preview and run
 // ---------------------------------------------------------------------------
+
+const K_DWN_DEAD_IDS: &str = "downtify_dead_ids";
+
+/// Downtify track IDs saved before a map row's ID was cleared, keyed by
+/// iBroadcast track ID. After a Downtify merge the old ID can still answer
+/// with the kept file.
+pub fn dead_downtify_ids(state: &AppState) -> HashMap<String, String> {
+    state.store.get_json(K_DWN_DEAD_IDS).unwrap_or_default()
+}
+
+/// Save an old Downtify track ID before the map row clears it.
+pub fn remember_dead_downtify_id(state: &AppState, track_id: &str, downtify_id: &str) {
+    if track_id.is_empty() || downtify_id.is_empty() {
+        return;
+    }
+    let mut map = dead_downtify_ids(state);
+    if map.get(track_id).map(String::as_str) == Some(downtify_id) {
+        return;
+    }
+    if map.len() >= 1000 {
+        map.clear();
+    }
+    map.insert(track_id.to_string(), downtify_id.to_string());
+    let _ = state.store.set_json(K_DWN_DEAD_IDS, &map);
+}
+
+/// Ask Downtify for old track IDs that are no longer listed. After a merge or
+/// file replacement Downtify keeps an alias, so the old ID answers with the
+/// file it now points to. This is best effort: errors and missing endpoints
+/// are ignored and the song name plus length is the fallback match.
+async fn resolve_merge_hints(
+    state: &Arc<AppState>,
+    snap: &DwnSnapshot,
+    lib: Option<&Library>,
+) -> HashMap<String, String> {
+    let live_files: HashSet<String> = snap
+        .tracks
+        .iter()
+        .filter(|track| !track.id.is_empty() && !downtify::is_incomplete_path(&track.file))
+        .map(|track| downtify::normalize_rel(&track.file))
+        .collect();
+    let live_ids: HashSet<&str> = snap.tracks.iter().map(|track| track.id.as_str()).collect();
+    let mut live_by_key: HashMap<String, Vec<(f64, String)>> = HashMap::new();
+    for track in &snap.tracks {
+        if downtify::is_incomplete_path(&track.file) {
+            continue;
+        }
+        let key = song_key(&track.artist, &track.title);
+        if key != "|" && !track.title.trim().is_empty() {
+            live_by_key
+                .entry(key)
+                .or_default()
+                .push((track.duration, downtify::normalize_rel(&track.file)));
+        }
+    }
+    let Some(lib) = lib else { return HashMap::new() };
+    let dead_ids = dead_downtify_ids(state);
+    let mut wanted: Vec<String> = Vec::new();
+    for row in state.store.all_sync_map().into_values() {
+        if downtify::is_incomplete_path(&row.relpath)
+            || live_files.contains(&downtify::normalize_rel(&row.relpath))
+        {
+            continue;
+        }
+        let old_id = if !row.downtify_id.is_empty() && !live_ids.contains(row.downtify_id.as_str()) {
+            Some(row.downtify_id.clone())
+        } else {
+            dead_ids
+                .get(&row.track_id)
+                .filter(|id| !live_ids.contains(id.as_str()))
+                .cloned()
+        };
+        let Some(old_id) = old_id else { continue };
+        if wanted.contains(&old_id) {
+            continue;
+        }
+        let Some(track) = lib.track(&row.track_id) else { continue };
+        if !Library::is_playable(track) {
+            continue;
+        }
+        let title = val_str(track, "title");
+        let artist = lib.track_artist(track);
+        let duration = val_f64(track, "length");
+        if title.trim().is_empty() || duration <= 0.0 {
+            continue;
+        }
+        let key = song_key(&artist, &title);
+        // Ask only when a live copy of the song has a close length. This keeps
+        // the extra lookups to real merged or moved files.
+        let Some(entries) = live_by_key.get(&key) else { continue };
+        if !entries
+            .iter()
+            .any(|(live_duration, _)| *live_duration > 0.0 && (*live_duration - duration).abs() <= 3.0)
+        {
+            continue;
+        }
+        wanted.push(old_id);
+        if wanted.len() >= 200 {
+            break;
+        }
+    }
+    let mut hints = HashMap::new();
+    if wanted.is_empty() {
+        return hints;
+    }
+    let results: Vec<(String, Option<DwnTrack>)> = stream::iter(wanted.into_iter().map(|id| {
+        let state = state.clone();
+        async move {
+            let resolved = downtify::resolve_track(&state, &id).await.ok().flatten();
+            (id, resolved)
+        }
+    }))
+    .buffer_unordered(8)
+    .collect()
+    .await;
+    for (old_id, track) in results {
+        let Some(track) = track else { continue };
+        if track.id.is_empty() || downtify::is_incomplete_path(&track.file) {
+            continue;
+        }
+        let file = downtify::normalize_rel(&track.file);
+        if live_files.contains(&file) {
+            hints.insert(old_id, file);
+        }
+    }
+    hints
+}
 
 /// Refresh both libraries and return the duplicate plan without changing any
 /// songs, files or playlists.
@@ -662,43 +957,57 @@ pub async fn preview(state: &Arc<AppState>) -> Result<DedupePlan, String> {
     let snap = downtify::refresh_snapshot(state)
         .await
         .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
-    Ok(build_plan(state, &snap, lib.as_deref()))
+    let dead_ids = dead_downtify_ids(state);
+    let hints = resolve_merge_hints(state, &snap, lib.as_deref()).await;
+    Ok(build_plan(state, &snap, lib.as_deref(), &dead_ids, &hints))
 }
 
 fn plan_message(plan: &DedupePlan, dry: bool) -> String {
     let s = &plan.summary;
     if s.groups == 0 && s.stale_ibroadcast == 0 {
-        return "No duplicate songs or stale iBroadcast duplicates found.".to_string();
+        return "No duplicate Downtify files or merged iBroadcast duplicates found.".to_string();
     }
     let prefix = if dry { "What-if preview: " } else { "" };
     let mut parts = Vec::new();
     if s.groups > 0 {
         parts.push(format!(
-            "{} duplicate group(s), {} extra file(s) to remove",
+            "{} duplicate group(s) in Downtify; {} extra copy(ies) wait for Downtify's merge (Navi-Broadcast changes no Downtify files)",
             s.groups, s.extra_files
         ));
     }
     if s.extra_ibroadcast_tracks > 0 {
         parts.push(format!(
-            "{} extra iBroadcast track(s) to trash",
+            "{} iBroadcast track(s) are linked to copies Downtify would merge",
             s.extra_ibroadcast_tracks
         ));
     }
     if s.stale_ibroadcast > 0 {
+        let mut actions = Vec::new();
+        if s.stale_to_trash > 0 {
+            actions.push(format!("{} to trash", s.stale_to_trash));
+        }
+        if s.stale_to_replace > 0 {
+            actions.push(format!("{} to replace with Downtify's kept file", s.stale_to_replace));
+        }
+        if s.stale_to_relink > 0 {
+            actions.push(format!("{} to relink", s.stale_to_relink));
+        }
         parts.push(format!(
-            "{} stale iBroadcast duplicate(s) ({} to trash, {} to relink)",
-            s.stale_ibroadcast, s.stale_to_trash, s.stale_to_relink
+            "{} merged iBroadcast duplicate(s) ({})",
+            s.stale_ibroadcast,
+            actions.join(", ")
         ));
     }
     format!("{prefix}{}.", parts.join("; "))
 }
 
 fn report_from_plan(plan: &DedupePlan, dry: bool) -> DedupeReport {
+    let actionable = plan.summary.stale_ibroadcast > 0;
     DedupeReport {
-        result: if plan.summary.groups == 0 && plan.summary.stale_ibroadcast == 0 {
-            "nothing to do".to_string()
-        } else if dry {
+        result: if dry && (plan.summary.groups > 0 || actionable) {
             "dry-run".to_string()
+        } else if !actionable {
+            "nothing to do".to_string()
         } else {
             "completed".to_string()
         },
@@ -719,8 +1028,9 @@ fn mtime_of(meta: &std::fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Remove duplicate files and clean up the iBroadcast side. Runs with the same
-/// busy lock as sync so no download or upload overlaps the changes.
+/// Clean up iBroadcast copies of Downtify files that were merged. Never changes
+/// Downtify files or Downtify's merge state. Runs with the same busy lock as
+/// sync so no download or upload overlaps the changes.
 pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, String> {
     if !downtify::is_connected(state) {
         return Err("Step 1: add the Downtify API details first.".to_string());
@@ -729,7 +1039,7 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
         return Err("Step 2: connect your iBroadcast account first.".to_string());
     }
     if state.store.get_setting(crate::setup::K_LINK).is_none() {
-        return Err("Step 3: run Scan & link before removing duplicates.".to_string());
+        return Err("Step 3: run Scan & link before cleaning duplicates.".to_string());
     }
     let _busy = crate::sync::acquire_busy(state).map_err(|err| err.to_string())?;
     state.sync.clear_stop();
@@ -755,7 +1065,7 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
         s.dry_run = dry;
     });
     state.sync.log(format!(
-        "Duplicate cleanup started{}",
+        "iBroadcast duplicate cleanup started{} (Downtify files and merge state are not changed)",
         if dry { ", what-if dry run" } else { "" }
     ));
     state.trace.begin_run("duplicate cleanup", if dry { "what-if" } else { "manual" });
@@ -798,9 +1108,9 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
             "dry_run": dry,
             "groups": report.groups,
             "extra_files": report.extra_files,
-            "deleted_files": report.deleted_files,
             "playlist_updates": report.playlist_updates,
             "trashed_ibroadcast": report.trashed_ibroadcast,
+            "replaced_ibroadcast": report.replaced_ibroadcast,
             "removed_map_rows": report.removed_map_rows,
             "relinked_maps": report.relinked_maps,
             "stale_duplicates_cleaned": report.stale_duplicates_cleaned,
@@ -826,225 +1136,56 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
     let snap = downtify::refresh_snapshot(state)
         .await
         .context("Downtify library could not be read")?;
-    {
-        let _map = state.sync_map_lock.lock().await;
-        crate::sync::apply_downtify_map(state, &snap);
-    }
     let lib = state.library.snapshot();
-    let plan = build_plan(state, &snap, Some(&lib));
+    let dead_ids = dead_downtify_ids(state);
+    let hints = resolve_merge_hints(state, &snap, Some(&lib)).await;
+    let plan = build_plan(state, &snap, Some(&lib), &dead_ids, &hints);
     let mut report = report_from_plan(&plan, dry);
-    if dry || (plan.groups.is_empty() && plan.stale_ibroadcast.is_empty()) {
-        state.sync.log(format!("Duplicate cleanup: {}", report.message));
+    if dry || plan.stale_ibroadcast.is_empty() {
+        if !dry {
+            let _map = state.sync_map_lock.lock().await;
+            crate::sync::apply_downtify_map(state, &snap);
+        }
+        state.sync.log(format!("iBroadcast duplicate cleanup: {}", report.message));
         return Ok(report);
     }
 
-    // 1. Move Downtify playlist entries to the kept copies before deleting.
+    // Downtify files and merge state are never changed here: duplicates wait
+    // for Downtify's own Doctor merge. Only iBroadcast tracks whose mapped file
+    // is already gone are handled.
     let mut playlist_updates = 0usize;
-    if !plan.groups.is_empty() {
-        state.sync.update(|s| s.phase = "relinking Downtify playlists".to_string());
-        let playlists = downtify::fetch_playlists(state)
-            .await
-            .context("could not read Downtify playlists before removing duplicates")?;
-        let mut name_counts: HashMap<&str, usize> = HashMap::new();
-        for pl in &playlists {
-            *name_counts.entry(pl.name.as_str()).or_default() += 1;
-        }
-        for pl in &playlists {
-            if !pl.editable_manual() || name_counts.get(pl.name.as_str()).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let present: HashSet<&str> = pl.track_ids.iter().map(String::as_str).collect();
-            let mut add: Vec<String> = Vec::new();
-            let mut remove: Vec<String> = Vec::new();
-            for group in &plan.groups {
-                for extra in group.files.iter().filter(|file| !file.keep) {
-                    if extra.id.is_empty() || !present.contains(extra.id.as_str()) {
-                        continue;
-                    }
-                    if !remove.contains(&extra.id) {
-                        remove.push(extra.id.clone());
-                    }
-                    if !group.keep_id.is_empty()
-                        && !present.contains(group.keep_id.as_str())
-                        && !add.contains(&group.keep_id)
-                    {
-                        add.push(group.keep_id.clone());
-                    }
-                }
-            }
-            if add.is_empty() && remove.is_empty() {
-                continue;
-            }
-            downtify::edit_playlist_tracks(state, &pl.name, &add, &remove)
-                .await
-                .with_context(|| format!("could not move duplicate songs in Downtify playlist '{}'", pl.name))?;
-            playlist_updates += 1;
-            state.sync.log(format!(
-                "Moved {} duplicate song(s) to the kept copy in Downtify playlist '{}'",
-                remove.len(),
-                pl.name
-            ));
-        }
-        // Liked songs are not editable playlists. Keep at least the current
-        // account's like on the kept copy when possible.
-        if let Ok(liked) = downtify::fetch_likes(state).await {
-            let liked_set: HashSet<&str> = liked.iter().map(String::as_str).collect();
-            for group in &plan.groups {
-                if group.keep_id.is_empty() || liked_set.contains(group.keep_id.as_str()) {
-                    continue;
-                }
-                let extra_liked = group
-                    .files
-                    .iter()
-                    .filter(|file| !file.keep)
-                    .any(|file| liked_set.contains(file.id.as_str()));
-                if extra_liked {
-                    if let Err(err) = downtify::set_like(state, &group.keep_id, true).await {
-                        let msg = format!("could not keep liked copy for '{} - {}': {err}", group.artist, group.title);
-                        state.sync.log(msg.clone());
-                        report.errors.push(msg);
-                    }
-                }
-            }
-        }
-    }
 
-    // 2. Delete extra Downtify files through the API.
-    let all_extras: Vec<String> = plan
-        .groups
-        .iter()
-        .flat_map(|group| group.extras.iter().cloned())
-        .collect();
-    let mut deleted_files: HashSet<String> = HashSet::new();
-    if !all_extras.is_empty() {
-        state.sync.update(|s| s.phase = "removing duplicate files".to_string());
-        for chunk in all_extras.chunks(200) {
-            let response = downtify::delete_library_files(state, chunk)
-                .await
-                .with_context(|| format!("Downtify could not delete {} duplicate file(s)", chunk.len()))?;
-            let results = response.get("results").and_then(|value| value.as_object());
-            let mut chunk_deleted = 0usize;
-            for file in chunk {
-                let ok = results
-                    .and_then(|map| map.get(file))
-                    .and_then(|item| item.get("deleted"))
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false);
-                if ok {
-                    deleted_files.insert(file.clone());
-                    chunk_deleted += 1;
-                } else {
-                    let detail = results
-                        .and_then(|map| map.get(file))
-                        .and_then(|item| item.get("error"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("Downtify did not remove the file");
-                    report.errors.push(format!("{file}: {detail}"));
-                }
-            }
-            state
-                .sync
-                .log(format!("Removed {chunk_deleted} duplicate file(s) through Downtify"));
-        }
-        report.deleted_files = deleted_files.len();
-        if !deleted_files.is_empty() {
-            if let Err(err) = downtify::reconcile_library(state).await {
-                let msg = format!("Downtify library reconcile failed after deleting duplicates: {err:#}");
-                state.sync.log(msg.clone());
-                report.errors.push(msg);
-            }
-        }
-    }
-
-    // 3. Work out iBroadcast playlist moves and track IDs to trash. A deleted
-    //    file's mapped iBroadcast track is trashed when a kept sibling track
-    //    exists; otherwise its map row is dropped without touching iBroadcast.
+    // Extra iBroadcast tracks whose Downtify file was merged away. Healthy
+    // tracks already linked to the kept file stay; only the extra copies are
+    // trashed after their playlists move. Wrong copies that need the kept file
+    // are replaced later in this run.
     let mut replacements: HashMap<i64, Option<i64>> = HashMap::new();
     let mut trash_ids: HashSet<i64> = HashSet::new();
     let mut pending_remove_tracks: HashSet<String> = HashSet::new();
     let mut immediate_remove_tracks: HashSet<String> = HashSet::new();
-    let map_now = state.store.all_sync_map();
-    let mut deleted_extra_downtify: HashMap<String, String> = HashMap::new(); // file -> extra downtify id
-    let mut keeper_by_group: HashMap<String, Option<i64>> = HashMap::new();
-    let mut keeper_ib_strings: HashSet<String> = HashSet::new();
-    for group in &plan.groups {
-        for file in &group.files {
-            if file.keep {
-                if let Some(id) = &group.keep_ibroadcast_id {
-                    keeper_ib_strings.insert(id.clone());
-                }
-            }
-        }
-        let keeper = group
-            .keep_ibroadcast_id
-            .as_deref()
-            .and_then(|id| id.parse::<i64>().ok());
-        keeper_by_group.insert(group.keep.clone(), keeper);
-        for extra in group.extras.iter().filter(|file| deleted_files.contains(*file)) {
-            let extra_downtify = group
-                .files
-                .iter()
-                .find(|item| item.file == *extra)
-                .map(|item| item.id.clone())
-                .unwrap_or_default();
-            deleted_extra_downtify.insert(extra.clone(), extra_downtify.clone());
-            for row in map_now.values() {
-                if keeper_ib_strings.contains(&row.track_id) {
-                    continue;
-                }
-                let rel = downtify::normalize_rel(&row.relpath);
-                if downtify::is_incomplete_path(&rel) {
-                    continue;
-                }
-                let matches = rel == *extra || (!extra_downtify.is_empty() && row.downtify_id == extra_downtify);
-                if !matches {
-                    continue;
-                }
-                let track_id = match row.track_id.parse::<i64>() {
-                    Ok(id) if id > 0 => id,
-                    _ => {
-                        immediate_remove_tracks.insert(row.track_id.clone());
-                        continue;
-                    }
-                };
-                let playable_track = lib.track(&row.track_id).filter(|t| Library::is_playable(t)).is_some();
-                if playable_track {
-                    let keep_playable = keeper
-                        .filter(|id| lib.track(&id.to_string()).filter(|t| Library::is_playable(t)).is_some());
-                    replacements.insert(track_id, keep_playable);
-                    trash_ids.insert(track_id);
-                    pending_remove_tracks.insert(row.track_id.clone());
-                } else {
-                    immediate_remove_tracks.insert(row.track_id.clone());
-                }
-            }
-        }
-    }
     for item in &plan.stale_ibroadcast {
-        match item.action.as_str() {
-            "trash" => {
-                let track_id = match item.ibroadcast_id.parse::<i64>() {
-                    Ok(id) if id > 0 => id,
-                    _ => continue,
-                };
-                let playable_track = lib
-                    .track(&item.ibroadcast_id)
-                    .filter(|t| Library::is_playable(t))
-                    .is_some();
-                if playable_track {
-                    let keep = item
-                        .keep_ibroadcast_id
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|id| lib.track(&id.to_string()).filter(|t| Library::is_playable(t)).is_some());
-                    replacements.insert(track_id, keep);
-                    trash_ids.insert(track_id);
-                    pending_remove_tracks.insert(item.ibroadcast_id.clone());
-                } else {
-                    immediate_remove_tracks.insert(item.ibroadcast_id.clone());
-                }
-            }
-            _ => {}
+        if item.action != "trash" {
+            continue;
+        }
+        let track_id = match item.ibroadcast_id.parse::<i64>() {
+            Ok(id) if id > 0 => id,
+            _ => continue,
+        };
+        let playable_track = lib
+            .track(&item.ibroadcast_id)
+            .filter(|t| Library::is_playable(t))
+            .is_some();
+        if playable_track {
+            let keep = item
+                .keep_ibroadcast_id
+                .parse::<i64>()
+                .ok()
+                .filter(|id| lib.track(&id.to_string()).filter(|t| Library::is_playable(t)).is_some());
+            replacements.insert(track_id, keep);
+            trash_ids.insert(track_id);
+            pending_remove_tracks.insert(item.ibroadcast_id.clone());
+        } else {
+            immediate_remove_tracks.insert(item.ibroadcast_id.clone());
         }
     }
 
@@ -1152,42 +1293,10 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
         }
     }
 
-    // Map rows for deleted extra files whose iBroadcast track was not trashed
-    // (unlinked or gone from iBroadcast) can still be dropped.
-    for (extra_file, extra_downtify) in &deleted_extra_downtify {
-        for row in map_now.values() {
-            if keeper_ib_strings.contains(&row.track_id) {
-                continue;
-            }
-            let rel = downtify::normalize_rel(&row.relpath);
-            if downtify::is_incomplete_path(&rel) {
-                continue;
-            }
-            if rel == *extra_file || (!extra_downtify.is_empty() && row.downtify_id == *extra_downtify) {
-                let is_pending = pending_remove_tracks.contains(&row.track_id);
-                let trashed = row.track_id.parse::<i64>().ok().map(|id| trashed_ok.contains(&id)).unwrap_or(false);
-                if !is_pending || trashed {
-                    immediate_remove_tracks.insert(row.track_id.clone());
-                }
-            }
-        }
-    }
     vector_remove_track_rows(state, &immediate_remove_tracks, &mut report);
 
-    // Drop download rows for deleted extra files even when they had no map row.
-    if !deleted_files.is_empty() {
-        let downloads = state.store.all_downloads();
-        for (track_id, download) in downloads {
-            if keeper_ib_strings.contains(&track_id) {
-                continue;
-            }
-            if deleted_files.contains(&downtify::normalize_rel(&download.relpath)) {
-                state.store.delete_download(&track_id);
-            }
-        }
-    }
-
-    // 5b. Relink stale map rows whose song is still in Downtify.
+    // Relink stale map rows whose song is still in Downtify and whose audio
+    // matches the kept file.
     for item in &plan.stale_ibroadcast {
         if item.action != "relink" {
             continue;
@@ -1239,13 +1348,61 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
         ));
     }
 
+    // Replace iBroadcast tracks whose Downtify file was merged into a
+    // different file. The kept file is uploaded as a new iBroadcast track, the
+    // old track is trashed, and playlists move to the new track. Only one
+    // replacement per kept file per run: the next run sees the new track as the
+    // healthy link and trashes any other stale copies.
+    let mut replaced_targets: HashSet<String> = HashSet::new();
+    for item in &plan.stale_ibroadcast {
+        if item.action != "replace" || !replaced_targets.insert(item.live_file.clone()) {
+            continue;
+        }
+        let Some(live) = snap.tracks.iter().find(|track| track.id == item.live_downtify_id) else {
+            continue;
+        };
+        let Some(old_id) = item.ibroadcast_id.parse::<i64>().ok().filter(|id| *id > 0) else {
+            continue;
+        };
+        match crate::sync::replace_mapped_audio_with_file(
+            state,
+            &item.ibroadcast_id,
+            old_id,
+            &live.id,
+            &item.live_file,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                report.replaced_ibroadcast += 1;
+                playlist_updates += outcome.playlists_updated;
+                state.sync.log(format!(
+                    "Replaced iBroadcast track {} with the file Downtify kept: {} (new track {})",
+                    old_id, item.live_file, outcome.new_track_id
+                ));
+            }
+            Err(err) => {
+                let msg = format!(
+                    "could not replace iBroadcast track {} with {}: {err:#}",
+                    item.ibroadcast_id, item.live_file
+                );
+                state.sync.log(msg.clone());
+                report.errors.push(msg);
+            }
+        }
+    }
+
     report.playlist_updates = playlist_updates;
     report.groups = plan.summary.groups;
     report.extra_files = plan.summary.extra_files;
     report.stale_duplicates_cleaned = plan.summary.stale_ibroadcast;
 
     // 6. Refresh the saved snapshots so preview and upload show the new state.
-    if report.deleted_files > 0 || !immediate_remove_tracks.is_empty() {
+    let changed = report.trashed_ibroadcast > 0
+        || report.replaced_ibroadcast > 0
+        || !immediate_remove_tracks.is_empty()
+        || report.relinked_maps > 0;
+    if changed {
         if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
             let msg = format!("could not refresh the iBroadcast library after duplicate cleanup: {err:#}");
             state.sync.log(msg.clone());
@@ -1256,6 +1413,10 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
             state.sync.log(msg.clone());
             report.errors.push(msg);
         }
+        let _map = state.sync_map_lock.lock().await;
+        if let Some(fresh) = downtify::stored_snapshot(state) {
+            crate::sync::apply_downtify_map(state, &fresh);
+        }
     }
 
     report.result = if report.errors.is_empty() {
@@ -1264,22 +1425,19 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
         "completed with errors".to_string()
     };
     let mut message = format!(
-        "Removed {} duplicate file(s) in {} group(s); updated {} playlist(s); moved {} extra iBroadcast track(s) to trash; removed {} map row(s); relinked {} stale map row(s).",
-        report.deleted_files,
-        report.groups,
-        report.playlist_updates,
+        "Moved {} extra iBroadcast track(s) to trash; replaced {} wrong iBroadcast track(s) with the file Downtify kept; updated {} playlist(s); removed {} map row(s); relinked {} map row(s); {} duplicate Downtify group(s) left for Downtify's merge.",
         report.trashed_ibroadcast,
+        report.replaced_ibroadcast,
+        report.playlist_updates,
         report.removed_map_rows,
-        report.relinked_maps
+        report.relinked_maps,
+        report.groups
     );
-    if report.stale_duplicates_cleaned > 0 {
-        message.push_str(&format!(" {} stale iBroadcast duplicate(s) found.", report.stale_duplicates_cleaned));
-    }
     if let Some(first) = report.errors.first() {
         message.push_str(&format!(" First error: {first}"));
     }
     report.message = message;
-    state.sync.log(format!("Duplicate cleanup finished: {}", report.message));
+    state.sync.log(format!("iBroadcast duplicate cleanup finished: {}", report.message));
     Ok(report)
 }
 
@@ -1321,5 +1479,48 @@ mod tests {
             content_key("A/The Band - Song.flac", 1235)
         );
         assert_eq!(content_key("", 10), "");
+    }
+
+    fn group_track(id: &str, file: &str, title: &str, size: i64, playlists: &[&str]) -> DwnTrack {
+        DwnTrack {
+            id: id.to_string(),
+            file: file.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            duration: 100.0,
+            size,
+            playlists: playlists.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn duplicate_keepers_uses_downtify_doctor_recommendation() {
+        // The copy in the most playlists wins, even when it is not the largest.
+        let tracks = vec![
+            group_track("big", "A/Artist - Song.flac", "Song", 300, &[]),
+            group_track("listed", "B/Artist - Song.flac", "Song", 200, &["P1", "P2"]),
+            group_track("one", "C/Artist - Song.flac", "Song", 250, &["P1"]),
+        ];
+        let keepers = duplicate_keepers(&tracks);
+        assert_eq!(keepers.len(), 2);
+        assert_eq!(keepers.get("big").map(String::as_str), Some("listed"));
+        assert_eq!(keepers.get("one").map(String::as_str), Some("listed"));
+
+        // With equal playlist counts the largest file wins (first in Downtify's
+        // file order: size descending, then path).
+        let tracks = vec![
+            group_track("small", "A/Artist - Other.flac", "Other", 100, &["P1"]),
+            group_track("large", "B/Artist - Other.flac", "Other", 200, &["P1"]),
+        ];
+        let keepers = duplicate_keepers(&tracks);
+        assert_eq!(keepers.get("small").map(String::as_str), Some("large"));
+
+        // Files in an incomplete folder never take part.
+        let tracks = vec![
+            group_track("ok", "A/Artist - Third.flac", "Third", 100, &[]),
+            group_track("inc", "slskd/incomplete/Artist - Third.flac", "Third", 300, &["P1"]),
+        ];
+        assert!(duplicate_keepers(&tracks).is_empty());
     }
 }

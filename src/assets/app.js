@@ -667,7 +667,7 @@
         ? lockedHint
         : (uploadRunning
           ? "Wait for the current sync to finish."
-          : "List duplicate Downtify files and stale iBroadcast copies without changing anything.");
+          : "List duplicate Downtify files, Downtify's keep advice, and merged iBroadcast copies without changing anything.");
     }
     $("dedupe-run-btn").disabled = !linked || state.dedupeBusy || uploadRunning;
     $("dedupe-run-btn").title = !linked
@@ -675,8 +675,8 @@
       : (uploadRunning
         ? "Wait for the current sync to finish."
         : (uploadDry
-          ? "What-if is on: this only previews duplicate cleanup."
-          : "Remove extra duplicate files, update playlists, and trash extra iBroadcast copies."));
+          ? "What-if is on: this only previews iBroadcast duplicate cleanup."
+          : "Move iBroadcast playlists, trash extra iBroadcast copies and upload the file Downtify kept. Downtify files are not changed."));
     $("upload-missing-btn").disabled = !linked || state.uploadBusy || uploadRunning;
     $("upload-missing-btn").title = !linked
       ? lockedHint
@@ -1033,7 +1033,7 @@
         connected: false,
         plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] },
         updates: { enabled: false, scanned: 0, unchanged: 0, missing: 0, items: [] },
-        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] },
+        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, duplicates_skipped: 0, incomplete_skipped: 0, pending_merge_skipped: 0, items: [] },
         mirror_events: (state.status && state.status.mirror && state.status.mirror.events) || [],
       });
       return;
@@ -1136,14 +1136,14 @@
       }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
     }
 
-    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] };
+    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, duplicates_skipped: 0, incomplete_skipped: 0, pending_merge_skipped: 0, items: [] };
     const uploadItems = uploads.items || [];
     $("upload-count").textContent = `${uploadItems.length} upload${uploadItems.length === 1 ? "" : "s"}`;
     const upl = $("upload-list");
     if (!uploads.enabled) {
       upl.innerHTML = `<div class="empty">Repair &amp; tag sync is off, so full sync does not upload new Downtify songs. The Upload missing songs button in the checklist still uploads them when you press it.</div>`;
     } else if (!uploadItems.length) {
-      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.duplicates_skipped ? " " + esc(uploads.duplicates_skipped) + " duplicate song(s) already in iBroadcast were skipped." : ""}${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}${uploads.incomplete_skipped ? " " + esc(uploads.incomplete_skipped) + " Downtify song(s) in an incomplete folder were skipped." : ""}</div>`;
+      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.duplicates_skipped ? " " + esc(uploads.duplicates_skipped) + " duplicate song(s) already in iBroadcast were skipped." : ""}${uploads.pending_merge_skipped ? " " + esc(uploads.pending_merge_skipped) + " duplicate copy(ies) wait for Downtify's duplicate merge and were skipped." : ""}${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}${uploads.incomplete_skipped ? " " + esc(uploads.incomplete_skipped) + " Downtify song(s) in an incomplete folder were skipped." : ""}</div>`;
     } else {
       upl.innerHTML = uploadItems.slice(0, 200).map((item) => {
         const src = item.source === "downtify" ? "from Downtify's slskd/ext folder" : "from the shared music folder";
@@ -1155,7 +1155,7 @@
           </div>
           <span class="item-tag new">new</span>
         </div>`;
-      }).join("") + (uploads.duplicates_skipped ? `<div class="empty">${esc(uploads.duplicates_skipped)} duplicate song(s) already in iBroadcast were skipped.</div>` : "") + (uploads.incomplete_skipped ? `<div class="empty">${esc(uploads.incomplete_skipped)} Downtify song(s) in an incomplete folder were skipped.</div>` : "") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
+      }).join("") + (uploads.duplicates_skipped ? `<div class="empty">${esc(uploads.duplicates_skipped)} duplicate song(s) already in iBroadcast were skipped.</div>` : "") + (uploads.pending_merge_skipped ? `<div class="empty">${esc(uploads.pending_merge_skipped)} duplicate copy(ies) wait for Downtify's duplicate merge and were skipped; only the copy Downtify recommends keeping is uploaded.</div>` : "") + (uploads.incomplete_skipped ? `<div class="empty">${esc(uploads.incomplete_skipped)} Downtify song(s) in an incomplete folder were skipped.</div>` : "") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
     }
 
     const ml = $("mirror-list");
@@ -1547,20 +1547,32 @@
   function describeDedupePlan(plan) {
     const s = plan.summary || {};
     let msg = s.groups
-      ? `Found ${s.groups} duplicate group(s): ${s.extra_files} extra file(s) to remove, ${s.bytes_free} bytes; ${s.extra_ibroadcast_tracks} extra iBroadcast track(s).`
+      ? `Found ${s.groups} duplicate group(s) in Downtify: ${s.extra_files} extra copy(ies) to merge into the recommended copy (${s.bytes_free} bytes); ${s.extra_ibroadcast_tracks} iBroadcast track(s) linked to copies Downtify would merge. Navi-Broadcast does not change Downtify files.`
       : "No duplicate Downtify files found.";
     if (s.stale_ibroadcast) {
-      msg += ` ${s.stale_ibroadcast} stale iBroadcast duplicate(s) (${s.stale_to_trash} to trash, ${s.stale_to_relink} to relink).`;
+      const actions = [];
+      if (s.stale_to_trash) actions.push(`${s.stale_to_trash} to trash`);
+      if (s.stale_to_replace) actions.push(`${s.stale_to_replace} to replace with Downtify's kept file`);
+      if (s.stale_to_relink) actions.push(`${s.stale_to_relink} to relink`);
+      msg += ` ${s.stale_ibroadcast} merged iBroadcast duplicate(s) to clean (${actions.join(", ")}).`;
     }
     const lines = [];
     for (const g of (plan.groups || []).slice(0, 8)) {
-      lines.push(`Keep ${g.keep}${g.keep_ibroadcast_id ? ` (iBroadcast ${g.keep_ibroadcast_id})` : ""}; remove ${g.extras.length}: ${g.extras.join(", ")}`);
+      const playlistText = (g.keep_playlists || []).length ? `, in ${g.keep_playlists.length} playlist(s)` : "";
+      lines.push(`Keep (Downtify recommendation): ${g.keep}${playlistText}${g.keep_ibroadcast_id ? ` (iBroadcast ${g.keep_ibroadcast_id})` : ""}; merge into it: ${g.extras.join(", ")}`);
+      for (const f of (g.files || [])) {
+        if (!f.keep) lines.push(`  extra: ${f.file} — ${f.size} bytes, ${(f.playlists || []).length} playlist(s)`);
+      }
     }
     if ((plan.groups || []).length > 8) lines.push(`... and ${plan.groups.length - 8} more group(s).`);
     for (const st of (plan.stale_ibroadcast || []).slice(0, 8)) {
-      lines.push(st.action === "trash"
-        ? `Trash iBroadcast track ${st.ibroadcast_id} (old file ${st.old_file}); keep iBroadcast track ${st.keep_ibroadcast_id} on ${st.live_file}`
-        : `Relink iBroadcast track ${st.ibroadcast_id} from ${st.old_file} to ${st.live_file}`);
+      if (st.action === "trash") {
+        lines.push(`Trash iBroadcast track ${st.ibroadcast_id} (old file ${st.old_file}); keep iBroadcast track ${st.keep_ibroadcast_id} on ${st.live_file}`);
+      } else if (st.action === "replace") {
+        lines.push(`Replace iBroadcast track ${st.ibroadcast_id} (old file ${st.old_file}) with Downtify's kept file ${st.live_file}`);
+      } else {
+        lines.push(`Relink iBroadcast track ${st.ibroadcast_id} from ${st.old_file} to ${st.live_file}`);
+      }
     }
     if ((plan.stale_ibroadcast || []).length > 8) lines.push(`... and ${plan.stale_ibroadcast.length - 8} more stale duplicate(s).`);
     return { msg, lines };
@@ -1587,9 +1599,9 @@
   $("dedupe-run-btn").addEventListener("click", async () => {
     if (state.dedupeBusy) return;
     const dry = !!(state.status && state.status.sync && state.status.sync.dry_run);
-    if (!dry && !window.confirm("Remove extra duplicate files, update playlists, and trash extra iBroadcast tracks?")) return;
+    if (!dry && !window.confirm("Clean iBroadcast copies of Downtify files that were already merged? This moves playlists, trashes extra iBroadcast tracks, and uploads Downtify's kept file when it differs. Downtify files are not changed.")) return;
     state.dedupeBusy = true;
-    $("dedupe-msg").textContent = "Removing duplicate songs, updating playlists and cleaning extra iBroadcast tracks…";
+    $("dedupe-msg").textContent = "Cleaning iBroadcast copies of merged Downtify songs…";
     $("dedupe-details").textContent = "";
     try {
       const data = await api("/api/library/dedupe", { method: "POST" });
