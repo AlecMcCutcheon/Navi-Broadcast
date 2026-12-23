@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 pub fn decode_collection(value: &Value) -> HashMap<String, Value> {
     let mut out = HashMap::new();
@@ -532,6 +534,10 @@ pub struct LibraryInner {
 pub struct LibraryService {
     inner: RwLock<LibraryInner>,
     refresh_lock: tokio::sync::Mutex<()>,
+    /// Start time of the last successful fetch. Forced callers reuse a fetch
+    /// only when it started after they asked, so read-after-write stays fresh.
+    last_fetch_started: Mutex<Option<Instant>>,
+    generation: AtomicU64,
     path: PathBuf,
 }
 
@@ -546,12 +552,19 @@ impl LibraryService {
         Self {
             inner: RwLock::new(LibraryInner { lib: Arc::new(lib), updated_at: None, last_error: None }),
             refresh_lock: tokio::sync::Mutex::new(()),
+            last_fetch_started: Mutex::new(None),
+            generation: AtomicU64::new(0),
             path,
         }
     }
 
     pub fn snapshot(&self) -> Arc<Library> {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).lib.clone()
+    }
+
+    /// Count of successful library fetches. Used to tell snapshots apart.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub fn updated_at(&self) -> Option<String> {
@@ -575,8 +588,14 @@ impl LibraryService {
     }
 
     pub async fn refresh(&self, ib: &IBClient, force: bool, ttl: u64) -> Result<bool> {
+        let asked = Instant::now();
         let _guard = self.refresh_lock.lock().await;
-        if !force {
+        if force {
+            let last = *self.last_fetch_started.lock().unwrap_or_else(|e| e.into_inner());
+            if last.map(|started| started > asked).unwrap_or(false) {
+                return Ok(false);
+            }
+        } else {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if let Some(updated) = inner.updated_at {
                 let age = (Utc::now() - updated).num_seconds().max(0) as u64;
@@ -585,6 +604,7 @@ impl LibraryService {
                 }
             }
         }
+        let fetch_started = Instant::now();
         match ib.fetch_library().await {
             Ok(raw) => {
                 let lib = Arc::new(Library::from_raw(raw.clone()));
@@ -605,6 +625,8 @@ impl LibraryService {
                 inner.lib = lib;
                 inner.updated_at = Some(Utc::now());
                 inner.last_error = None;
+                *self.last_fetch_started.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetch_started);
+                self.generation.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             }
             Err(err) => {
