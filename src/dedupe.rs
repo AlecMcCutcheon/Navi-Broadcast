@@ -198,15 +198,35 @@ pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a 
     None
 }
 
+/// Remove a trailing iBroadcast track ID in square brackets, for example
+/// `Apologies [282226673]`. Navi-Broadcast adds that suffix to downloaded file
+/// names, and some old files kept it in their local title tags. Only a
+/// trailing bracket with 5 or more digits is removed, so tags like `[Live]`
+/// stay part of the title.
+fn strip_track_id_suffix(title: &str) -> &str {
+    let title = title.trim_end();
+    let Some(close) = title.strip_suffix(']') else { return title };
+    let Some(open) = close.rfind('[') else { return title };
+    let id = &close[open + 1..];
+    let before = title[..open].trim_end();
+    if id.len() >= 5 && id.bytes().all(|b| b.is_ascii_digit()) && !before.is_empty() {
+        before
+    } else {
+        title
+    }
+}
+
 /// Normalized title keys used for matching songs: the plain title and, when
 /// the title starts with an artist name, the title without that prefix.
 pub fn title_match_keys(artist: &str, album_artist: &str, title: &str) -> Vec<String> {
     let mut keys = Vec::new();
+    let title = strip_track_id_suffix(title.trim());
     let base = norm_text(title);
     if !base.is_empty() {
         keys.push(base);
     }
     if let Some(clean) = title_without_artist(title, &[artist, album_artist]) {
+        let clean = strip_track_id_suffix(clean);
         let key = norm_text(clean);
         if !key.is_empty() && !keys.contains(&key) {
             keys.push(key);
@@ -219,7 +239,9 @@ pub fn title_match_keys(artist: &str, album_artist: &str, title: &str) -> Vec<St
 /// removing feature/remaster tags and punctuation. A title that starts with
 /// the artist name (`TLibs - Apologies`) matches the plain title (`Apologies`).
 pub fn song_key(artist: &str, title: &str) -> String {
+    let title = strip_track_id_suffix(title.trim());
     let plain_title = title_without_artist(title, &[artist]).unwrap_or(title);
+    let plain_title = strip_track_id_suffix(plain_title);
     format!("{}|{}", clean_key_text(first_artist(artist)), clean_key_text(plain_title))
 }
 
@@ -482,6 +504,39 @@ pub struct DedupeReport {
     pub removed_map_rows: usize,
     pub relinked_maps: usize,
     pub stale_duplicates_cleaned: usize,
+    pub errors: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PrefixedDuplicateItem {
+    pub downtify_id: String,
+    pub file: String,
+    pub title: String,
+    pub artist: String,
+    pub ibroadcast_id: String,
+    pub ibroadcast_title: String,
+    pub keep_downtify_id: String,
+    pub keep_file: String,
+    pub keep_ibroadcast_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PrefixedDuplicatePlan {
+    pub generated_at: String,
+    pub dry_run: bool,
+    pub items: Vec<PrefixedDuplicateItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PrefixedCleanupReport {
+    pub result: String,
+    pub dry_run: bool,
+    pub found: usize,
+    pub moved_files: usize,
+    pub trashed_ibroadcast: usize,
+    pub removed_map_rows: usize,
+    pub backup_dir: String,
     pub errors: Vec<String>,
     pub message: String,
 }
@@ -1016,6 +1071,389 @@ pub async fn preview(state: &Arc<AppState>) -> Result<DedupePlan, String> {
     Ok(build_plan(state, &snap, lib.as_deref(), &dead_ids, &hints))
 }
 
+fn file_extension_lower(file: &str) -> String {
+    std::path::Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_lossless_audio_file(file: &str) -> bool {
+    matches!(file_extension_lower(file).as_str(), "wav" | "flac" | "aiff" | "aif" | "alac" | "ape" | "wv")
+}
+
+fn is_mp3_file(file: &str) -> bool {
+    file_extension_lower(file) == "mp3"
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && std::path::Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn ib_title_has_artist_prefix(lib: &Library, track: &serde_json::Value) -> bool {
+    let title = val_str(track, "title");
+    let artist = lib.track_artist(track);
+    let album_artist = lib.album_artist_name(track);
+    let base = strip_track_id_suffix(title.trim());
+    let Some(clean) = title_without_artist(base, &[&artist, &album_artist]) else {
+        return false;
+    };
+    let clean = strip_track_id_suffix(clean);
+    !clean.is_empty() && norm_text(clean) != norm_text(base)
+}
+
+fn ib_playlist_has_track(lib: &Library, track_id: &str) -> bool {
+    let Some(id) = track_id.parse::<i64>().ok().filter(|id| *id > 0) else {
+        return true;
+    };
+    lib.playlists
+        .values()
+        .any(|playlist| Library::playlist_track_ids(playlist).contains(&id))
+}
+
+/// Find extra artist-prefixed MP3 copies that upload sync made as new
+/// iBroadcast songs while a larger lossless original with a clean title is
+/// still in Downtify. Only a copy that is not in Downtify or iBroadcast
+/// playlists, and whose iBroadcast title only differs by the artist prefix,
+/// is eligible. The original file is never changed.
+fn build_prefixed_plan(
+    state: &AppState,
+    snap: &DwnSnapshot,
+    lib: &Library,
+    downtify_likes: &HashSet<String>,
+) -> Vec<PrefixedDuplicateItem> {
+    if !state.ib.connected() {
+        return Vec::new();
+    }
+    let map_rows_all = state.store.all_sync_map();
+    let mut map_rows: Vec<SyncMapRow> = map_rows_all.into_values().collect();
+    map_rows.retain(|row| !downtify::is_incomplete_path(&row.relpath));
+    map_rows.sort_by(|a, b| a.track_id.cmp(&b.track_id));
+
+    let mut tracks: Vec<DwnTrack> = snap.tracks.clone();
+    tracks.retain(|t| {
+        !t.id.is_empty()
+            && !downtify::normalize_rel(&t.file).is_empty()
+            && !downtify::is_incomplete_path(&t.file)
+    });
+    tracks.sort_by(|a, b| {
+        downtify::normalize_rel(&a.file)
+            .cmp(&downtify::normalize_rel(&b.file))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let playable: HashSet<String> = lib.playable_tracks().into_iter().map(|t| val_id(t, "id")).collect();
+    let linked_by_track: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| linked_rows_for_track(t, &map_rows, &playable, true))
+        .collect();
+
+    let mut items: Vec<PrefixedDuplicateItem> = Vec::new();
+    for indexes in group_tracks(&tracks) {
+        let (keep_index, ordered) = keep_index_for_group(&tracks, indexes);
+        let keep = &tracks[keep_index];
+        let keep_file = downtify::normalize_rel(&keep.file);
+        if !is_safe_relative_path(&keep_file)
+            || downtify::is_outside_shared_folder(&keep_file)
+            || !is_lossless_audio_file(&keep_file)
+            || keep.size <= 0
+        {
+            continue;
+        }
+        let keep_links = &linked_by_track[keep_index];
+        if keep_links.len() != 1 {
+            continue;
+        }
+        let keep_ib_id = &keep_links[0];
+        let Some(keep_ib_track) = lib.track(keep_ib_id).filter(|t| Library::is_playable(t)) else {
+            continue;
+        };
+        if ib_title_has_artist_prefix(lib, keep_ib_track) {
+            continue;
+        }
+        let keep_ib_title = val_str(keep_ib_track, "title");
+        let keep_clean_title = clean_key_text(strip_track_id_suffix(keep_ib_title.trim()));
+        if keep_clean_title.is_empty() {
+            continue;
+        }
+
+        for &index in &ordered {
+            if index == keep_index {
+                continue;
+            }
+            let extra = &tracks[index];
+            let extra_file = downtify::normalize_rel(&extra.file);
+            if !is_safe_relative_path(&extra_file)
+                || downtify::is_outside_shared_folder(&extra_file)
+                || !is_mp3_file(&extra_file)
+                || extra.size <= 0
+                || keep.size <= extra.size
+                || !extra.playlists.is_empty()
+                || downtify_likes.contains(&extra.id)
+            {
+                continue;
+            }
+            let extra_links = &linked_by_track[index];
+            if extra_links.len() != 1 {
+                continue;
+            }
+            let extra_ib_id = &extra_links[0];
+            if extra_ib_id == keep_ib_id || ib_playlist_has_track(lib, extra_ib_id) {
+                continue;
+            }
+            let Some(extra_ib_track) = lib.track(extra_ib_id).filter(|t| Library::is_playable(t)) else {
+                continue;
+            };
+            if !ib_title_has_artist_prefix(lib, extra_ib_track) {
+                continue;
+            }
+            let extra_title = val_str(extra_ib_track, "title");
+            let extra_artist = lib.track_artist(extra_ib_track);
+            let extra_album_artist = lib.album_artist_name(extra_ib_track);
+            let extra_base = strip_track_id_suffix(extra_title.trim());
+            let Some(extra_clean) = title_without_artist(extra_base, &[&extra_artist, &extra_album_artist]) else {
+                continue;
+            };
+            if clean_key_text(strip_track_id_suffix(extra_clean)) != keep_clean_title {
+                continue;
+            }
+            items.push(PrefixedDuplicateItem {
+                downtify_id: extra.id.clone(),
+                file: extra_file,
+                title: extra.title.clone(),
+                artist: extra.artist.clone(),
+                ibroadcast_id: extra_ib_id.clone(),
+                ibroadcast_title: extra_title,
+                keep_downtify_id: keep.id.clone(),
+                keep_file: keep_file.clone(),
+                keep_ibroadcast_id: keep_ib_id.clone(),
+            });
+        }
+    }
+    items.sort_by(|a, b| a.file.cmp(&b.file));
+    items
+}
+
+/// Preview extra artist-prefixed MP3 copies left by the old upload bug. Read-only.
+pub async fn prefixed_duplicate_preview(state: &Arc<AppState>) -> Result<PrefixedDuplicatePlan, String> {
+    if !downtify::is_connected(state) {
+        return Err("Step 1: add the Downtify API details first.".to_string());
+    }
+    if !state.ib.connected() {
+        return Err("Connect your iBroadcast account first".to_string());
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err("Step 3: run Scan & link before checking duplicates.".to_string());
+    }
+    state
+        .library
+        .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
+        .await
+        .map_err(|err| format!("iBroadcast library could not be read: {err:#}"))?;
+    let snap = downtify::refresh_snapshot(state)
+        .await
+        .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
+    let likes: HashSet<String> = downtify::fetch_likes(state)
+        .await
+        .map_err(|err| format!("Downtify likes could not be read: {err:#}"))?
+        .into_iter()
+        .collect();
+    let lib = state.library.snapshot();
+    Ok(PrefixedDuplicatePlan {
+        generated_at: now_iso(),
+        dry_run: crate::sync::dry_run_enabled(state),
+        items: build_prefixed_plan(state, &snap, &lib, &likes),
+    })
+}
+
+fn move_file_to_backup(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            std::fs::copy(src, dest).with_context(|| {
+                format!("move {} to {}: {rename_err}", src.display(), dest.display())
+            })?;
+            if let Err(remove_err) = std::fs::remove_file(src) {
+                let _ = std::fs::remove_file(dest);
+                return Err(anyhow::anyhow!("remove {} after copy: {remove_err}", src.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn unique_backup_path(root: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    let base = if is_safe_relative_path(rel) {
+        root.join(rel)
+    } else {
+        root.join("unsafe-path")
+    };
+    if !base.exists() {
+        return base;
+    }
+    let parent = base.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.to_path_buf());
+    let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("duplicate");
+    for n in 1..=9999 {
+        let candidate = parent.join(format!("{name}.{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+/// Move eligible artist-prefixed MP3 copies out of the shared music folder to
+/// `data/removed-duplicate-copies/<timestamp>/`, trash their iBroadcast
+/// tracks, and remove their map/download rows. With What-if on it only previews.
+pub async fn clean_prefixed_duplicates(state: &Arc<AppState>) -> Result<PrefixedCleanupReport, String> {
+    if !downtify::is_connected(state) {
+        return Err("Step 1: add the Downtify API details first.".to_string());
+    }
+    if !state.ib.connected() {
+        return Err("Connect your iBroadcast account first".to_string());
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err("Step 3: run Scan & link before cleaning duplicates.".to_string());
+    }
+    let _busy = crate::sync::acquire_busy(state).map_err(|err| err.to_string())?;
+    let dry = crate::sync::dry_run_enabled(state);
+    state.sync.log(format!(
+        "Prefixed duplicate cleanup started{} (the larger lossless originals are not changed)",
+        if dry { ", what-if dry run" } else { "" }
+    ));
+    state
+        .library
+        .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
+        .await
+        .map_err(|err| format!("iBroadcast library could not be read: {err:#}"))?;
+    let snap = downtify::refresh_snapshot(state)
+        .await
+        .map_err(|err| format!("Downtify library could not be read: {err:#}"))?;
+    let likes: HashSet<String> = downtify::fetch_likes(state)
+        .await
+        .map_err(|err| format!("Downtify likes could not be read: {err:#}"))?
+        .into_iter()
+        .collect();
+    let lib = state.library.snapshot();
+    let items = build_prefixed_plan(state, &snap, &lib, &likes);
+    let mut report = PrefixedCleanupReport {
+        dry_run: dry,
+        found: items.len(),
+        ..Default::default()
+    };
+    if items.is_empty() {
+        report.result = "nothing to do".to_string();
+        report.message = "No artist-prefixed duplicate MP3 copies found.".to_string();
+        state.sync.log(format!("Prefixed duplicate cleanup: {}", report.message));
+        return Ok(report);
+    }
+    if dry {
+        report.result = "dry-run".to_string();
+        report.message = format!(
+            "What-if preview: {} artist-prefixed MP3 duplicate(s) would be moved to the app data backup and their iBroadcast copies trashed.",
+            items.len()
+        );
+        state.sync.log(format!("Prefixed duplicate cleanup: {}", report.message));
+        return Ok(report);
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_root = state.cfg.data_dir.join("removed-duplicate-copies").join(stamp.to_string());
+    report.backup_dir = backup_root.to_string_lossy().to_string();
+    for item in &items {
+        let src = state.cfg.music_dir.join(&item.file);
+        let keep_abs = state.cfg.music_dir.join(&item.keep_file);
+        if !src.is_file() {
+            report.errors.push(format!("file is no longer readable: {}", item.file));
+            continue;
+        }
+        if !keep_abs.is_file() {
+            report.errors.push(format!("kept file is no longer readable: {}", item.keep_file));
+            continue;
+        }
+        let backup = unique_backup_path(&backup_root, &item.file);
+        if let Err(err) = move_file_to_backup(&src, &backup) {
+            report.errors.push(format!("could not move {}: {err:#}", item.file));
+            continue;
+        }
+        let ib_id = match item.ibroadcast_id.parse::<i64>() {
+            Ok(id) if id > 0 => id,
+            _ => {
+                if let Err(restore_err) = move_file_to_backup(&backup, &src) {
+                    report.errors.push(format!(
+                        "bad iBroadcast track id {}; could not restore {} from {}: {restore_err:#}",
+                        item.ibroadcast_id, item.file, backup.display()
+                    ));
+                } else {
+                    report.errors.push(format!("bad iBroadcast track id {}", item.ibroadcast_id));
+                }
+                continue;
+            }
+        };
+        if let Err(err) = state.ib.trash_tracks(&[ib_id]).await {
+            if let Err(restore_err) = move_file_to_backup(&backup, &src) {
+                report.errors.push(format!(
+                    "could not trash iBroadcast track {} for {}: {err:#}; could not restore the file from {}: {restore_err:#}",
+                    item.ibroadcast_id, item.file, backup.display()
+                ));
+            } else {
+                report.errors.push(format!(
+                    "could not trash iBroadcast track {} for {}: {err:#}",
+                    item.ibroadcast_id, item.file
+                ));
+            }
+            continue;
+        }
+        if state.store.get_sync_map(&item.ibroadcast_id).is_some() {
+            state.store.delete_sync_map(&item.ibroadcast_id);
+            report.removed_map_rows += 1;
+        }
+        state.store.delete_download(&item.ibroadcast_id);
+        report.moved_files += 1;
+        report.trashed_ibroadcast += 1;
+        state.sync.log(format!(
+            "Moved prefixed duplicate {} to backup and trashed iBroadcast track {} (kept {})",
+            item.file, item.ibroadcast_id, item.keep_file
+        ));
+    }
+
+    if report.moved_files > 0 {
+        if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
+            report.errors.push(format!("could not refresh iBroadcast after cleanup: {err:#}"));
+        }
+        match downtify::rescan_snapshot(state).await {
+            Ok(fresh) => {
+                let _map = state.sync_map_lock.lock().await;
+                crate::sync::apply_downtify_map(state, &fresh);
+            }
+            Err(err) => report.errors.push(format!("could not rescan Downtify after cleanup: {err:#}")),
+        }
+    }
+    report.result = if report.errors.is_empty() {
+        "completed".to_string()
+    } else {
+        "completed with errors".to_string()
+    };
+    report.message = format!(
+        "Moved {} artist-prefixed MP3 duplicate(s) to {} and trashed {} iBroadcast track(s); removed {} map row(s). The kept lossless originals stay.",
+        report.moved_files, report.backup_dir, report.trashed_ibroadcast, report.removed_map_rows
+    );
+    if let Some(first) = report.errors.first() {
+        report.message.push_str(&format!(" First error: {first}"));
+    }
+    state.sync.log(format!("Prefixed duplicate cleanup finished: {}", report.message));
+    Ok(report)
+}
+
 fn plan_message(plan: &DedupePlan, dry: bool) -> String {
     let s = &plan.summary;
     if s.groups == 0 && s.stale_ibroadcast == 0 {
@@ -1522,7 +1960,20 @@ mod tests {
         assert_eq!(song_key("Artist", "Song (Live)"), "artist|song live");
         assert_eq!(song_key("TLibs", "TLibs - Apologies"), "tlibs|apologies");
         assert_eq!(song_key("TLibs", "TLibs - Apologies"), song_key("TLibs", "Apologies"));
+        assert_eq!(song_key("TLibs", "Apologies [282226673]"), "tlibs|apologies");
+        assert_eq!(song_key("TLibs", "TLibs - Apologies [282226673]"), song_key("TLibs", "Apologies"));
+        assert_eq!(song_key("Artist", "Song [Live]"), "artist|song live");
         assert_eq!(song_key("Tom Enzy; LissA", "Tom Enzy, LissA - Ice & Cold"), song_key("Tom Enzy; LissA", "Ice & Cold"));
+    }
+
+    #[test]
+    fn track_id_suffix_is_removed_only_at_the_end() {
+        assert_eq!(strip_track_id_suffix("Apologies [282226673]"), "Apologies");
+        assert_eq!(strip_track_id_suffix("Apologies [282226673] "), "Apologies");
+        assert_eq!(strip_track_id_suffix("Apologies [1234]"), "Apologies [1234]");
+        assert_eq!(strip_track_id_suffix("Apologies [Live]"), "Apologies [Live]");
+        assert_eq!(strip_track_id_suffix("[282226673]"), "[282226673]");
+        assert_eq!(strip_track_id_suffix("Apologies"), "Apologies");
     }
 
     #[test]

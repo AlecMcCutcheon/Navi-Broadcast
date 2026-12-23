@@ -8428,6 +8428,178 @@ async fn duplicate_check_matches_downtify_doctor_and_changes_no_downtify_files()
 }
 
 #[tokio::test]
+async fn prefixed_duplicate_cleanup_moves_mp3_copy_and_trashes_new_ibroadcast_track() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    let old_rel = "TLibs/Dark Knight (Uncut)/TLibs - Apologies [282226673].wav";
+    let new_rel = "TLibs/Dark Knight (Uncut)/TLibs - Apologies.mp3";
+    for (rel, bytes) in [(old_rel, make_wav(2, 440.0)), (new_rel, make_mp3_frames(5))] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, bytes).unwrap();
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(4, "TLibs".into());
+        f.albums.insert(
+            4,
+            FAlbum {
+                id: 4,
+                name: "Dark Knight (Uncut)".into(),
+                artist_id: 4,
+                year: 2022,
+                tracks: vec![104, 105],
+                rating: 0,
+            },
+        );
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Apologies".into(),
+            artist_id: 4,
+            album_id: 4,
+            track: 1,
+            length: 2,
+            genre: "Hip-Hop".into(),
+            year: 2022,
+            plays: 0,
+            rating: 0,
+            artwork_id: 7,
+            mime: "audio/wav".into(),
+            file: "/128/tlibs/old".into(),
+            uploaded_on: "2022-06-05".into(),
+            uploaded_time: "06:47:22".into(),
+            trashed: false,
+            size: 1000,
+        });
+        f.tracks.push(FTrack {
+            id: 105,
+            title: "TLibs - Apologies".into(),
+            artist_id: 4,
+            album_id: 4,
+            track: 1,
+            length: 2,
+            genre: "Hip-Hop".into(),
+            year: 2022,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/mpeg".into(),
+            file: "/128/tlibs/new".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "15:19:56".into(),
+            trashed: false,
+            size: 500,
+        });
+        let old_size = std::fs::metadata(ctx.music_dir.join(old_rel)).unwrap().len() as i64;
+        let new_size = std::fs::metadata(ctx.music_dir.join(new_rel)).unwrap().len() as i64;
+        let mut old = dwn_track("t_old", old_rel, "TLibs - Apologies [282226673]", "TLibs", "Dark Knight (Uncut)", 2.0);
+        old["size"] = json!(old_size);
+        let mut new = dwn_track("t_new", new_rel, "TLibs - Apologies", "TLibs", "Dark Knight (Uncut)", 2.0);
+        new["size"] = json!(new_size);
+        f.dwn_tracks = vec![old, new];
+    }
+    connect_downtify(&ctx, &cookie).await;
+    seed_map_at(&ctx, "104", "t_old", old_rel);
+    seed_map_at(&ctx, "105", "t_new", new_rel);
+
+    let (status, dups, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "duplicates: {dups}");
+    assert_eq!(dups["plan"]["summary"]["groups"], json!(1), "{dups}");
+    assert_eq!(dups["plan"]["groups"][0]["keep"], json!(old_rel), "{dups}");
+
+    // A copy in a Downtify playlist, Downtify likes or an iBroadcast playlist is not eligible.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists = vec![json!({
+            "name": "Favorites",
+            "display_name": "Favorites",
+            "liked": false,
+            "manual": true,
+            "mine": true,
+            "can_edit_tracks": true,
+            "owner": "admin",
+            "track_ids": ["t_new"]
+        })];
+        f.dwn_likes = vec!["t_new".to_string()];
+        f.playlists.insert(
+            501,
+            FPlaylist {
+                id: 501,
+                name: "Road Trip".into(),
+                tracks: vec![105],
+                description: String::new(),
+                public: false,
+                folder: false,
+            },
+        );
+    }
+    let (status, guarded, _) = json_call(&ctx.app, "GET", "/api/library/prefixed-duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "guarded preview: {guarded}");
+    assert_eq!(guarded["plan"]["items"].as_array().unwrap().len(), 0, "{guarded}");
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_playlists.clear();
+        f.dwn_likes.clear();
+        f.playlists.clear();
+    }
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/library/prefixed-duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "prefixed preview: {preview}");
+    assert_eq!(preview["plan"]["items"].as_array().unwrap().len(), 1, "{preview}");
+    let item = &preview["plan"]["items"][0];
+    assert_eq!(item["file"], json!(new_rel), "{preview}");
+    assert_eq!(item["ibroadcast_id"], json!("105"), "{preview}");
+    assert_eq!(item["keep_file"], json!(old_rel), "{preview}");
+    assert_eq!(item["keep_ibroadcast_id"], json!("104"), "{preview}");
+
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, dry, _) = json_call(&ctx.app, "POST", "/api/library/prefixed-duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "dry run: {dry}");
+    assert_eq!(dry["report"]["result"], json!("dry-run"), "{dry}");
+    assert!(ctx.music_dir.join(new_rel).is_file(), "dry run must keep the mp3");
+    assert!(!ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 105).unwrap().trashed);
+    assert!(ctx.state.store.get_sync_map("105").is_some());
+
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // If the iBroadcast trash call fails, put the local MP3 back.
+    ctx.fake.lock().unwrap().fail_next_trash = true;
+    let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/prefixed-duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "failed cleanup: {failed}");
+    assert_eq!(failed["report"]["result"], json!("completed with errors"), "{failed}");
+    assert_eq!(failed["report"]["moved_files"], json!(0), "{failed}");
+    assert_eq!(failed["report"]["trashed_ibroadcast"], json!(0), "{failed}");
+    assert!(!failed["report"]["errors"].as_array().unwrap().is_empty(), "{failed}");
+    assert!(ctx.music_dir.join(new_rel).is_file(), "the MP3 must be restored after a trash failure");
+    assert!(!ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 105).unwrap().trashed);
+    assert!(ctx.state.store.get_sync_map("105").is_some());
+
+    let (status, done, _) = json_call(&ctx.app, "POST", "/api/library/prefixed-duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "cleanup: {done}");
+    assert_eq!(done["report"]["result"], json!("completed"), "{done}");
+    assert_eq!(done["report"]["moved_files"], json!(1), "{done}");
+    assert_eq!(done["report"]["trashed_ibroadcast"], json!(1), "{done}");
+    assert_eq!(done["report"]["removed_map_rows"], json!(1), "{done}");
+    assert!(ctx.music_dir.join(old_rel).is_file(), "the lossless original must stay");
+    assert!(!ctx.music_dir.join(new_rel).exists(), "the prefixed mp3 copy must leave the music folder");
+    let backup_files = list_files(&ctx.state.cfg.data_dir.join("removed-duplicate-copies"));
+    assert!(backup_files.iter().any(|f| f.ends_with("TLibs - Apologies.mp3")), "backup: {backup_files:?}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert!(!f.tracks.iter().find(|t| t.id == 104).unwrap().trashed, "original iBroadcast track stays");
+        assert!(f.tracks.iter().find(|t| t.id == 105).unwrap().trashed, "new prefixed iBroadcast track is trashed");
+        assert!(f.dwn_deletes.is_empty(), "cleanup must not call Downtify delete");
+        assert!(f.dwn_events.iter().any(|e| e == "refresh"), "cleanup should rescan Downtify: {:?}", f.dwn_events);
+    }
+    assert!(ctx.state.store.get_sync_map("104").is_some());
+    assert!(ctx.state.store.get_sync_map("105").is_none());
+}
+
+#[tokio::test]
 async fn duplicate_cleanup_trashes_stale_ibroadcast_copy_and_relinks_old_map() {
     let ctx = setup_ctx().await;
     // The kept copy lives outside the shared folder (slskd). Remove the setup's

@@ -1619,6 +1619,36 @@
     }
   });
 
+  $("prefixed-clean-btn").addEventListener("click", async () => {
+    if (state.dedupeBusy) return;
+    const dry = !!(state.status && state.status.sync && state.status.sync.dry_run);
+    state.dedupeBusy = true;
+    $("dedupe-msg").textContent = "Checking artist-prefixed MP3 duplicate copies…";
+    $("dedupe-details").textContent = "";
+    try {
+      const preview = await api("/api/library/prefixed-duplicates");
+      const items = (preview.plan && preview.plan.items) || [];
+      if (!items.length) {
+        $("dedupe-msg").textContent = "No artist-prefixed MP3 duplicate copies found.";
+        return;
+      }
+      if (!dry && !window.confirm(`Move ${items.length} artist-prefixed MP3 duplicate(s) to the app data backup folder and trash their iBroadcast copies? The larger WAV/FLAC originals stay.`)) return;
+      const data = await api("/api/library/prefixed-duplicates", { method: "POST" });
+      const r = data.report || {};
+      let msg = r.message || r.result || "Done.";
+      if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
+      $("dedupe-msg").textContent = msg;
+      $("dedupe-details").innerHTML = items.slice(0, 20).map((item) => esc(`${item.file} → backup; keep ${item.keep_file}`)).join("<br>");
+    } catch (err) {
+      $("dedupe-msg").textContent = err.message;
+    } finally {
+      state.dedupeBusy = false;
+      await refreshStatus().catch(() => {});
+      await refreshPreview().catch(() => {});
+      await refreshLibrary().catch(() => {});
+    }
+  });
+
   $("library-refresh").addEventListener("click", () => { refreshLibrary().catch(() => {}); });
   $("library-filter").addEventListener("change", renderLibrary);
   $("library-search").addEventListener("input", renderLibrary);
