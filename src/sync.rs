@@ -1751,6 +1751,7 @@ pub struct Plan {
 struct LocalEntry {
     relpath: String,
     artist_norm: String,
+    title_norm: String,
     duration: f64,
 }
 
@@ -1781,28 +1782,64 @@ impl LocalIndex {
         &self,
         track_artist: &str,
         album_artist: &str,
-        title_norm: &str,
+        title_keys: &[String],
+        exact_title_norm: &str,
         duration: f64,
         trace: bool,
     ) -> (Option<&LocalEntry>, Vec<Value>) {
-        let Some(entries) = self.by_title.get(title_norm) else {
+        let mut entries: Vec<&LocalEntry> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for key in title_keys {
+            if let Some(list) = self.by_title.get(key) {
+                for e in list {
+                    if seen.insert(e.relpath.as_str()) {
+                        entries.push(e);
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
             return (None, Vec::new());
-        };
+        }
         let mut matched: Option<&LocalEntry> = None;
+        let mut matched_by_exact_title = false;
+        if !exact_title_norm.is_empty() {
+            for e in &entries {
+                if e.title_norm == exact_title_norm
+                    && duration_close(duration, e.duration, 4.0)
+                    && artist_matches(&e.artist_norm, track_artist, album_artist)
+                {
+                    matched = Some(e);
+                    matched_by_exact_title = true;
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            for e in &entries {
+                if duration_close(duration, e.duration, 4.0)
+                    && artist_matches(&e.artist_norm, track_artist, album_artist)
+                {
+                    matched = Some(e);
+                    break;
+                }
+            }
+        }
         let mut candidates: Vec<Value> = Vec::new();
-        for e in entries {
+        for e in &entries {
             let diff = e.duration - duration;
             let duration_ok = duration_close(duration, e.duration, 4.0);
             let artist_ok = artist_matches(&e.artist_norm, track_artist, album_artist);
-            let use_it = matched.is_none() && duration_ok && artist_ok;
-            if use_it {
-                matched = Some(e);
-            }
+            let use_it = matched.map(|m| m.relpath == e.relpath).unwrap_or(false);
             if trace && candidates.len() < 25 {
                 let verdict = if use_it {
                     "chosen"
                 } else if duration_ok && artist_ok {
-                    "eligible, but an earlier local file was chosen"
+                    if matched_by_exact_title {
+                        "eligible, but a local file with an exact title match was chosen"
+                    } else {
+                        "eligible, but an earlier local file was chosen"
+                    }
                 } else if !duration_ok && !artist_ok {
                     "rejected: length differs by more than 4 s and artist differs"
                 } else if !duration_ok {
@@ -1812,6 +1849,7 @@ impl LocalIndex {
                 };
                 candidates.push(json!({
                     "file": e.relpath,
+                    "local_title_norm": e.title_norm,
                     "local_artist_norm": e.artist_norm,
                     "local_duration_seconds": e.duration,
                     "duration_difference_seconds": (diff * 1000.0).round() / 1000.0,
@@ -2162,16 +2200,20 @@ fn scan_local_index_blocking(store: crate::store::Store, music_dir: PathBuf) -> 
                 meta
             }
         };
-        let title_norm = norm_text(&meta.title);
-        if title_norm.is_empty() {
+        let title_keys = crate::dedupe::title_match_keys(&meta.artist, "", &meta.title);
+        if title_keys.is_empty() {
             continue;
         }
         index.files.insert(relpath.clone());
-        index.by_title.entry(title_norm).or_default().push(LocalEntry {
+        let entry = LocalEntry {
             relpath,
             artist_norm: norm_text(&meta.artist),
+            title_norm: norm_text(&meta.title),
             duration: meta.duration,
-        });
+        };
+        for key in title_keys {
+            index.by_title.entry(key).or_default().push(entry.clone());
+        }
     }
     store.prune_local_meta(&index.files);
     index
@@ -2558,7 +2600,7 @@ fn plan_from(
             });
             continue;
         }
-        let title_norm = norm_text(&title);
+        let title_keys = crate::dedupe::title_match_keys(&artist, &lib.album_artist_name(track), &title);
         let track_artist_norm = norm_text(&lib.track_artist(track));
         let album_artist_norm = norm_text(&lib.album_artist_name(track));
         let query = json!({
@@ -2567,12 +2609,14 @@ fn plan_from(
             "artist": artist,
             "album": album,
             "album_artist": lib.album_artist_name(track),
+            "title_match_keys": title_keys,
             "ibroadcast_duration_seconds": val_f64(track, "length"),
         });
         let (found, candidates) = index.find_detailed(
             &track_artist_norm,
             &album_artist_norm,
-            &title_norm,
+            &title_keys,
+            &norm_text(&title),
             val_f64(track, "length"),
             trace,
         );
@@ -2583,7 +2627,7 @@ fn plan_from(
                     40,
                     "match",
                     format!("Folder match: \"{artist} - {title}\" -> {}", found.relpath),
-                    Some("A local file with the same title matches the artist and length within 4 s."),
+                    Some("A local file with the same title, or the title with the artist name in front, matches the artist and length within 4 s."),
                     json!({
                         "query": query,
                         "matched_by": "local file title + artist + length",
@@ -3405,6 +3449,9 @@ pub struct UpdateItem {
     pub fields: Vec<String>,
     pub artwork: bool,
     pub detail: String,
+    /// Clean title for an artist-name prefix fix written to a local file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub new_title: String,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -3805,7 +3852,9 @@ async fn link_pass(
     // not scan the whole library each time.
     let mut title_index: HashMap<String, Vec<&Value>> = HashMap::new();
     for t in &ib_tracks {
-        title_index.entry(norm_text(&val_str(t, "title"))).or_default().push(t);
+        for key in crate::dedupe::title_match_keys(&lib.track_artist(t), &lib.album_artist_name(t), &val_str(t, "title")) {
+            title_index.entry(key).or_default().push(t);
+        }
     }
     let mut new_links = 0usize;
     for d in &snap.tracks {
@@ -3817,7 +3866,7 @@ async fn link_pass(
             continue;
         }
         let file = crate::downtify::normalize_rel(&d.file);
-        let query = dwn_track_trace(d);
+        let mut query = dwn_track_trace(d);
         let d_label = format!("{} - {}", d.artist, d.title);
         if crate::downtify::is_incomplete_path(&file) {
             if trace_matches {
@@ -3865,9 +3914,14 @@ async fn link_pass(
                 }
             }
         }
-        // 2) Match by title, artist and length (the same rules as folder matching).
-        let title_norm = norm_text(&d.title);
-        if title_norm.is_empty() {
+        // 2) Match by title, artist and length (the same rules as folder
+        // matching). A title with the artist name in front ("Artist - Song")
+        // also matches the plain title ("Song").
+        let title_keys = crate::dedupe::title_match_keys(&d.artist, &d.album_artist, &d.title);
+        if let Some(obj) = query.as_object_mut() {
+            obj.insert("title_match_keys".into(), json!(title_keys));
+        }
+        if title_keys.is_empty() {
             if trace_matches {
                 state.trace.record(
                     "match",
@@ -3878,14 +3932,25 @@ async fn link_pass(
             }
             continue;
         }
-        let Some(by_title) = title_index.get(&title_norm) else {
+        let mut by_title: Vec<&Value> = Vec::new();
+        let mut seen_tracks: HashSet<String> = HashSet::new();
+        for key in &title_keys {
+            if let Some(list) = title_index.get(key) {
+                for t in list {
+                    if seen_tracks.insert(val_id(t, "id")) {
+                        by_title.push(t);
+                    }
+                }
+            }
+        }
+        if by_title.is_empty() {
             if trace_matches {
                 state.trace.record_capped(
                     "unmatched Downtify song",
                     60,
                     "match",
                     format!("No iBroadcast title match for \"{d_label}\""),
-                    Some("No iBroadcast song has the same normalized title."),
+                    Some("No iBroadcast song has the same normalized title, or the title with the artist name in front."),
                     json!({
                         "query": query,
                         "title_candidate_count": 0,
@@ -3965,6 +4030,29 @@ async fn link_pass(
                 }
             }
         }
+        let mut preferred_exact_title = false;
+        if eligible.len() > 1 {
+            let wanted_title = norm_text(&d.title);
+            let exact: Vec<usize> = eligible
+                .iter()
+                .copied()
+                .filter(|idx| norm_text(&val_str(by_title[*idx], "title")) == wanted_title)
+                .collect();
+            if !exact.is_empty() && exact.len() < eligible.len() {
+                for idx in &eligible {
+                    if !exact.contains(idx) {
+                        if let Some(obj) = rows[*idx].as_object_mut() {
+                            obj.insert(
+                                "verdict".into(),
+                                json!("eligible, but the title only matches with the artist name in front"),
+                            );
+                        }
+                    }
+                }
+                eligible = exact;
+                preferred_exact_title = true;
+            }
+        }
         let result = if eligible.len() == 1 {
             Some(eligible[0])
         } else {
@@ -4035,8 +4123,14 @@ async fn link_pass(
         if narrowed_by_album {
             reason_parts.push("The album name narrowed several eligible candidates down to one.".to_string());
         }
-        let reason = reason_parts.join(" ");
+        if preferred_exact_title {
+            reason_parts.push("An exact title match was preferred over a title with the artist name in front.".to_string());
+        }
         let track: &Value = by_title[chosen_idx];
+        if norm_text(&val_str(track, "title")) != norm_text(&d.title) {
+            reason_parts.push("The titles differ only by the artist name in front of one title.".to_string());
+        }
+        let reason = reason_parts.join(" ");
         let tid = val_id(track, "id");
         let ib_label = format!("{} - {}", lib.track_artist(track), val_str(track, "title"));
         if let Some(existing) = map.get(&tid) {
@@ -4255,16 +4349,17 @@ fn evaluate_downloaded_track(
             exact = None;
         }
     }
-    let title_norm = norm_text(title);
+    let title_keys = crate::dedupe::title_match_keys(artist, "", title);
     let artist_norm = norm_text(artist);
     let mut rows: Vec<(String, Value)> = Vec::new();
     let mut eligible: Vec<(String, f64, bool)> = Vec::new();
-    if !title_norm.is_empty() {
+    if !title_keys.is_empty() {
         for t in new_tracks {
             if crate::downtify::is_incomplete_path(&t.file) {
                 continue;
             }
-            if norm_text(&t.title) != title_norm {
+            let track_title_keys = crate::dedupe::title_match_keys(&t.artist, &t.album_artist, &t.title);
+            if !track_title_keys.iter().any(|key| title_keys.contains(key)) {
                 continue;
             }
             let duration_diff = t.duration - duration;
@@ -4302,7 +4397,7 @@ fn evaluate_downloaded_track(
     let decision = if let Some(id) = exact.clone() {
         mark(&mut rows, &id, "chosen: exact downloaded file path");
         (Some(id), "Downtify lists the downloaded file at its exact path.".to_string())
-    } else if title_norm.is_empty() {
+    } else if title_keys.is_empty() {
         (None, "The downloaded song has no title to search with.".to_string())
     } else if eligible.len() == 1 {
         let (id, diff, _) = &eligible[0];
@@ -4729,6 +4824,29 @@ async fn compute_update_plan_custom(
         .unwrap_or_default();
     let mut rows: Vec<SyncMapRow> = map.into_values().collect();
     rows.sort_by(|a, b| a.relpath.cmp(&b.relpath));
+    // Plain titles in the library, keyed by song key. Used to check that a
+    // title with the artist name in front matches another copy of the song
+    // before the prefix is removed from both sides.
+    let mut plain_titles: HashMap<String, Vec<(f64, String)>> = HashMap::new();
+    for t in lib.playable_tracks() {
+        let title = val_str(t, "title");
+        let title = title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = lib.track_artist(t);
+        let album_artist = lib.album_artist_name(t);
+        if crate::dedupe::title_without_artist(title, &[&artist, &album_artist]).is_some() {
+            continue;
+        }
+        let key = crate::dedupe::song_key(&artist, title);
+        if key != "|" {
+            plain_titles
+                .entry(key)
+                .or_default()
+                .push((val_f64(t, "length"), title.to_string()));
+        }
+    }
     for mut row in rows {
         if trace_decisions && state.sync.stop_requested() {
             break;
@@ -4850,6 +4968,93 @@ async fn compute_update_plan_custom(
         let local_cover_touched = local_props.has_cover != row.props.has_cover || local_props.cover_hash != row.props.cover_hash;
         // iBroadcast -> local: fields edited in iBroadcast that the local file has not changed.
         let mut pull_fields = remote_pull_fields(&row, local_meta, &remote);
+        // A title that starts with the artist name (for example
+        // "TLibs - Apologies" with artist "TLibs") is a file naming mistake
+        // when a matching title without the prefix exists. Fix the side that
+        // has the prefix.
+        let local_title_clean = crate::dedupe::title_without_artist(
+            &local_meta.title,
+            &[
+                &local_meta.artist,
+                &local_meta.album_artist,
+                &remote.meta.artist,
+                &remote.meta.album_artist,
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        let remote_title_clean = crate::dedupe::title_without_artist(
+            &remote.meta.title,
+            &[
+                &remote.meta.artist,
+                &remote.meta.album_artist,
+                &local_meta.artist,
+                &local_meta.album_artist,
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        let mut title_fix_local: Option<String> = None;
+        let mut title_fix_remote: Option<String> = None;
+        match (&local_title_clean, &remote_title_clean) {
+            (Some(clean), None) if norm_text(clean) == norm_text(&remote.meta.title) => {
+                // The local title has the prefix; iBroadcast has the plain title.
+                title_fix_local = Some(remote.meta.title.trim().to_string());
+            }
+            (None, Some(clean)) if norm_text(clean) == norm_text(&local_meta.title) => {
+                // iBroadcast has the prefix; the local title is plain.
+                title_fix_remote = Some(local_meta.title.trim().to_string());
+                pull_fields.retain(|f| f != "title");
+            }
+            (Some(local_clean), Some(remote_clean)) if norm_text(local_clean) == norm_text(remote_clean) => {
+                // Both sides have the prefix. Fix them only when another
+                // plain-titled copy of the same song in iBroadcast matches
+                // the length, so a real title is not changed by mistake.
+                let artist = if !local_meta.artist.trim().is_empty() {
+                    local_meta.artist.as_str()
+                } else {
+                    remote.meta.artist.as_str()
+                };
+                let key = crate::dedupe::song_key(artist, local_clean);
+                let local_duration = local_props.duration_ms as f64 / 1000.0;
+                let reference = if local_duration <= 0.0 {
+                    None
+                } else {
+                    plain_titles.get(&key).and_then(|list| {
+                        list.iter()
+                            .find(|(length, title)| {
+                                norm_text(title) == norm_text(local_clean)
+                                    && *length > 0.0
+                                    && duration_close(*length, local_duration, 4.0)
+                            })
+                            .map(|(_, title)| title.clone())
+                    })
+                };
+                if let Some(clean_title) = reference {
+                    title_fix_local = Some(clean_title.clone());
+                    title_fix_remote = Some(clean_title);
+                    pull_fields.retain(|f| f != "title");
+                }
+            }
+            _ => {}
+        }
+        if title_fix_remote.is_some()
+            && !local_meta.title.trim().is_empty()
+            && !fields.iter().any(|f| f == "title")
+            && (local_meta.title.trim() != remote.meta.title.trim() || title_fix_local.is_some())
+        {
+            fields.push("title".to_string());
+        }
+        let pull_title_clean = if let Some(clean_title) = title_fix_local.as_ref() {
+            if !pull_fields.iter().any(|f| f == "title") {
+                pull_fields.push("title".to_string());
+                Some(clean_title.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut pull_artwork = false;
         let legacy_artwork_baseline = row.remote.artwork_id < 0;
         if remote.artwork_id > 0 {
@@ -4886,7 +5091,16 @@ async fn compute_update_plan_custom(
                 );
                 Some(("replace_audio", all, cover_changed, detail))
             } else if !fields.is_empty() || cover_changed {
-                let mut detail_parts = fields.clone();
+                let mut detail_parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| {
+                        if f == "title" && title_fix_remote.is_some() {
+                            "title (remove artist name from title)".to_string()
+                        } else {
+                            f.clone()
+                        }
+                    })
+                    .collect();
                 if cover_changed {
                     detail_parts.push("cover".to_string());
                 }
@@ -4906,8 +5120,38 @@ async fn compute_update_plan_custom(
                     fields: item_fields,
                     artwork,
                     detail,
+                    new_title: String::new(),
                 });
             }
+        }
+        if push_item.is_none() && !fields.is_empty() {
+            let title = if local_meta.title.is_empty() { remote.meta.title.clone() } else { local_meta.title.clone() };
+            let artist = if local_meta.artist.is_empty() { remote.meta.artist.clone() } else { local_meta.artist.clone() };
+            let mut detail_parts: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    if f == "title" && title_fix_remote.is_some() {
+                        "title (remove artist name from title)".to_string()
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            if cover_changed {
+                detail_parts.push("cover".to_string());
+            }
+            push_item = Some(UpdateItem {
+                track_id: row.track_id.clone(),
+                title,
+                artist,
+                relpath: relpath.clone(),
+                action: "metadata".to_string(),
+                direction: "to_ibroadcast".to_string(),
+                fields: fields.clone(),
+                artwork: cover_changed,
+                detail: detail_parts.join(", "),
+                new_title: String::new(),
+            });
         }
         // An untouched file can still be missing its local ISRC on iBroadcast
         // (for example after an update that failed to confirm). A full sync
@@ -4941,6 +5185,7 @@ async fn compute_update_plan_custom(
                 fields: vec!["isrc".to_string()],
                 artwork: false,
                 detail: if remote_isrc_checked { "isrc".to_string() } else { "isrc (remote check pending)".to_string() },
+                new_title: String::new(),
             });
         }
         // An audio replacement uploads the file with its own tags and cover.
@@ -5095,10 +5340,29 @@ async fn compute_update_plan_custom(
                     ));
                 } else {
                     if !item.fields.is_empty() {
-                        reasons.push(format!(
-                            "Local file changed field(s): {}; iBroadcast has a different value.",
-                            item.fields.join(", ")
-                        ));
+                        if title_fix_remote.is_some() && item.fields.iter().any(|f| f == "title") {
+                            reasons.push(format!(
+                                "The iBroadcast title starts with the artist name; it will be changed to \"{}\".",
+                                title_fix_remote.as_deref().unwrap_or("")
+                            ));
+                            let other: Vec<&str> = item
+                                .fields
+                                .iter()
+                                .filter(|f| f.as_str() != "title")
+                                .map(|f| f.as_str())
+                                .collect();
+                            if !other.is_empty() {
+                                reasons.push(format!(
+                                    "Local file changed field(s): {}; iBroadcast has a different value.",
+                                    other.join(", ")
+                                ));
+                            }
+                        } else {
+                            reasons.push(format!(
+                                "Local file changed field(s): {}; iBroadcast has a different value.",
+                                item.fields.join(", ")
+                            ));
+                        }
                     }
                     if item.artwork || item.action == "artwork" {
                         if legacy_artwork_baseline {
@@ -5163,6 +5427,13 @@ async fn compute_update_plan_custom(
             if has_pull {
                 let mut reasons: Vec<String> = Vec::new();
                 for f in &pull_fields {
+                    if f == "title" && pull_title_clean.is_some() {
+                        reasons.push(format!(
+                            "The local title starts with the artist name; it will be changed to \"{}\".",
+                            pull_title_clean.as_deref().unwrap_or("")
+                        ));
+                        continue;
+                    }
                     reasons.push(format!(
                         "iBroadcast {f} changed from \"{}\" to \"{}\"; local {f} did not change.",
                         remote_field(&row.remote, f),
@@ -5201,7 +5472,16 @@ async fn compute_update_plan_custom(
                     obj.insert("fields_to_pull".into(), json!(pull_fields));
                     obj.insert("cover_to_pull".into(), json!(pull_artwork));
                 }
-                let mut parts = pull_fields.clone();
+                let mut parts: Vec<String> = pull_fields
+                    .iter()
+                    .map(|f| {
+                        if f == "title" && pull_title_clean.is_some() {
+                            "title (remove artist name from title)".to_string()
+                        } else {
+                            f.clone()
+                        }
+                    })
+                    .collect();
                 if pull_artwork {
                     parts.push("cover".to_string());
                 }
@@ -5277,7 +5557,16 @@ async fn compute_update_plan_custom(
         if has_pull {
             let title = if remote.meta.title.is_empty() { local_meta.title.clone() } else { remote.meta.title.clone() };
             let artist = if remote.meta.artist.is_empty() { local_meta.artist.clone() } else { remote.meta.artist.clone() };
-            let mut detail_parts = pull_fields.clone();
+            let mut detail_parts: Vec<String> = pull_fields
+                .iter()
+                .map(|f| {
+                    if f == "title" && pull_title_clean.is_some() {
+                        "title (remove artist name from title)".to_string()
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
             if pull_artwork {
                 detail_parts.push("cover".to_string());
             }
@@ -5292,6 +5581,7 @@ async fn compute_update_plan_custom(
                 fields: pull_fields,
                 artwork: pull_artwork,
                 detail: detail_parts.join(", "),
+                new_title: pull_title_clean.unwrap_or_default(),
             });
         }
         if !has_push && !has_pull {
@@ -6209,30 +6499,61 @@ pub struct UploadReport {
     pub message: String,
 }
 
-/// Tag key for iBroadcast's tag duplicate check: track number, title,
-/// artist and album name must all match. Missing title, artist or album can
-/// be guessed by iBroadcast from the file name, so those keys are skipped.
-fn duplicate_tag_key(track: i64, title: &str, artist: &str, album: &str) -> Option<String> {
-    let title = norm_text(title);
-    let artist = norm_text(artist);
-    let album = norm_text(album);
-    if title.is_empty() || artist.is_empty() || album.is_empty() {
-        return None;
+/// Tag keys for iBroadcast's tag duplicate check: track number, title,
+/// artist and album name must all match. A title with the artist name in
+/// front (`Artist - Song`) also matches the plain title (`Song`). Missing
+/// title, artist or album can be guessed by iBroadcast from the file name,
+/// so those keys are skipped.
+fn duplicate_tag_keys(
+    track: i64,
+    title: &str,
+    artist: &str,
+    album: &str,
+    album_artist: &str,
+) -> Vec<String> {
+    let title_norm = norm_text(title);
+    let artist_norm = norm_text(artist);
+    let album_norm = norm_text(album);
+    if title_norm.is_empty() || artist_norm.is_empty() || album_norm.is_empty() {
+        return Vec::new();
     }
-    Some(format!("{track}|{title}|{artist}|{album}"))
+    let mut keys = vec![format!("{track}|{title_norm}|{artist_norm}|{album_norm}")];
+    let mut artists = vec![artist];
+    if !album_artist.trim().is_empty() && norm_text(album_artist) != artist_norm {
+        artists.push(album_artist);
+    }
+    for artist_name in artists {
+        if let Some(clean) = crate::dedupe::title_without_artist(title, &[artist_name]) {
+            let clean_norm = norm_text(clean);
+            if !clean_norm.is_empty() && clean_norm != title_norm {
+                let key = format!("{track}|{clean_norm}|{artist_norm}|{album_norm}");
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    keys
 }
 
-fn ib_duplicate_tag_key(lib: &Library, track: &Value) -> Option<String> {
-    duplicate_tag_key(
+fn ib_duplicate_tag_keys(lib: &Library, track: &Value) -> Vec<String> {
+    duplicate_tag_keys(
         val_i64(track, "track"),
         &val_str(track, "title"),
         &lib.track_artist(track),
         &lib.track_album(track),
+        &lib.album_artist_name(track),
     )
 }
 
-fn downtify_duplicate_tag_key(d: &DwnTrack) -> Option<String> {
-    duplicate_tag_key(d.track_number, &d.title, &d.artist, &d.album)
+fn downtify_duplicate_tag_keys(d: &DwnTrack) -> Vec<String> {
+    duplicate_tag_keys(
+        d.track_number,
+        &d.title,
+        &d.artist,
+        &d.album,
+        &d.album_artist,
+    )
 }
 
 /// iBroadcast stores an upload folder path, not always the file name. Only an
@@ -6291,7 +6612,7 @@ impl IbDuplicateIndex {
                 continue;
             }
             let id = val_id(track, "id");
-            if let Some(key) = ib_duplicate_tag_key(lib, track) {
+            for key in ib_duplicate_tag_keys(lib, track) {
                 index.tags.entry(key).or_insert_with(|| id.clone());
             }
             if let Some(key) = ib_duplicate_path_key(track) {
@@ -6352,12 +6673,12 @@ impl UploadClaims {
 
     /// Reserve the upload keys. Returns the duplicate reason when a key is
     /// already present; adds all keys when no duplicate exists.
-    fn reserve(&mut self, md5: &str, tag: Option<&str>, path: Option<&str>) -> Option<UploadDuplicate> {
+    fn reserve(&mut self, md5: &str, tags: &[String], path: Option<&str>) -> Option<UploadDuplicate> {
         let md5 = md5.trim().to_lowercase();
         if !md5.is_empty() && self.md5s.contains(&md5) {
             return Some(UploadDuplicate { kind: UploadDuplicateKind::Audio, track_id: None });
         }
-        if let Some(tag) = tag {
+        for tag in tags {
             if let Some(id) = self.tags.get(tag) {
                 return Some(UploadDuplicate {
                     kind: UploadDuplicateKind::Tags,
@@ -6376,8 +6697,8 @@ impl UploadClaims {
         if !md5.is_empty() {
             self.md5s.insert(md5);
         }
-        if let Some(tag) = tag {
-            self.tags.insert(tag.to_string(), String::new());
+        for tag in tags {
+            self.tags.insert(tag.clone(), String::new());
         }
         if let Some(path) = path {
             self.paths.insert(path.to_string(), String::new());
@@ -6505,14 +6826,23 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         // local file before skipping in the plan, so stale Downtify metadata
         // cannot hide a valid upload. Files outside the shared folder are
         // checked by the upload worker after Navi-Broadcast reads them.
-        let tag_could_match = downtify_duplicate_tag_key(d)
-            .map(|key| ib_index.has_tag(&key))
-            .unwrap_or(false);
+        let tag_could_match = downtify_duplicate_tag_keys(d)
+            .iter()
+            .any(|key| ib_index.has_tag(key));
         let tag_duplicate = if tag_could_match && shared_available {
             read_upload_meta(&shared_abs, &file)
                 .map(|meta| desired_meta(meta, d))
-                .and_then(|meta| duplicate_tag_key(meta.track, &meta.title, &meta.artist, &meta.album))
-                .map(|key| ib_index.has_tag(&key))
+                .map(|meta| {
+                    duplicate_tag_keys(
+                        meta.track,
+                        &meta.title,
+                        &meta.artist,
+                        &meta.album,
+                        &meta.album_artist,
+                    )
+                    .iter()
+                    .any(|key| ib_index.has_tag(key))
+                })
                 .unwrap_or(false)
         } else {
             false
@@ -6839,11 +7169,17 @@ async fn check_upload_duplicate(
     };
     let desired = desired_upload_meta(local, d);
     let md5 = local.md5.trim().to_lowercase();
-    let tag_key = duplicate_tag_key(desired.track, &desired.title, &desired.artist, &desired.album);
+    let tag_keys = duplicate_tag_keys(
+        desired.track,
+        &desired.title,
+        &desired.artist,
+        &desired.album,
+        &desired.album_artist,
+    );
     let path_key = normalized_path_key(file);
     let duplicate = {
         let mut guard = claims.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reserve(&md5, tag_key.as_deref(), path_key.as_deref())
+        guard.reserve(&md5, &tag_keys, path_key.as_deref())
     };
     let Some(dup) = duplicate else {
         return Ok(false);
@@ -6905,9 +7241,12 @@ fn library_has_track(lib: &Library, id: i64) -> bool {
 fn upload_match_terms(d: &DwnTrack, local: &LocalSnapshot) -> (HashSet<String>, String, String, f64) {
     let desired = desired_upload_meta(local, d);
     let mut titles: HashSet<String> = HashSet::new();
-    for text in [&desired.title, &d.title, &local.meta.title] {
-        let key = norm_text(text);
-        if !key.is_empty() {
+    for (artist, album_artist, title) in [
+        (desired.artist.as_str(), desired.album_artist.as_str(), desired.title.as_str()),
+        (d.artist.as_str(), d.album_artist.as_str(), d.title.as_str()),
+        (local.meta.artist.as_str(), local.meta.album_artist.as_str(), local.meta.title.as_str()),
+    ] {
+        for key in crate::dedupe::title_match_keys(artist, album_artist, title) {
             titles.insert(key);
         }
     }
@@ -6925,7 +7264,12 @@ fn track_matches_upload(
     album_artist: &str,
     duration: f64,
 ) -> bool {
-    if !titles.contains(&norm_text(&val_str(t, "title"))) {
+    let ib_title_keys = crate::dedupe::title_match_keys(
+        &lib.track_artist(t),
+        &lib.album_artist_name(t),
+        &val_str(t, "title"),
+    );
+    if !ib_title_keys.iter().any(|key| titles.contains(key)) {
         return false;
     }
     if !duration_close(val_f64(t, "length"), duration, 4.0) {
@@ -6986,7 +7330,12 @@ fn find_uploaded_track_detailed(
         if ib_track_is_incomplete(t) {
             continue;
         }
-        if !titles.contains(&norm_text(&val_str(t, "title"))) {
+        let ib_title_keys = crate::dedupe::title_match_keys(
+            &lib.track_artist(t),
+            &lib.album_artist_name(t),
+            &val_str(t, "title"),
+        );
+        if !ib_title_keys.iter().any(|key| titles.contains(key)) {
             continue;
         }
         let tid = val_id(t, "id");
@@ -7055,6 +7404,35 @@ fn find_uploaded_track_detailed(
             narrowed_by_album = true;
         }
     }
+    let mut preferred_exact_title = false;
+    if eligible_ids.len() > 1 {
+        let wanted_title = norm_text(&desired.title);
+        let exact: Vec<String> = eligible_ids
+            .iter()
+            .filter(|id| {
+                lib.track(id)
+                    .map(|t| norm_text(&val_str(t, "title")) == wanted_title)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if !exact.is_empty() && exact.len() < eligible_ids.len() {
+            for row in rows.iter_mut() {
+                if let Some(tid) = row.get("track_id").and_then(|v| v.as_str()).map(str::to_string) {
+                    if eligible_ids.contains(&tid) && !exact.contains(&tid) {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert(
+                                "verdict".into(),
+                                json!("eligible, but the title only matches with the artist name in front"),
+                            );
+                        }
+                    }
+                }
+            }
+            eligible_ids = exact;
+            preferred_exact_title = true;
+        }
+    }
     let mark = |rows: &mut Vec<Value>, id: &str, verdict: &str| {
         for row in rows.iter_mut() {
             if row.get("track_id").and_then(|v| v.as_str()) == Some(id) {
@@ -7070,6 +7448,9 @@ fn find_uploaded_track_detailed(
         let mut reason = "Only one unmapped iBroadcast song matched title, artist and length within 4 s.".to_string();
         if narrowed_by_album {
             reason.push_str(" The album name narrowed several eligible candidates down to one.");
+        }
+        if preferred_exact_title {
+            reason.push_str(" An exact title match was preferred over a title with the artist name in front.");
         }
         (Some(id), reason)
     } else if eligible_ids.len() > 1 {
@@ -8120,7 +8501,13 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
     };
     for f in &item.fields {
         match f.as_str() {
-            "title" => tags.title = remote.meta.title.clone(),
+            "title" => {
+                tags.title = if item.new_title.is_empty() {
+                    remote.meta.title.clone()
+                } else {
+                    item.new_title.clone()
+                }
+            }
             "artist" => tags.artist = remote.meta.artist.clone(),
             "album" => tags.album = remote.meta.album.clone(),
             "album_artist" => tags.album_artist = remote.meta.album_artist.clone(),
@@ -8161,6 +8548,12 @@ async fn apply_pull_item(state: &Arc<AppState>, lib: &Library, item: &UpdateItem
         row.props.has_cover = old_has_cover;
     }
     for f in &item.fields {
+        if f == "title" && !item.new_title.is_empty() {
+            // Keep the saved title baselines. After a local-only title fix the
+            // re-plan sees the clean file and does not push. When both sides
+            // had the prefix, the re-plan sends the clean title to iBroadcast.
+            continue;
+        }
         let value = remote_field(&remote, f);
         set_meta_field(&mut row.local_meta, f, &value);
         if f == "year" {

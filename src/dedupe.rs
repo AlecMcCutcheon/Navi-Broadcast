@@ -21,7 +21,7 @@ use crate::app::AppState;
 use crate::downtify::{self, DwnSnapshot, DwnTrack};
 use crate::library::Library;
 use crate::store::{AudioProps, SyncMapRow};
-use crate::util::{now_iso, now_iso_ms, val_f64, val_id, val_str};
+use crate::util::{norm_text, now_iso, now_iso_ms, val_f64, val_id, val_str};
 use anyhow::{Context, Result};
 use futures_util::{stream, StreamExt};
 use serde::Serialize;
@@ -163,10 +163,64 @@ fn first_artist(artist: &str) -> &str {
     artist[..end].trim()
 }
 
-/// Loose song key used by Downtify's duplicate review: first artist and title
-/// after removing feature/remaster tags and punctuation.
+/// Return the title after an artist-name prefix, for example `Apologies` from
+/// `TLibs - Apologies` when one of the artist names is `TLibs`. A hyphen, en
+/// dash or em dash can separate the prefix. Returns None when the title does
+/// not start with one of those artist names.
+pub fn title_without_artist<'a>(title: &'a str, artists: &[&str]) -> Option<&'a str> {
+    let title = title.trim();
+    let mut names: Vec<String> = Vec::new();
+    for artist in artists {
+        for name in [*artist, first_artist(artist)] {
+            let key = clean_key_text(name);
+            if !key.is_empty() && !names.contains(&key) {
+                names.push(key);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    for (index, ch) in title.char_indices() {
+        if !matches!(ch, '-' | '–' | '—' | '−') {
+            continue;
+        }
+        let left = title[..index].trim();
+        let right = title[index + ch.len_utf8()..].trim();
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        let left_key = clean_key_text(left);
+        if names.iter().any(|name| name == &left_key) {
+            return Some(right);
+        }
+    }
+    None
+}
+
+/// Normalized title keys used for matching songs: the plain title and, when
+/// the title starts with an artist name, the title without that prefix.
+pub fn title_match_keys(artist: &str, album_artist: &str, title: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let base = norm_text(title);
+    if !base.is_empty() {
+        keys.push(base);
+    }
+    if let Some(clean) = title_without_artist(title, &[artist, album_artist]) {
+        let key = norm_text(clean);
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Loose song key used by duplicate matching: first artist and title after
+/// removing feature/remaster tags and punctuation. A title that starts with
+/// the artist name (`TLibs - Apologies`) matches the plain title (`Apologies`).
 pub fn song_key(artist: &str, title: &str) -> String {
-    format!("{}|{}", clean_key_text(first_artist(artist)), clean_key_text(title))
+    let plain_title = title_without_artist(title, &[artist]).unwrap_or(title);
+    format!("{}|{}", clean_key_text(first_artist(artist)), clean_key_text(plain_title))
 }
 
 /// Content key for exact copies: same file base name (case-insensitive) and
@@ -1466,6 +1520,23 @@ mod tests {
         assert_eq!(song_key("Logic, Eminem", "Homicide (feat. Eminem)"), "logic|homicide");
         assert_eq!(song_key("Artist", "Song - 2020 Remaster"), "artist|song");
         assert_eq!(song_key("Artist", "Song (Live)"), "artist|song live");
+        assert_eq!(song_key("TLibs", "TLibs - Apologies"), "tlibs|apologies");
+        assert_eq!(song_key("TLibs", "TLibs - Apologies"), song_key("TLibs", "Apologies"));
+        assert_eq!(song_key("Tom Enzy; LissA", "Tom Enzy, LissA - Ice & Cold"), song_key("Tom Enzy; LissA", "Ice & Cold"));
+    }
+
+    #[test]
+    fn title_without_artist_handles_artist_prefixes() {
+        assert_eq!(title_without_artist("TLibs - Apologies", &["TLibs"]), Some("Apologies"));
+        assert_eq!(title_without_artist("W@YZ - Desk Jams", &["W@YZ", ""]), Some("Desk Jams"));
+        assert_eq!(title_without_artist("Artist – Song", &["Artist"]), Some("Song"));
+        assert_eq!(title_without_artist("Apologies", &["TLibs"]), None);
+        assert_eq!(title_without_artist("Other - Apologies", &["TLibs"]), None);
+        assert_eq!(title_without_artist("Song - 2020 Remaster", &["Artist"]), None);
+        assert_eq!(title_without_artist("TLibs - ", &["TLibs"]), None);
+        assert_eq!(title_without_artist("TLibs - Apologies", &[""]), None);
+        assert_eq!(title_match_keys("TLibs", "", "TLibs - Apologies"), vec!["tlibs apologies", "apologies"]);
+        assert_eq!(title_match_keys("TLibs", "", "Apologies"), vec!["apologies"]);
     }
 
     #[test]

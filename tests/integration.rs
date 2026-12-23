@@ -7778,6 +7778,475 @@ async fn download_worker_skips_a_song_that_is_mapped_before_it_starts() {
     );
 }
 
+fn write_tagged_wav(
+    ctx: &Ctx,
+    rel: &str,
+    seconds: u32,
+    freq: f32,
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    year: u32,
+    track: u32,
+) {
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(seconds, freq)).unwrap();
+    edit_tags(&abs, |tag| {
+        tag.set_title(title.to_string());
+        tag.set_artist(artist.to_string());
+        tag.set_album(album.to_string());
+        tag.insert_text(ItemKey::AlbumArtist, artist.to_string());
+        tag.set_genre(genre.to_string());
+        tag.set_year(year);
+        tag.set_track(track);
+    });
+}
+
+async fn setup_prefix_base(local_title_102: &str, remote_title_102: &str) -> (Ctx, String) {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
+    let dup = ctx.music_dir.join("The Band").join("First Album").join("The Band - Server Song.wav");
+    edit_tags(&dup, |tag| {
+        tag.set_title("Server Song".to_string());
+        tag.set_artist("The Band".to_string());
+        tag.set_album("First Album".to_string());
+        tag.insert_text(ItemKey::AlbumArtist, "The Band".to_string());
+        tag.set_genre("Rock".to_string());
+        tag.set_year(2020);
+        tag.set_track(1);
+    });
+    write_tagged_wav(
+        &ctx,
+        "Second Artist/Second Album/Second Artist - Orig Song.wav",
+        1,
+        550.0,
+        local_title_102,
+        "Second Artist",
+        "Second Album",
+        "Pop",
+        2021,
+        2,
+    );
+    write_tagged_wav(
+        &ctx,
+        "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+        1,
+        660.0,
+        "Low Only Song",
+        "Low Artist",
+        "Low Album",
+        "Jazz",
+        2022,
+        1,
+    );
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let track_102 = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        track_102.title = remote_title_102.to_string();
+        for t in &mut f.tracks {
+            t.artwork_id = 0;
+        }
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track(
+                "t2",
+                "Second Artist/Second Album/Second Artist - Orig Song.wav",
+                "Orig Song",
+                "Second Artist",
+                "Second Album",
+                1.0,
+            ),
+            dwn_track(
+                "t3",
+                "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+                "Low Only Song",
+                "Low Artist",
+                "Low Album",
+                1.0,
+            ),
+        ];
+    }
+    (ctx, cookie)
+}
+
+async fn setup_prefix_test(local_title_102: &str, remote_title_102: &str) -> (Ctx, String) {
+    let (ctx, cookie) = setup_prefix_base(local_title_102, remote_title_102).await;
+    complete_checklist(&ctx, &cookie).await;
+    (ctx, cookie)
+}
+
+#[tokio::test]
+async fn artist_prefix_title_matches_and_fixes_ibroadcast_side() {
+    let (ctx, cookie) = setup_prefix_test("Orig Song", "Second Artist - Orig Song").await;
+    let ch = cookie_header(&cookie);
+    let row = ctx.state.store.get_sync_map("102").expect("prefixed iBroadcast title must link");
+    assert_eq!(row.relpath, "Second Artist/Second Album/Second Artist - Orig Song.wav");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items = preview["updates"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    let item = &items[0];
+    assert_eq!(item["track_id"], json!("102"));
+    assert_eq!(item["action"], json!("metadata"));
+    assert_eq!(item["direction"], json!("to_ibroadcast"));
+    assert_eq!(item["fields"], json!(["title"]));
+    assert!(
+        item["detail"].as_str().unwrap_or("").contains("remove artist name from title"),
+        "title fix detail: {item}"
+    );
+    assert!(
+        ctx.fake.lock().unwrap().api_calls.iter().all(|m| m != "update_track"),
+        "preview must not write to iBroadcast"
+    );
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(
+        ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 102).unwrap().title,
+        "Orig Song"
+    );
+    let path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+    assert_eq!(tag.title().as_deref(), Some("Orig Song"));
+
+    let (_, after, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(after["updates"]["items"].as_array().unwrap().len(), 0, "after sync: {after}");
+    assert_eq!(after["uploads"]["items"].as_array().unwrap().len(), 0, "after sync: {after}");
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "upload: {report}");
+    assert!(ctx.fake.lock().unwrap().upload_calls.is_empty(), "linked song must not be uploaded again");
+}
+
+#[tokio::test]
+async fn artist_prefix_title_matches_and_fixes_local_side() {
+    let (ctx, cookie) = setup_prefix_test("Second Artist - Orig Song", "Orig Song").await;
+    let ch = cookie_header(&cookie);
+    let row = ctx.state.store.get_sync_map("102").expect("prefixed local title must link");
+    assert_eq!(row.relpath, "Second Artist/Second Album/Second Artist - Orig Song.wav");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items = preview["updates"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "preview: {preview}");
+    let item = &items[0];
+    assert_eq!(item["track_id"], json!("102"));
+    assert_eq!(item["action"], json!("pull_metadata"));
+    assert_eq!(item["direction"], json!("from_ibroadcast"));
+    assert_eq!(item["fields"], json!(["title"]));
+    assert_eq!(item["new_title"], json!("Orig Song"));
+    assert!(
+        item["detail"].as_str().unwrap_or("").contains("remove artist name from title"),
+        "title fix detail: {item}"
+    );
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 0, "preview: {preview}");
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    let path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    let tagged = lofty::read_from_path(&path).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+    assert_eq!(tag.title().as_deref(), Some("Orig Song"));
+    assert_eq!(
+        ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 102).unwrap().title,
+        "Orig Song",
+        "the clean iBroadcast title must not be sent back with the prefix"
+    );
+
+    let (_, after, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(after["updates"]["items"].as_array().unwrap().len(), 0, "after sync: {after}");
+    assert_eq!(after["uploads"]["items"].as_array().unwrap().len(), 0, "after sync: {after}");
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "upload: {report}");
+    assert!(ctx.fake.lock().unwrap().upload_calls.is_empty(), "linked song must not be uploaded again");
+}
+
+#[tokio::test]
+async fn artist_prefix_title_cleanup_on_both_sides_uses_plain_ibroadcast_copy() {
+    let (ctx, cookie) = setup_prefix_test("Orig Song", "Orig Song").await;
+    let ch = cookie_header(&cookie);
+    assert!(ctx.state.store.get_sync_map("102").is_some());
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Second Artist - Orig Song".into(),
+            artist_id: 2,
+            album_id: 2,
+            track: 2,
+            length: 1,
+            genre: "Pop".into(),
+            year: 2021,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/ppp/qqq/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(1, 550.0));
+        if let Some(album) = f.albums.get_mut(&2) {
+            album.tracks.push(104);
+        }
+    }
+    let mut row = ctx.state.store.get_sync_map("102").unwrap();
+    ctx.state.store.delete_sync_map("102");
+    row.track_id = "104".to_string();
+    ctx.state.store.set_sync_map(&row).unwrap();
+    let dl = ctx.state.store.all_downloads().remove("102").expect("download row");
+    ctx.state.store.delete_download("102");
+    ctx.state.store.set_download("104", &row.relpath, dl.size, dl.mtime, &dl.quality).unwrap();
+
+    let path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+    edit_tags(&path, |tag| {
+        tag.set_title("Second Artist - Orig Song".to_string());
+    });
+    ctx.state.library.force(&ctx.state.ib).await;
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items = preview["updates"]["items"].as_array().unwrap();
+    let push = items
+        .iter()
+        .find(|i| i["track_id"] == "104" && i["direction"] == "to_ibroadcast")
+        .unwrap_or_else(|| panic!("missing iBroadcast title fix: {preview}"));
+    assert_eq!(push["action"], json!("metadata"));
+    assert_eq!(push["fields"], json!(["title"]));
+    let pull = items
+        .iter()
+        .find(|i| i["track_id"] == "104" && i["direction"] == "from_ibroadcast")
+        .unwrap_or_else(|| panic!("missing local title fix: {preview}"));
+    assert_eq!(pull["action"], json!("pull_metadata"));
+    assert_eq!(pull["fields"], json!(["title"]));
+    assert_eq!(pull["new_title"], json!("Orig Song"));
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 0, "preview: {preview}");
+
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    assert!(
+        st["logs"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("Updated local file from iBroadcast")),
+        "sync log: {}",
+        st["logs"]
+    );
+    assert!(
+        st["logs"].as_array().unwrap().iter().any(|l| l.as_str().unwrap_or("").contains("Updated metadata in iBroadcast")),
+        "sync log: {}",
+        st["logs"]
+    );
+    let tagged = lofty::read_from_path(&path).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+    assert_eq!(tag.title().as_deref(), Some("Orig Song"));
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.tracks.iter().find(|t| t.id == 104).unwrap().title, "Orig Song");
+        assert_eq!(f.tracks.iter().find(|t| t.id == 102).unwrap().title, "Orig Song");
+        assert!(f.upload_calls.is_empty(), "linked song must not be uploaded again");
+    }
+    let (_, after, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(after["updates"]["items"].as_array().unwrap().len(), 0, "after sync: {after}");
+}
+
+#[tokio::test]
+async fn artist_prefix_title_cleanup_is_skipped_without_plain_reference_or_close_length() {
+    let (ctx, cookie) = setup_prefix_test("Second Artist - Orig Song", "Second Artist - Orig Song").await;
+    let ch = cookie_header(&cookie);
+    let path = ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "no reference: {preview}");
+
+    // Add a plain-titled copy in iBroadcast, but with a much longer length.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Orig Song".into(),
+            artist_id: 2,
+            album_id: 2,
+            track: 2,
+            length: 10,
+            genre: "Pop".into(),
+            year: 2021,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/ppp/qqq/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(10, 550.0));
+        if let Some(album) = f.albums.get_mut(&2) {
+            album.tracks.push(104);
+        }
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "far length reference: {preview}");
+
+    let tagged = lofty::read_from_path(&path).unwrap();
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).unwrap();
+    assert_eq!(tag.title().as_deref(), Some("Second Artist - Orig Song"));
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(
+            f.tracks.iter().find(|t| t.id == 102).unwrap().title,
+            "Second Artist - Orig Song",
+            "unconfirmed cleanup must not change the iBroadcast title"
+        );
+    }
+}
+
+#[tokio::test]
+async fn artist_prefix_link_prefers_exact_plain_title_over_prefixed_copy() {
+    let (ctx, cookie) = setup_prefix_base("Orig Song", "Orig Song").await;
+    let ch = cookie_header(&cookie);
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Second Artist - Orig Song".into(),
+            artist_id: 2,
+            album_id: 2,
+            track: 2,
+            length: 1,
+            genre: "Pop".into(),
+            year: 2021,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/ppp/qqq/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(1, 550.0));
+        if let Some(album) = f.albums.get_mut(&2) {
+            album.tracks.push(104);
+        }
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    let row = ctx.state.store.get_sync_map("102").expect("clean title copy must be linked");
+    assert_eq!(row.downtify_id, "t2");
+    assert!(ctx.state.store.get_sync_map("104").is_none(), "prefixed copy must not be linked");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["plan"]["to_download"], json!(0), "preview: {preview}");
+    let plan_items = preview["plan"]["items"].as_array().unwrap();
+    let item104 = plan_items
+        .iter()
+        .find(|i| i["track_id"] == "104")
+        .unwrap_or_else(|| panic!("missing plan item for 104: {preview}"));
+    assert_eq!(item104["reason"], json!("already_in_folder"), "folder match: {item104}");
+    assert_eq!(
+        item104["matched_file"],
+        json!("Second Artist/Second Album/Second Artist - Orig Song.wav")
+    );
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "preview: {preview}");
+}
+
+#[tokio::test]
+async fn artist_prefix_upload_duplicate_guard_matches_plain_title() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
+
+    let rel = "Prefix Artist/Prefix Album/Prefix Artist - Prefix Song.wav";
+    write_tagged_wav(
+        &ctx,
+        rel,
+        10,
+        610.0,
+        "Prefix Song",
+        "Prefix Artist",
+        "Prefix Album",
+        "Pop",
+        2020,
+        1,
+    );
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.artists.insert(4, "Prefix Artist".to_string());
+        f.albums.insert(
+            4,
+            FAlbum {
+                id: 4,
+                name: "Prefix Album".into(),
+                artist_id: 4,
+                year: 2020,
+                tracks: vec![104],
+                rating: 0,
+            },
+        );
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Prefix Artist - Prefix Song".into(),
+            artist_id: 4,
+            album_id: 4,
+            track: 1,
+            length: 1,
+            genre: "Pop".into(),
+            year: 2020,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/ppp/qqq/9004".into(),
+            uploaded_on: "2026-12-23".into(),
+            uploaded_time: "01:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(1, 610.0));
+        let mut tracks = base_dwn_tracks(vec![dwn_track(
+            "t_prefix",
+            rel,
+            "Prefix Song",
+            "Prefix Artist",
+            "Prefix Album",
+            30.0,
+        )]);
+        for track in &mut tracks {
+            let rel = track["file"].as_str().unwrap().to_string();
+            if let Ok(meta) = std::fs::metadata(ctx.music_dir.join(rel)) {
+                track["size"] = json!(meta.len() as i64);
+            }
+        }
+        f.dwn_tracks = tracks;
+    }
+    ctx.state.library.force(&ctx.state.ib).await;
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let uploads = &preview["uploads"];
+    assert_eq!(uploads["duplicates_skipped"], json!(1), "upload preview: {uploads}");
+    assert_eq!(uploads["items"].as_array().unwrap().len(), 0, "upload preview: {uploads}");
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "upload: {report}");
+    assert_eq!(report["report"]["failed"], json!(0), "upload: {report}");
+    assert!(ctx.fake.lock().unwrap().upload_calls.is_empty(), "tag duplicate must not be uploaded");
+}
+
 #[tokio::test]
 async fn duplicate_check_matches_downtify_doctor_and_changes_no_downtify_files() {
     let ctx = setup_ctx().await;
