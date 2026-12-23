@@ -413,10 +413,10 @@ impl IBClient {
             body.insert("device_name".into(), json!(self.cfg.device_name));
             body.insert("user_agent".into(), json!(format!("{}/{}", self.cfg.client_name, self.cfg.version)));
             body.insert("mode".into(), json!(mode));
-            if mode == "update_track" {
-                // The iBroadcast web player sends the account id and token in
-                // the body as well as using the bearer header. update_track
-                // keeps custom metadata (userdata) only with this request shape.
+            if url.contains("/s/API/") {
+                // The iBroadcast web player sends the account id, token and this
+                // flag in the body of every API call. Custom metadata calls
+                // (update_track and gettrackuserdata) use this request shape.
                 body.insert("supported_types".into(), json!(false));
                 body.insert("token".into(), json!(token));
                 let user_id = self.server_info.lock().unwrap_or_else(|e| e.into_inner()).user_id.clone();

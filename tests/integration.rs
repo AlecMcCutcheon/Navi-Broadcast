@@ -509,6 +509,17 @@ async fn fake_api_mode(State(fake): State<FakeRef>, AxPath(mode): AxPath<String>
             Json(json!({"result": true})).into_response()
         }
         "gettrackuserdata" => {
+            // Like the web player, user data requests carry the account id and
+            // token in the body; the bearer header alone returns no user data.
+            let header = header_token(&headers);
+            let body_token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let has_body_user = body
+                .get("user_id")
+                .map(|v| v.as_str() == Some("4242") || v.as_i64() == Some(4242))
+                .unwrap_or(false);
+            if body_token.is_empty() || body_token != header || !has_body_user {
+                return Json(json!({"result": true, "userdata": []})).into_response();
+            }
             let Some(tid) = body.get("track_id").and_then(|v| v.as_i64()) else {
                 return Json(json!({"result": false, "message": "missing track_id"})).into_response();
             };
@@ -3497,6 +3508,7 @@ async fn unconfirmed_isrc_update_retries_for_untouched_file() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
     let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
     connect_ib(&ctx, &cookie).await;
     complete_checklist(&ctx, &cookie).await;
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
@@ -3514,6 +3526,24 @@ async fn unconfirmed_isrc_update_retries_for_untouched_file() {
     assert_eq!(row.remote.meta.isrc, "");
     assert!(!ctx.fake.lock().unwrap().userdata.get(&102).map(|u| u.iter().any(|v| v.get("value") == Some(&json!("USRC17607839")))).unwrap_or(false));
 
+    // The next full sync will retry the unconfirmed ISRC, so Changes to sync
+    // must list and count it even though the local file did not change again.
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let preview_items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(preview_items.len(), 1, "pending ISRC retry must appear in preview: {preview}");
+    assert_eq!(preview_items[0]["action"], json!("metadata"), "{:?}", preview_items[0]);
+    assert_eq!(preview_items[0]["direction"], json!("to_ibroadcast"), "{:?}", preview_items[0]);
+    let fields: Vec<&str> = preview_items[0]["fields"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(fields, vec!["isrc"], "preview fields: {fields:?}");
+
+    // Without a cached iBroadcast value, preview still shows the ISRC work as
+    // pending instead of returning to zero.
+    ctx.state.store.set_userdata_cache("102", "", 0).unwrap();
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let preview_items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(preview_items.len(), 1, "unchecked remote ISRC must appear in preview: {preview}");
+    assert_eq!(preview_items[0]["detail"], json!("isrc (remote check pending)"), "{:?}", preview_items[0]);
+
     // The file is not touched now, but the saved remote baseline is still empty,
     // so the next sync sends and confirms the local ISRC.
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
@@ -3522,6 +3552,8 @@ async fn unconfirmed_isrc_update_retries_for_untouched_file() {
     let row = ctx.state.store.get_sync_map("102").unwrap();
     assert_eq!(row.remote.meta.isrc, "USRC17607839");
     assert!(ctx.fake.lock().unwrap().userdata.get(&102).unwrap().iter().any(|v| v == &json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})));
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "confirmed ISRC retry must leave the preview: {preview}");
 }
 
 #[tokio::test]

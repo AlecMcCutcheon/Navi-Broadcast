@@ -619,7 +619,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     } else {
         HashMap::new()
     };
-    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom, &HashSet::new(), true).await;
+    let update_plan = compute_update_plan_custom(state, &lib, !dry, true, &remote_custom, &HashSet::new(), IsrcRetryMode::Confirmed).await;
     if state.sync.stop_requested() {
         state.sync.log("Sync stopped by user while planning changes");
         return Ok(("stopped".to_string(), None));
@@ -1176,7 +1176,7 @@ async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShar
         false,
         &remote_custom,
         &shared.downloading_ids,
-        false,
+        IsrcRetryMode::Off,
     )
     .await;
     if update_plan.enabled
@@ -4620,11 +4620,24 @@ async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
     Ok(report)
 }
 
+/// When the update plan adds a local ISRC that iBroadcast has not stored yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsrcRetryMode {
+    /// Background passes and re-plans do not repeat ISRC updates.
+    Off,
+    /// Full syncs retry only after iBroadcast was checked and has no ISRC.
+    Confirmed,
+    /// Preview also lists songs whose iBroadcast ISRC has not been checked yet.
+    ConfirmedOrUnchecked,
+}
+
 /// Compare mapped local files with their last synced state and with iBroadcast.
 /// With `persist` false (preview / What-if) this changes nothing in the database.
+/// Preview includes unconfirmed ISRC updates and songs whose iBroadcast ISRC
+/// has not been checked yet, so it does not show zero while work is left.
 pub async fn compute_update_plan(state: &Arc<AppState>, lib: &Arc<Library>, persist: bool) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, false, &cached, &HashSet::new(), false).await
+    compute_update_plan_custom(state, lib, persist, false, &cached, &HashSet::new(), IsrcRetryMode::ConfirmedOrUnchecked).await
 }
 
 /// Same as compute_update_plan. With `trace_decisions` true it records why each
@@ -4636,7 +4649,7 @@ pub async fn compute_update_plan_traced(
     trace_decisions: bool,
 ) -> UpdatePlan {
     let cached = cached_custom_meta(state);
-    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached, &HashSet::new(), false).await
+    compute_update_plan_custom(state, lib, persist, trace_decisions, &cached, &HashSet::new(), IsrcRetryMode::ConfirmedOrUnchecked).await
 }
 
 /// `remote_custom` maps track IDs to the current remote ISRC from the cache or
@@ -4649,7 +4662,7 @@ async fn compute_update_plan_custom(
     trace_decisions: bool,
     remote_custom: &HashMap<String, String>,
     skip_track_ids: &HashSet<String>,
-    retry_unconfirmed_isrc: bool,
+    isrc_retry: IsrcRetryMode,
 ) -> UpdatePlan {
     let mut plan = UpdatePlan { enabled: two_way_enabled(state), ..Default::default() };
     if !plan.enabled {
@@ -4862,15 +4875,24 @@ async fn compute_update_plan_custom(
             }
         }
         // An untouched file can still be missing its local ISRC on iBroadcast
-        // (for example after an update that failed to confirm). Send it when
-        // the remote value was checked and is empty on both baselines.
+        // (for example after an update that failed to confirm). A full sync
+        // sends it when the remote value was checked and is empty on both
+        // baselines. Preview also lists songs whose remote ISRC is not checked
+        // yet, so the count does not show zero while work is left.
+        let remote_isrc_checked = remote_custom.contains_key(&row.track_id);
+        let remote_isrc_empty = remote_isrc_checked
+            && remote_custom.get(&row.track_id).map(|v| v.trim().is_empty()).unwrap_or(false);
+        let retry_unconfirmed_isrc = match isrc_retry {
+            IsrcRetryMode::Off => false,
+            IsrcRetryMode::Confirmed => remote_isrc_empty,
+            IsrcRetryMode::ConfirmedOrUnchecked => !remote_isrc_checked || remote_isrc_empty,
+        };
         if push_item.is_none()
             && retry_unconfirmed_isrc
             && local_opt.is_none()
             && remote.meta.isrc.trim().is_empty()
             && row.remote.meta.isrc.trim().is_empty()
             && !row.local_meta.isrc.trim().is_empty()
-            && remote_custom.get(&row.track_id).map(|v| v.trim().is_empty()).unwrap_or(false)
         {
             let title = if row.local_meta.title.is_empty() { remote.meta.title.clone() } else { row.local_meta.title.clone() };
             let artist = if row.local_meta.artist.is_empty() { remote.meta.artist.clone() } else { row.local_meta.artist.clone() };
@@ -4883,7 +4905,7 @@ async fn compute_update_plan_custom(
                 direction: "to_ibroadcast".to_string(),
                 fields: vec!["isrc".to_string()],
                 artwork: false,
-                detail: "isrc".to_string(),
+                detail: if remote_isrc_checked { "isrc".to_string() } else { "isrc (remote check pending)".to_string() },
             });
         }
         // An audio replacement uploads the file with its own tags and cover.
@@ -8072,7 +8094,7 @@ async fn apply_update_plan(
     // After local files were updated from iBroadcast, plan the remaining local
     // edits again so both directions can settle in the same sync.
     let push_items: Vec<UpdateItem> = if had_pull_items {
-        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids, false)
+        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids, IsrcRetryMode::Off)
             .await
             .items
             .into_iter()
