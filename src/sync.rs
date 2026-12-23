@@ -3412,11 +3412,8 @@ fn md5_file(path: &Path) -> Option<String> {
 }
 
 /// Read the tags, audio facts, cover fingerprint and MD5 of one local file.
-fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
-    let fs = std::fs::metadata(path).ok()?;
-    let md5 = md5_file(path)?;
-    let tagged = read_tagged(path)?;
-    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+fn track_meta_from_tag(tag: Option<&Tag>, relpath: &str) -> TrackMeta {
+    use lofty::tag::Accessor as _;
     let text = |v: Option<std::borrow::Cow<'_, str>>| v.map(|s| s.trim().to_string()).unwrap_or_default();
     let (mut title, mut artist, album) = if let Some(t) = tag {
         (text(t.title()), text(t.artist()), text(t.album()))
@@ -3437,7 +3434,7 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
     // editing the artist tag would look like an album artist change for the whole album.
     let album_artist = tag.and_then(|t| t.get_string(&ItemKey::AlbumArtist)).map(|s| s.trim().to_string()).unwrap_or_default();
     let isrc = tag.and_then(|t| t.get_string(&ItemKey::Isrc)).map(|s| s.trim().to_string()).unwrap_or_default();
-    let meta = TrackMeta {
+    TrackMeta {
         title,
         artist,
         album,
@@ -3446,7 +3443,23 @@ fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
         year: tag.and_then(|t| t.year()).map(|v| v as i64).unwrap_or(0),
         track: tag.and_then(|t| t.track()).map(|v| v as i64).unwrap_or(0),
         isrc,
-    };
+    }
+}
+
+/// Read only the tags and filename-derived metadata for upload duplicate
+/// checks. This does not hash the audio bytes.
+fn read_upload_meta(path: &Path, relpath: &str) -> Option<TrackMeta> {
+    let tagged = read_tagged(path)?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    Some(track_meta_from_tag(tag, relpath))
+}
+
+fn local_snapshot(path: &Path, relpath: &str) -> Option<LocalSnapshot> {
+    let fs = std::fs::metadata(path).ok()?;
+    let md5 = md5_file(path)?;
+    let tagged = read_tagged(path)?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let meta = track_meta_from_tag(tag, relpath);
     let mut cover_hash = String::new();
     let mut cover = None;
     let mut has_cover = false;
@@ -5673,11 +5686,15 @@ async fn replace_audio_track(
         return finish_replacement(state, track_id, old_id, p.new_id, &p.relpath, local, resolver, artwork_cache).await;
     }
     // Do not upload audio that iBroadcast already has. This also catches an earlier
-    // upload that timed out locally but did reach iBroadcast.
-    if let Ok(md5s) = state.ib.remote_md5s().await {
-        if md5s.contains(&local.md5.to_lowercase()) {
-            bail!("this audio is already in iBroadcast (same file checksum), so it was not uploaded again; check iBroadcast for an existing copy");
-        }
+    // upload that timed out locally but did reach iBroadcast. If the checksum
+    // list cannot be read, do not upload blindly.
+    let md5s = state
+        .ib
+        .remote_md5s()
+        .await
+        .context("could not check iBroadcast upload checksums before replacing audio; the file was not uploaded")?;
+    if md5s.contains(&local.md5.to_lowercase()) {
+        bail!("this audio is already in iBroadcast (same file checksum), so it was not uploaded again; check iBroadcast for an existing copy");
     }
     let abs = state.cfg.music_dir.join(relpath);
     let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
@@ -5932,8 +5949,10 @@ pub struct UploadItem {
 pub struct UploadPlan {
     pub enabled: bool,
     pub only_downtify: usize,
-    /// Unlinked Downtify songs skipped because a linked song has the same
-    /// song and length (or the same file name and size).
+    /// Unlinked Downtify songs skipped because iBroadcast already has the
+    /// same audio (MD5), the same track number/title/artist/album, the same
+    /// file path, or a linked song with the same song and length (or file
+    /// name and size).
     #[serde(default)]
     pub duplicates_skipped: usize,
     /// Unlinked Downtify files whose path is inside an `incomplete` folder.
@@ -5971,6 +5990,183 @@ pub struct UploadReport {
     pub message: String,
 }
 
+/// Tag key for iBroadcast's tag duplicate check: track number, title,
+/// artist and album name must all match. Missing title, artist or album can
+/// be guessed by iBroadcast from the file name, so those keys are skipped.
+fn duplicate_tag_key(track: i64, title: &str, artist: &str, album: &str) -> Option<String> {
+    let title = norm_text(title);
+    let artist = norm_text(artist);
+    let album = norm_text(album);
+    if title.is_empty() || artist.is_empty() || album.is_empty() {
+        return None;
+    }
+    Some(format!("{track}|{title}|{artist}|{album}"))
+}
+
+fn ib_duplicate_tag_key(lib: &Library, track: &Value) -> Option<String> {
+    duplicate_tag_key(
+        val_i64(track, "track"),
+        &val_str(track, "title"),
+        &lib.track_artist(track),
+        &lib.track_album(track),
+    )
+}
+
+fn downtify_duplicate_tag_key(d: &DwnTrack) -> Option<String> {
+    duplicate_tag_key(d.track_number, &d.title, &d.artist, &d.album)
+}
+
+/// iBroadcast stores an upload folder path, not always the file name. Only an
+/// exact normalized match to the uploaded relative file path is safe to skip.
+fn normalized_path_key(path: &str) -> Option<String> {
+    let key = path.replace('\\', "/").trim().trim_matches('/').to_lowercase();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+fn ib_duplicate_path_key(track: &Value) -> Option<String> {
+    normalized_path_key(&val_str(track, "path"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadDuplicateKind {
+    Audio,
+    Tags,
+    Path,
+}
+
+impl UploadDuplicateKind {
+    fn describe(self) -> &'static str {
+        match self {
+            UploadDuplicateKind::Audio => "the same audio checksum (MD5)",
+            UploadDuplicateKind::Tags => "the same track number, title, artist and album",
+            UploadDuplicateKind::Path => "the same file path",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            UploadDuplicateKind::Audio => "iBroadcast's upload checksum list already has this MD5, so the audio was not uploaded again.",
+            UploadDuplicateKind::Tags => "An iBroadcast track already has the same track number, title, artist and album, which iBroadcast treats as a tag duplicate.",
+            UploadDuplicateKind::Path => "An iBroadcast track already has the same stored file path, which iBroadcast treats as a path duplicate.",
+        }
+    }
+}
+
+/// Existing iBroadcast songs indexed by the tag and path keys iBroadcast uses
+/// for duplicate checks. Built once per plan or upload run.
+#[derive(Default)]
+struct IbDuplicateIndex {
+    tags: HashMap<String, String>,
+    paths: HashMap<String, String>,
+}
+
+impl IbDuplicateIndex {
+    fn from_library(lib: &Library) -> Self {
+        let mut index = Self::default();
+        for track in lib.tracks.values() {
+            if !Library::is_playable(track) {
+                continue;
+            }
+            let id = val_id(track, "id");
+            if let Some(key) = ib_duplicate_tag_key(lib, track) {
+                index.tags.entry(key).or_insert_with(|| id.clone());
+            }
+            if let Some(key) = ib_duplicate_path_key(track) {
+                index.paths.entry(key).or_insert_with(|| id.clone());
+            }
+        }
+        index
+    }
+
+    fn has_tag(&self, key: &str) -> bool {
+        self.tags.contains_key(key)
+    }
+
+    fn has_path(&self, key: &str) -> bool {
+        self.paths.contains_key(key)
+    }
+}
+
+struct UploadDuplicate {
+    kind: UploadDuplicateKind,
+    track_id: Option<String>,
+}
+
+/// Pre-upload duplicate guard shared by all upload workers in one run. It starts
+/// with iBroadcast's upload checksum list and its library tag/path index, then
+/// reserves each upload's MD5, tags and path before sending it. A second worker
+/// with any same key is skipped, so two copies in one batch cannot both upload.
+struct UploadClaims {
+    md5s: HashSet<String>,
+    tags: HashMap<String, String>,
+    paths: HashMap<String, String>,
+}
+
+impl UploadClaims {
+    fn from_library(lib: &Library, remote_md5s: &HashSet<String>) -> Self {
+        let mut claims = Self {
+            md5s: remote_md5s
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            tags: HashMap::new(),
+            paths: HashMap::new(),
+        };
+        claims.add_library(lib);
+        claims
+    }
+
+    fn add_library(&mut self, lib: &Library) {
+        let index = IbDuplicateIndex::from_library(lib);
+        for (key, id) in index.tags {
+            self.tags.entry(key).or_insert(id);
+        }
+        for (key, id) in index.paths {
+            self.paths.entry(key).or_insert(id);
+        }
+    }
+
+    /// Reserve the upload keys. Returns the duplicate reason when a key is
+    /// already present; adds all keys when no duplicate exists.
+    fn reserve(&mut self, md5: &str, tag: Option<&str>, path: Option<&str>) -> Option<UploadDuplicate> {
+        let md5 = md5.trim().to_lowercase();
+        if !md5.is_empty() && self.md5s.contains(&md5) {
+            return Some(UploadDuplicate { kind: UploadDuplicateKind::Audio, track_id: None });
+        }
+        if let Some(tag) = tag {
+            if let Some(id) = self.tags.get(tag) {
+                return Some(UploadDuplicate {
+                    kind: UploadDuplicateKind::Tags,
+                    track_id: (!id.is_empty()).then(|| id.clone()),
+                });
+            }
+        }
+        if let Some(path) = path {
+            if let Some(id) = self.paths.get(path) {
+                return Some(UploadDuplicate {
+                    kind: UploadDuplicateKind::Path,
+                    track_id: (!id.is_empty()).then(|| id.clone()),
+                });
+            }
+        }
+        if !md5.is_empty() {
+            self.md5s.insert(md5);
+        }
+        if let Some(tag) = tag {
+            self.tags.insert(tag.to_string(), String::new());
+        }
+        if let Some(path) = path {
+            self.paths.insert(path.to_string(), String::new());
+        }
+        None
+    }
+}
+
 /// Downtify tracks that have no iBroadcast match yet, split by where their
 /// audio file can be read: the shared music folder, Downtify's own slskd/ext
 /// folders (through `GET /media/<path>`), or nowhere.
@@ -6001,6 +6197,7 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         .map(|t| (t.id.as_str(), t))
         .collect();
     let ib_lib = state.library.snapshot();
+    let ib_index = IbDuplicateIndex::from_library(&ib_lib);
     let mut linked_songs: Vec<(String, f64)> = Vec::new();
     let mut linked_content: HashSet<String> = HashSet::new();
     {
@@ -6070,7 +6267,31 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         }
         let ck = crate::dedupe::content_key(&d.file, d.size);
         let song = crate::dedupe::song_key(&d.artist, &d.title);
-        let duplicate = (!ck.is_empty() && linked_content.contains(&ck))
+        let shared_abs = state.cfg.music_dir.join(&file);
+        let shared_available = shared_abs.is_file();
+        let outside_shared = crate::downtify::is_outside_shared_folder(&file);
+        let path_duplicate = normalized_path_key(&file)
+            .map(|key| ib_index.has_path(&key))
+            .unwrap_or(false);
+        // The upload uses local tags first. Confirm a tag match against the
+        // local file before skipping in the plan, so stale Downtify metadata
+        // cannot hide a valid upload. Files outside the shared folder are
+        // checked by the upload worker after Navi-Broadcast reads them.
+        let tag_could_match = downtify_duplicate_tag_key(d)
+            .map(|key| ib_index.has_tag(&key))
+            .unwrap_or(false);
+        let tag_duplicate = if tag_could_match && shared_available {
+            read_upload_meta(&shared_abs, &file)
+                .map(|meta| desired_meta(meta, d))
+                .and_then(|meta| duplicate_tag_key(meta.track, &meta.title, &meta.artist, &meta.album))
+                .map(|key| ib_index.has_tag(&key))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let duplicate = tag_duplicate
+            || path_duplicate
+            || (!ck.is_empty() && linked_content.contains(&ck))
             || (song != "|"
                 && d.duration > 0.0
                 && linked_songs
@@ -6080,9 +6301,9 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
             plan.duplicates_skipped += 1;
             continue;
         }
-        let source = if state.cfg.music_dir.join(&file).is_file() {
+        let source = if shared_available {
             "shared"
-        } else if crate::downtify::is_outside_shared_folder(&file) {
+        } else if outside_shared {
             "downtify"
         } else {
             plan.unavailable += 1;
@@ -6115,7 +6336,7 @@ fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
     ));
     if plan.duplicates_skipped > 0 {
         state.sync.log(format!(
-            "Upload to iBroadcast: skipped {} duplicate copy(ies) of songs already linked in iBroadcast",
+            "Upload to iBroadcast: skipped {} duplicate copy(ies) already in iBroadcast (MD5, title/artist/album/track, path or linked song)",
             plan.duplicates_skipped
         ));
     }
@@ -6208,9 +6429,12 @@ async fn read_upload_file(path: PathBuf, file: String) -> Option<LocalSnapshot> 
     tokio::task::spawn_blocking(move || local_snapshot(&path, &file)).await.unwrap_or(None)
 }
 
-/// Local tags win; empty local fields fall back to Downtify's metadata.
 fn desired_upload_meta(local: &LocalSnapshot, d: &DwnTrack) -> TrackMeta {
-    let mut meta = local.meta.clone();
+    desired_meta(local.meta.clone(), d)
+}
+
+/// Local tags win; empty local fields fall back to Downtify's metadata.
+fn desired_meta(mut meta: TrackMeta, d: &DwnTrack) -> TrackMeta {
     if meta.title.is_empty() {
         meta.title = d.title.clone();
     }
@@ -6345,6 +6569,87 @@ async fn finish_new_upload(
 enum UploadOne {
     Uploaded,
     AlreadyInIbroadcast,
+}
+
+/// Check iBroadcast's three duplicate rules before an upload and reserve this
+/// audio, tags and path for the run. Returns true when the upload must be
+/// skipped. Returns Err when the checksum list is unavailable, so Navi-Broadcast
+/// never uploads without the hash check.
+async fn check_upload_duplicate(
+    state: &Arc<AppState>,
+    d: &DwnTrack,
+    name: &str,
+    title: &str,
+    file: &str,
+    local: &LocalSnapshot,
+    claims: Option<&Arc<Mutex<UploadClaims>>>,
+    pending_retry: bool,
+) -> Result<bool, String> {
+    let Some(claims) = claims else {
+        let msg = format!(
+            "Could not check iBroadcast upload checksums before uploading {name} - {title}; the file was not uploaded. Check the iBroadcast connection and try again."
+        );
+        state.sync.log(msg.clone());
+        state.trace.record(
+            "error",
+            format!("Not uploading \"{name} - {title}\" because the iBroadcast upload checksum list is unavailable"),
+            Some(&msg),
+            json!({
+                "downtify_id": d.id,
+                "file": file,
+                "md5": &local.md5,
+                "pending_retry": pending_retry,
+            }),
+        );
+        return Err(msg);
+    };
+    let desired = desired_upload_meta(local, d);
+    let md5 = local.md5.trim().to_lowercase();
+    let tag_key = duplicate_tag_key(desired.track, &desired.title, &desired.artist, &desired.album);
+    let path_key = normalized_path_key(file);
+    let duplicate = {
+        let mut guard = claims.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reserve(&md5, tag_key.as_deref(), path_key.as_deref())
+    };
+    let Some(dup) = duplicate else {
+        return Ok(false);
+    };
+    if pending_retry {
+        let _edit = sync_state_lock().lock().await;
+        let mut all = load_pending_uploads(state);
+        if all.remove(&d.id).is_some() {
+            save_pending_uploads(state, &all);
+        }
+    }
+    let matched = dup
+        .track_id
+        .as_deref()
+        .map(|id| format!(" (iBroadcast track {id})"))
+        .unwrap_or_default();
+    let detail = dup.kind.detail();
+    state.sync.log(format!(
+        "Already in iBroadcast with {}{}; not uploaded: {} - {} ({})",
+        dup.kind.describe(),
+        matched,
+        name,
+        title,
+        file
+    ));
+    state.trace.record(
+        "upload",
+        format!("Skipped upload of \"{name} - {title}\": {}", dup.kind.describe()),
+        Some(detail),
+        json!({
+            "downtify_id": d.id,
+            "file": file,
+            "md5": &local.md5,
+            "desired_tags": &desired,
+            "duplicate": dup.kind.describe(),
+            "matched_ibroadcast_track": dup.track_id,
+            "pending_retry": pending_retry,
+        }),
+    );
+    Ok(true)
 }
 
 fn wait_limit_text(ms: u64) -> String {
@@ -6835,7 +7140,7 @@ async fn upload_one_downtify(
     state: &Arc<AppState>,
     d: &DwnTrack,
     item: &UploadItem,
-    remote_md5s: Option<&HashSet<String>>,
+    claims: Option<&Arc<Mutex<UploadClaims>>>,
     resolver: &ArtistResolver,
     artwork_cache: &ArtworkCache,
 ) -> Result<UploadOne, String> {
@@ -6882,37 +7187,26 @@ async fn upload_one_downtify(
                 }
                 UploadWait::TimedOut { library_read: true } => {}
             }
+            // The earlier upload is not listed in iBroadcast. Before trying
+            // again, apply the same duplicate rules iBroadcast uses after an
+            // upload, so a copy that iBroadcast removed is not sent again.
+            if check_upload_duplicate(state, d, &name, &title, &file, &local, claims, true).await? {
+                return Ok(UploadOne::AlreadyInIbroadcast);
+            }
             state
                 .sync
                 .log(format!("iBroadcast did not show the earlier upload of {name} - {title} after {limit}; uploading it again"));
             state.trace.record(
                 "upload",
                 format!("Earlier upload of \"{name} - {title}\" is still not listed after {limit}; uploading it again"),
-                Some("The pending upload was searched for in iBroadcast and was not found, so a new upload is tried."),
+                Some("The pending upload was searched for in iBroadcast and was not found. Duplicate checks passed, so a new upload is tried."),
                 json!({ "downtify_id": d.id, "file": &file, "waits": waits }),
             );
             entry
         }
         None => {
-            if let Some(set) = remote_md5s {
-                if set.contains(&local.md5.to_lowercase()) {
-                    state.sync.log(format!(
-                        "Already in iBroadcast with the same audio checksum, not uploaded again: {} - {} ({})",
-                        item.artist, item.title, item.file
-                    ));
-                    state.trace.record(
-                        "upload",
-                        format!("Skipped upload of \"{name} - {title}\": the same audio is already in iBroadcast"),
-                        Some("iBroadcast's upload checksum list already has this MD5, so the audio was not uploaded again."),
-                        json!({
-                            "downtify_id": d.id,
-                            "file": &file,
-                            "md5": &local.md5,
-                            "local_tags": &local.meta,
-                        }),
-                    );
-                    return Ok(UploadOne::AlreadyInIbroadcast);
-                }
+            if check_upload_duplicate(state, d, &name, &title, &file, &local, claims, false).await? {
+                return Ok(UploadOne::AlreadyInIbroadcast);
             }
             PendingUpload { new_id: 0, old_ids: Vec::new(), file: file.clone() }
         }
@@ -7039,7 +7333,7 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
     };
     if !dry {
         if r.already_in_ibroadcast > 0 {
-            m.push_str(&format!(" {} already in iBroadcast (same audio).", r.already_in_ibroadcast));
+            m.push_str(&format!(" {} already in iBroadcast (duplicate audio, tags or file path).", r.already_in_ibroadcast));
         }
         if r.failed > 0 {
             m.push_str(&format!(" {} failed.", r.failed));
@@ -7070,8 +7364,26 @@ async fn load_remote_md5s(state: &Arc<AppState>) -> Option<Arc<HashSet<String>>>
     match state.ib.remote_md5s().await {
         Ok(set) => Some(Arc::new(set)),
         Err(err) => {
-            state.sync.log(format!("Could not check iBroadcast upload checksums before uploading: {err}"));
+            state.sync.log(format!(
+                "Could not check iBroadcast upload checksums before uploading: {err}. Uploads that need a new audio upload are blocked until this check works."
+            ));
             None
+        }
+    }
+}
+
+async fn ensure_upload_claims(
+    state: &Arc<AppState>,
+    remote_md5s: &mut Option<Arc<HashSet<String>>>,
+    claims: &mut Option<Arc<Mutex<UploadClaims>>>,
+) {
+    if remote_md5s.is_none() {
+        *remote_md5s = load_remote_md5s(state).await;
+    }
+    if claims.is_none() {
+        if let Some(md5s) = remote_md5s.as_ref() {
+            let lib = state.library.snapshot();
+            *claims = Some(Arc::new(Mutex::new(UploadClaims::from_library(&lib, md5s))));
         }
     }
 }
@@ -7083,7 +7395,7 @@ async fn load_remote_md5s(state: &Arc<AppState>) -> Option<Arc<HashSet<String>>>
 async fn run_upload_tasks(
     state: &Arc<AppState>,
     tasks: Vec<(bool, UploadItem, DwnTrack)>,
-    remote_md5s: Option<Arc<HashSet<String>>>,
+    claims: Option<Arc<Mutex<UploadClaims>>>,
     resolver: ArtistResolver,
     artwork_cache: ArtworkCache,
     workers: usize,
@@ -7096,7 +7408,7 @@ async fn run_upload_tasks(
         let state = state.clone();
         let resolver = resolver.clone();
         let artwork_cache = artwork_cache.clone();
-        let remote_md5s = remote_md5s.clone();
+        let claims = claims.clone();
         async move {
             if state.sync.stop_requested() {
                 return (resume, item, UploadTaskResult::Stopped(None));
@@ -7105,7 +7417,7 @@ async fn run_upload_tasks(
                 return (resume, item, UploadTaskResult::StoppedForDry);
             }
             state.sync.update(|s| s.phase = format!("uploading {} - {} to iBroadcast", item.artist, item.title));
-            let result = upload_one_downtify(&state, &d, &item, remote_md5s.as_deref(), &resolver, &artwork_cache).await;
+            let result = upload_one_downtify(&state, &d, &item, claims.as_ref(), &resolver, &artwork_cache).await;
             if result.is_err() && state.sync.stop_requested() {
                 return (resume, item, UploadTaskResult::Stopped(result.err()));
             }
@@ -7130,6 +7442,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     let workers = state.cfg.sync_workers.clamp(1, 8);
     let mut stopped_for_dry = false;
     let mut remote_md5s: Option<Arc<HashSet<String>>> = None;
+    let mut claims: Option<Arc<Mutex<UploadClaims>>> = None;
     let handle_result = |(resume, item, result): (bool, UploadItem, UploadTaskResult), report: &mut UploadReport, stopped_for_dry: &mut bool, resumed: &mut usize| {
         match result {
             UploadTaskResult::Done(Ok(UploadOne::Uploaded)) => {
@@ -7234,12 +7547,12 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
                 save_pending_uploads(state, &current);
             }
             if !tasks.is_empty() && !state.sync.stop_requested() && !dry_run_enabled(state) {
-                if remote_md5s.is_none() {
-                    remote_md5s = load_remote_md5s(state).await;
+                if remote_md5s.is_none() || claims.is_none() {
+                    ensure_upload_claims(state, &mut remote_md5s, &mut claims).await;
                 }
                 let resolver = ArtistResolver::new(&state.library.snapshot());
                 let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-                let results = run_upload_tasks(state, tasks, remote_md5s.clone(), resolver, artwork_cache, workers).await;
+                let results = run_upload_tasks(state, tasks, claims.clone(), resolver, artwork_cache, workers).await;
                 for result in results {
                     handle_result(result, &mut report, &mut stopped_for_dry, &mut resumed);
                 }
@@ -7256,6 +7569,11 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
             if resumed > 0 {
                 state.sync.log(format!("Finished {resumed} earlier upload(s) to iBroadcast without uploading again"));
                 let _ = state.library.refresh(&state.ib, true, 0).await;
+                if let Some(claims) = claims.as_ref() {
+                    let lib = state.library.snapshot();
+                    let mut guard = claims.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.add_library(&lib);
+                }
                 if link_map {
                     let _map = state.sync_map_lock.lock().await;
                     apply_downtify_map(state, snap);
@@ -7335,10 +7653,25 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
             })
             .collect();
         if !tasks.is_empty() {
-            if remote_md5s.is_none() {
-                remote_md5s = load_remote_md5s(state).await;
+            if remote_md5s.is_none() || claims.is_none() {
+                ensure_upload_claims(state, &mut remote_md5s, &mut claims).await;
             }
-            let results = run_upload_tasks(state, tasks, remote_md5s.clone(), resolver, artwork_cache, workers).await;
+            let results = if claims.is_some() {
+                run_upload_tasks(state, tasks, claims.clone(), resolver, artwork_cache, workers).await
+            } else {
+                // Do not fetch or hash files when the checksum list is down:
+                // no file can be uploaded without that check.
+                tasks
+                    .into_iter()
+                    .map(|(resume, item, _)| {
+                        let msg = format!(
+                            "Could not check iBroadcast upload checksums before uploading {} - {}; the file was not uploaded. Check the iBroadcast connection and try again.",
+                            item.artist, item.title
+                        );
+                        (resume, item, UploadTaskResult::Done(Err(msg)))
+                    })
+                    .collect()
+            };
             for result in results {
                 handle_result(result, &mut report, &mut stopped_for_dry, &mut resumed);
             }

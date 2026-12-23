@@ -131,6 +131,7 @@ struct Fake {
     hidden_uploads: HashMap<i64, usize>,
     upload_no_id: bool,
     upload_wrong_id: bool,
+    fail_upload_checksums: bool,
     library_down: bool,
     fail_library_after_upload: bool,
     fail_artwork: bool,
@@ -659,6 +660,9 @@ async fn fake_upload(State(fake): State<FakeRef>, headers: HeaderMap, request: a
     if !is_multipart {
         // Empty-body POST: checksum list of every audio file iBroadcast already has.
         let data = fake.lock().unwrap();
+        if data.fail_upload_checksums {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "checksum list unavailable"}))).into_response();
+        }
         let list: Vec<String> = data.orig.values().map(|b| md5_bytes(b)).collect();
         return Json(json!({"result": true, "md5": list})).into_response();
     }
@@ -2498,6 +2502,15 @@ async fn repair_and_tag_sync_pushes_changes_to_ibroadcast() {
     assert_eq!(items[0]["track_id"], json!("102"));
     assert_eq!(items[0]["action"], json!("replace_audio"));
 
+    // A failed checksum check must block the replacement before uploading.
+    ctx.fake.lock().unwrap().fail_upload_checksums = true;
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    assert_eq!(st["sync"]["update_failed"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["audio_replaced"], json!(0), "sync: {st}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no replacement upload without the checksum list");
+    assert!(ctx.state.store.get_setting("pending_replacements").is_none(), "no pending replacement saved");
+    ctx.fake.lock().unwrap().fail_upload_checksums = false;
+
     // First attempt: the upload succeeds, then iBroadcast refuses the trash step.
     ctx.fake.lock().unwrap().fail_next_trash = true;
     let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
@@ -4109,6 +4122,317 @@ async fn upload_missing_song_retries_tags_without_second_upload() {
     let sum = &lib_status["status"]["summary"];
     assert_eq!(sum["linked"], json!(4), "{sum}");
     assert_eq!(sum["only_downtify"], json!(0), "{sum}");
+}
+
+#[tokio::test]
+async fn upload_skips_ibroadcast_tag_and_path_duplicates_in_plan() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    // Same track number, title, artist and album as iBroadcast track 101,
+    // but different audio bytes and length.
+    let tag_rel = "Tag Dup/Album T/The Band - Server Song.wav";
+    let tag_abs = ctx.music_dir.join(tag_rel);
+    std::fs::create_dir_all(tag_abs.parent().unwrap()).unwrap();
+    std::fs::write(&tag_abs, make_wav(1, 505.0)).unwrap();
+
+    // Exact uploaded file path matches iBroadcast track 102's stored path.
+    let path_rel = "Path Dup/Album P/Path Artist - Path Song.wav";
+    let path_abs = ctx.music_dir.join(path_rel);
+    std::fs::create_dir_all(path_abs.parent().unwrap()).unwrap();
+    std::fs::write(&path_abs, make_wav(1, 515.0)).unwrap();
+
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.track_paths.insert(102, path_rel.to_string());
+        let mut tag_dup = dwn_track("t_tag", tag_rel, "Server Song", "The Band", "First Album", 30.0);
+        tag_dup["track_number"] = json!(1);
+        f.dwn_tracks = base_dwn_tracks(vec![
+            tag_dup,
+            dwn_track("t_path", path_rel, "Path Song", "Path Artist", "Album P", 1.0),
+        ]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    let up = &preview["uploads"];
+    assert_eq!(up["enabled"], json!(true), "{up}");
+    assert_eq!(up["duplicates_skipped"], json!(2), "{up}");
+    assert_eq!(up["items"].as_array().unwrap().len(), 0, "{up}");
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["result"], json!("nothing to upload"), "{report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "{report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 0, "neither duplicate may be uploaded");
+}
+
+#[tokio::test]
+async fn stale_downtify_tags_do_not_hide_an_upload_from_the_plan() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    // Downtify metadata matches iBroadcast track 101, but the local file name
+    // gives it a different title. Uploads use local tags first, so this is a
+    // valid upload and the plan must not skip it from stale Downtify tags.
+    let rel = "Stale Tags/Album S/The Band - Local Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 530.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track(
+            "t_stale",
+            rel,
+            "Server Song",
+            "The Band",
+            "First Album",
+            30.0,
+        )]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["uploads"]["duplicates_skipped"], json!(0), "{preview}");
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 1, "{preview}");
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(1), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn upload_skips_same_run_audio_duplicate() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.sync_workers = 3;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    // Different names and tags, same audio bytes: only one upload may be sent.
+    let rel1 = "Dup Audio/Album A/Dup Artist - First Copy.wav";
+    let rel2 = "Dup Audio/Album B/Dup Artist - Second Copy.wav";
+    let bytes = make_wav(1, 590.0);
+    for rel in [rel1, rel2] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, &bytes).unwrap();
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.upload_delay_ms = 40;
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t_md5a", rel1, "First Copy", "Dup Artist", "Album A", 1.0),
+            dwn_track("t_md5b", rel2, "Second Copy", "Dup Artist", "Album B", 1.0),
+        ]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 2, "both copies are planned before hashing: {preview}");
+
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["uploaded"], json!(1), "{first}");
+    assert_eq!(first["report"]["already_in_ibroadcast"], json!(1), "{first}");
+    assert_eq!(first["report"]["failed"], json!(0), "{first}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "same audio must upload once");
+
+    // Next run sees the uploaded song's MD5 and still does not upload the copy.
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {second}");
+    assert_eq!(second["report"]["uploaded"], json!(0), "{second}");
+    assert_eq!(second["report"]["already_in_ibroadcast"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "no second upload on the next run");
+}
+
+#[tokio::test]
+async fn upload_skips_same_run_tag_duplicate() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.sync_workers = 3;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    // Different audio bytes and file names, same track number, title, artist
+    // and album: iBroadcast would remove one as a tag duplicate.
+    let rel1 = "Twin Tag/One/Twin Artist - Twin Tag Song.wav";
+    let rel2 = "Twin Tag/Two/Twin Artist - Twin Tag Song.wav";
+    for (rel, freq) in [(rel1, 600.0), (rel2, 610.0)] {
+        let abs = ctx.music_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, make_wav(1, freq)).unwrap();
+    }
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.upload_delay_ms = 40;
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t_tag1", rel1, "Twin Tag Song", "Twin Artist", "Album T", 1.0),
+            dwn_track("t_tag2", rel2, "Twin Tag Song", "Twin Artist", "Album T", 1.0),
+        ]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, first, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {first}");
+    assert_eq!(first["report"]["uploaded"], json!(1), "{first}");
+    assert_eq!(first["report"]["already_in_ibroadcast"], json!(1), "{first}");
+    assert_eq!(first["report"]["failed"], json!(0), "{first}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "same tags must upload once");
+
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["uploads"]["duplicates_skipped"], json!(1), "{preview}");
+    assert_eq!(preview["uploads"]["items"].as_array().unwrap().len(), 0, "{preview}");
+}
+
+#[tokio::test]
+async fn upload_blocks_when_checksum_list_is_unavailable() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album C/Shared Only - Checksum Blocked.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 620.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.fail_upload_checksums = true;
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track("t_ck", rel, "Checksum Blocked", "Shared Only", "Album C", 1.0)]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, blocked, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {blocked}");
+    assert_eq!(blocked["report"]["uploaded"], json!(0), "{blocked}");
+    assert_eq!(blocked["report"]["failed"], json!(1), "{blocked}");
+    assert_eq!(blocked["report"]["remaining"], json!(1), "{blocked}");
+    assert!(
+        blocked["report"]["errors"][0].as_str().unwrap_or("").contains("Could not check iBroadcast upload checksums"),
+        "{blocked}"
+    );
+    let f = ctx.fake.lock().unwrap();
+    assert!(f.upload_calls.is_empty(), "no upload without the checksum list: {:?}", f.upload_calls);
+    drop(f);
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "no pending upload saved when nothing was sent");
+
+    ctx.fake.lock().unwrap().fail_upload_checksums = false;
+    let (status, second, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {second}");
+    assert_eq!(second["report"]["uploaded"], json!(1), "{second}");
+    assert_eq!(second["report"]["failed"], json!(0), "{second}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn pending_upload_retry_skips_audio_already_in_ibroadcast() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Shared Only/Album Pending/Shared Only - Pending Duplicate.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    // Same bytes as iBroadcast track 101, different tags and file name.
+    std::fs::write(&abs, make_wav(2, 440.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track(
+            "t_pending",
+            rel,
+            "Pending Duplicate",
+            "Shared Only",
+            "Album Pending",
+            2.0,
+        )]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    // Simulate an accepted upload that iBroadcast later removed as a duplicate.
+    ctx.state
+        .store
+        .set_json(
+            "pending_uploads",
+            &json!({
+                "t_pending": { "new_id": 99999, "old_ids": [], "file": rel }
+            }),
+        )
+        .unwrap();
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(report["report"]["already_in_ibroadcast"], json!(1), "{report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 0, "pending retry must not send duplicate audio");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "pending entry cleared after the duplicate skip");
+}
+
+#[tokio::test]
+async fn pending_upload_retry_skips_tag_duplicate() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let rel = "Tag Pending/Album T/The Band - Server Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    // Different bytes from track 101, same track number, title, artist and album.
+    std::fs::write(&abs, make_wav(1, 525.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = base_dwn_tracks(vec![dwn_track(
+            "t_pending_tag",
+            rel,
+            "Server Song",
+            "The Band",
+            "First Album",
+            30.0,
+        )]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    ctx.state
+        .store
+        .set_json(
+            "pending_uploads",
+            &json!({
+                "t_pending_tag": { "new_id": 99999, "old_ids": [], "file": rel }
+            }),
+        )
+        .unwrap();
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(0), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(report["report"]["already_in_ibroadcast"], json!(1), "{report}");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 0, "pending retry must not send a tag duplicate");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "pending entry cleared after the tag duplicate skip");
 }
 
 async fn seed_upload_base(ctx: &Ctx, cookie: &str) {
@@ -6800,11 +7124,12 @@ async fn parallel_uploads_run_on_multiple_workers_at_once() {
     let ch = cookie_header(&cookie);
     seed_upload_base(&ctx, &cookie).await;
     let mut extra = Vec::new();
-    for (id, title) in [("u1", "First Parallel"), ("u2", "Second Parallel"), ("u3", "Third Parallel")] {
+    for (i, (id, title)) in [("u1", "First Parallel"), ("u2", "Second Parallel"), ("u3", "Third Parallel")].into_iter().enumerate() {
         let rel = format!("Parallel Only/Album P/Parallel Only - {title}.wav");
         let abs = ctx.music_dir.join(&rel);
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
-        std::fs::write(&abs, make_wav(1, 400.0)).unwrap();
+        // Different bytes so the duplicate audio check does not skip a worker.
+        std::fs::write(&abs, make_wav(1, 400.0 + i as f32)).unwrap();
         extra.push(dwn_track(id, &rel, title, "Parallel Only", "Album P", 1.0));
     }
     {

@@ -902,7 +902,7 @@
         connected: false,
         plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] },
         updates: { enabled: false, scanned: 0, unchanged: 0, missing: 0, items: [] },
-        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, incomplete_skipped: 0, items: [] },
+        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] },
         mirror_events: (state.status && state.status.mirror && state.status.mirror.events) || [],
       });
       return;
@@ -1005,14 +1005,14 @@
       }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
     }
 
-    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, incomplete_skipped: 0, items: [] };
+    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] };
     const uploadItems = uploads.items || [];
     $("upload-count").textContent = `${uploadItems.length} upload${uploadItems.length === 1 ? "" : "s"}`;
     const upl = $("upload-list");
     if (!uploads.enabled) {
       upl.innerHTML = `<div class="empty">Repair &amp; tag sync is off, so full sync does not upload new Downtify songs. The Upload missing songs button in the checklist still uploads them when you press it.</div>`;
     } else if (!uploadItems.length) {
-      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}${uploads.incomplete_skipped ? " " + esc(uploads.incomplete_skipped) + " Downtify song(s) in an incomplete folder were skipped." : ""}</div>`;
+      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.duplicates_skipped ? " " + esc(uploads.duplicates_skipped) + " duplicate song(s) already in iBroadcast were skipped." : ""}${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}${uploads.incomplete_skipped ? " " + esc(uploads.incomplete_skipped) + " Downtify song(s) in an incomplete folder were skipped." : ""}</div>`;
     } else {
       upl.innerHTML = uploadItems.slice(0, 200).map((item) => {
         const src = item.source === "downtify" ? "from Downtify's slskd/ext folder" : "from the shared music folder";
@@ -1024,7 +1024,7 @@
           </div>
           <span class="item-tag new">new</span>
         </div>`;
-      }).join("") + (uploads.incomplete_skipped ? `<div class="empty">${esc(uploads.incomplete_skipped)} Downtify song(s) in an incomplete folder were skipped.</div>` : "") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
+      }).join("") + (uploads.duplicates_skipped ? `<div class="empty">${esc(uploads.duplicates_skipped)} duplicate song(s) already in iBroadcast were skipped.</div>` : "") + (uploads.incomplete_skipped ? `<div class="empty">${esc(uploads.incomplete_skipped)} Downtify song(s) in an incomplete folder were skipped.</div>` : "") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
     }
 
     const ml = $("mirror-list");
