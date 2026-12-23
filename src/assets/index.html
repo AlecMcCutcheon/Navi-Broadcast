@@ -172,7 +172,7 @@
           <div class="card-head">
             <div>
               <h2>What-if preview</h2>
-              <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, and what iBroadcast edits it would apply to local files, without changing iBroadcast or local files while What-if mode is on. <strong>Refresh preview</strong> reloads the iBroadcast library first; the automatic refresh uses the cached library.</p>
+              <p class="muted">See what a sync would download from iBroadcast, what repairs, tag edits or new Downtify songs it would send to iBroadcast, and what iBroadcast edits it would apply to local files, without changing iBroadcast or local files while What-if mode is on. Files in an <code>incomplete</code> folder are never downloaded, uploaded, linked or synced. <strong>Refresh preview</strong> reloads the iBroadcast library first; the automatic refresh uses the cached library.</p>
             </div>
             <label class="switch"><input id="dry-run-toggle" type="checkbox"><span class="slider"></span><span>What-if mode (dry run)</span></label>
           </div>
@@ -184,7 +184,7 @@
               <div id="plan-download-list" class="list"></div>
             </div>
             <div>
-              <div class="subhead"><h3>Skipped (already in folder)</h3><span id="dup-count" class="badge ok">0 duplicates</span></div>
+              <div class="subhead"><h3>Skipped (already in folder or incomplete)</h3><span id="dup-count" class="badge ok">0 duplicates</span></div>
               <div id="plan-skip-list" class="list"></div>
             </div>
           </div>
@@ -201,7 +201,7 @@
           <div class="card-head">
             <div>
               <h2>Library &amp; sync status</h2>
-              <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced? A file in Downtify's own slskd/ext folder is linked but not in the shared folder.</p>
+              <p class="muted">Songs from Downtify and iBroadcast together: is the song linked in the map by its Downtify ID, and is the file in the shared folder synced? A file in Downtify's own slskd/ext folder is linked but not in the shared folder. Songs in an <code>incomplete</code> folder are listed as ignored and are not synced.</p>
             </div>
             <button id="library-refresh" class="btn tiny" type="button">Refresh status</button>
           </div>
@@ -217,6 +217,7 @@
               <option value="only_downtify">Only in Downtify</option>
               <option value="only_ibroadcast">Only in iBroadcast</option>
               <option value="ibroadcast_missing">iBroadcast song gone</option>
+              <option value="incomplete">Ignored (incomplete folder)</option>
             </select></label>
             <label class="grow">Search<input id="library-search" autocomplete="off" placeholder="Title, artist, album, ID or file"></label>
           </div>
@@ -349,7 +350,7 @@
               <span id="dedupe-msg" class="muted small"></span>
             </div>
             <div id="dedupe-details" class="muted small"></div>
-            <p class="muted small">Finds duplicate Downtify files with the same rules as Downtify's Doctor: the same artist and title with lengths within 3 seconds, or the same file name and size. It keeps one copy per group (a linked copy first, then the largest file), moves editable Downtify playlists and iBroadcast playlists to the kept copy, deletes the extra files through Downtify's API without starting a Doctor job, and trashes or relinks extra iBroadcast copies so they are not downloaded again. Upload sync also skips new duplicate Downtify copies, and download sync skips stale duplicate iBroadcast tracks. Needs Downtify, iBroadcast and Scan &amp; link. With What-if on it only previews. A running sync must finish or stop first.</p>
+            <p class="muted small">Finds duplicate Downtify files with the same rules as Downtify's Doctor: the same artist and title with lengths within 3 seconds, or the same file name and size. It keeps one copy per group (a linked copy first, then the largest file), moves editable Downtify playlists and iBroadcast playlists to the kept copy, deletes the extra files through Downtify's API without starting a Doctor job, and trashes or relinks extra iBroadcast copies so they are not downloaded again. Files in an <code>incomplete</code> folder are ignored. Upload sync also skips new duplicate Downtify copies, and download sync skips stale duplicate iBroadcast tracks. Needs Downtify, iBroadcast and Scan &amp; link. With What-if on it only previews. A running sync must finish or stop first.</p>
             <p class="muted small">Uploads need the upload permission. If you connected iBroadcast before this feature existed, disconnect and connect it again once. When this is on, full sync also uploads new Downtify songs that have no iBroadcast match yet (the same upload as the Upload missing songs button in the checklist, including songs in Downtify's slskd/ext folder), and the timer retries pending uploads by itself about once a minute when download sync is on and What-if is off.</p>
           </article>
 

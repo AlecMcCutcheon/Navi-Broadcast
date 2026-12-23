@@ -306,6 +306,9 @@ fn linked_rows_for_track(track: &DwnTrack, map_rows: &[SyncMapRow], playable: &H
             continue;
         }
         let rel = downtify::normalize_rel(&row.relpath);
+        if downtify::is_incomplete_path(&rel) {
+            continue;
+        }
         let matches = row.downtify_id == track.id || rel == file;
         if !matches {
             continue;
@@ -324,10 +327,15 @@ fn linked_rows_for_track(track: &DwnTrack, map_rows: &[SyncMapRow], playable: &H
 fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> DedupePlan {
     let map_rows_all = state.store.all_sync_map();
     let mut map_rows: Vec<SyncMapRow> = map_rows_all.into_values().collect();
+    map_rows.retain(|row| !downtify::is_incomplete_path(&row.relpath));
     map_rows.sort_by(|a, b| a.track_id.cmp(&b.track_id));
 
     let mut tracks: Vec<DwnTrack> = snap.tracks.clone();
-    tracks.retain(|t| !t.id.is_empty() && !downtify::normalize_rel(&t.file).is_empty());
+    tracks.retain(|t| {
+        !t.id.is_empty()
+            && !downtify::normalize_rel(&t.file).is_empty()
+            && !downtify::is_incomplete_path(&t.file)
+    });
     tracks.sort_by(|a, b| {
         downtify::normalize_rel(&a.file)
             .cmp(&downtify::normalize_rel(&b.file))
@@ -551,6 +559,11 @@ fn build_plan(state: &AppState, snap: &DwnSnapshot, lib: Option<&Library>) -> De
             }
             let Some(ib_track) = lib.track(&row.track_id) else { continue };
             if !Library::is_playable(ib_track) {
+                continue;
+            }
+            if downtify::is_incomplete_path(&val_str(ib_track, "path"))
+                || downtify::is_incomplete_path(&val_str(ib_track, "file"))
+            {
                 continue;
             }
             let title = val_str(ib_track, "title");
@@ -980,6 +993,9 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
                     continue;
                 }
                 let rel = downtify::normalize_rel(&row.relpath);
+                if downtify::is_incomplete_path(&rel) {
+                    continue;
+                }
                 let matches = rel == *extra || (!extra_downtify.is_empty() && row.downtify_id == extra_downtify);
                 if !matches {
                     continue;
@@ -1144,6 +1160,9 @@ async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> 
                 continue;
             }
             let rel = downtify::normalize_rel(&row.relpath);
+            if downtify::is_incomplete_path(&rel) {
+                continue;
+            }
             if rel == *extra_file || (!extra_downtify.is_empty() && row.downtify_id == *extra_downtify) {
                 let is_pending = pending_remove_tracks.contains(&row.track_id);
                 let trashed = row.track_id.parse::<i64>().ok().map(|id| trashed_ok.contains(&id)).unwrap_or(false);

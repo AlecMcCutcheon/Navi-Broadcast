@@ -651,6 +651,7 @@
       ["Only in iBroadcast", sum.only_ibroadcast ?? 0],
     ];
     if (sum.ibroadcast_missing) chips.push(["iBroadcast song gone", sum.ibroadcast_missing]);
+    if (sum.incomplete) chips.push(["Incomplete folder (ignored)", sum.incomplete]);
     $("library-summary").innerHTML = chips.map(([label, value]) =>
       `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
     const filter = $("library-filter").value;
@@ -665,7 +666,7 @@
     $("library-count").textContent = items.length
       ? `Showing ${shown.length} of ${items.length} song(s).` + (items.length > shown.length ? " Use search or the filter to narrow the list." : "")
       : "No songs match this view.";
-    const tagClass = (status) => (status === "synced" || status === "downtify_storage") ? "skip"
+    const tagClass = (status) => (status === "synced" || status === "downtify_storage" || status === "incomplete") ? "skip"
       : (status === "changed" || status === "missing_file" || status === "ibroadcast_missing") ? "warn" : "new";
     $("library-list").innerHTML = shown.length ? shown.map((it) => `
       <div class="item">
@@ -899,9 +900,9 @@
       renderPreview({
         dry_run: state.status ? state.status.sync.dry_run : false,
         connected: false,
-        plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, items: [] },
+        plan: { total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, incomplete_skipped: 0, items: [] },
         updates: { enabled: false, scanned: 0, unchanged: 0, missing: 0, items: [] },
-        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, items: [] },
+        uploads: { enabled: false, only_downtify: 0, in_shared_folder: 0, from_downtify: 0, unavailable: 0, incomplete_skipped: 0, items: [] },
         mirror_events: (state.status && state.status.mirror && state.status.mirror.events) || [],
       });
       return;
@@ -916,7 +917,7 @@
 
   function renderPreview(data) {
     state.preview = data;
-    const plan = data.plan || { items: [], total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0 };
+    const plan = data.plan || { items: [], total: 0, to_download: 0, already_present: 0, duplicates_skipped: 0, incomplete_skipped: 0 };
     const items = plan.items || [];
     const toDownload = items.filter((i) => i.action === "download");
     const skipped = items.filter((i) => i.action === "skip");
@@ -926,6 +927,7 @@
       ["Already in folder", plan.already_present ?? skipped.length],
       ["In Downtify's own folder", plan.in_downtify_folder ?? 0],
       ["Duplicates skipped", plan.duplicates_skipped ?? 0],
+      ["Incomplete folder skipped", plan.incomplete_skipped ?? 0],
     ];
     $("plan-summary").innerHTML = chips.map(([label, value]) =>
       `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("");
@@ -952,12 +954,14 @@
       sk.innerHTML = `<div class="empty">No songs are skipped yet.</div>`;
     } else {
       sk.innerHTML = skipped.slice(0, 400).map((item) => {
-        const tag = item.reason === "already_in_folder" ? "in folder" : (item.reason === "in_downtify_folder" ? "Downtify folder" : "downloaded");
+        const tag = item.reason === "already_in_folder" ? "in folder" : (item.reason === "in_downtify_folder" ? "Downtify folder" : (item.reason === "incomplete_folder" ? "incomplete folder" : "downloaded"));
         const sub = item.reason === "already_in_folder"
           ? `Matches existing file: ${item.matched_file || item.target}`
           : (item.reason === "in_downtify_folder"
             ? `Already in Downtify's slskd/ext folder: ${item.target}`
-            : `Already downloaded: ${item.target}`);
+            : (item.reason === "incomplete_folder"
+              ? `Ignored, path is in an incomplete folder: ${item.target}`
+              : `Already downloaded: ${item.target}`));
         return `
         <div class="item">
           <div class="item-main">
@@ -1001,14 +1005,14 @@
       }).join("") + (updateItems.length > 200 ? `<div class="empty">…and ${updateItems.length - 200} more</div>` : "");
     }
 
-    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, items: [] };
+    const uploads = data.uploads || { enabled: data.two_way_sync !== false, only_downtify: 0, incomplete_skipped: 0, items: [] };
     const uploadItems = uploads.items || [];
     $("upload-count").textContent = `${uploadItems.length} upload${uploadItems.length === 1 ? "" : "s"}`;
     const upl = $("upload-list");
     if (!uploads.enabled) {
       upl.innerHTML = `<div class="empty">Repair &amp; tag sync is off, so full sync does not upload new Downtify songs. The Upload missing songs button in the checklist still uploads them when you press it.</div>`;
     } else if (!uploadItems.length) {
-      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}</div>`;
+      upl.innerHTML = `<div class="empty">No new Downtify songs to upload.${uploads.unavailable ? " " + esc(uploads.unavailable) + " Downtify song(s) have no readable file." : ""}${uploads.incomplete_skipped ? " " + esc(uploads.incomplete_skipped) + " Downtify song(s) in an incomplete folder were skipped." : ""}</div>`;
     } else {
       upl.innerHTML = uploadItems.slice(0, 200).map((item) => {
         const src = item.source === "downtify" ? "from Downtify's slskd/ext folder" : "from the shared music folder";
@@ -1020,7 +1024,7 @@
           </div>
           <span class="item-tag new">new</span>
         </div>`;
-      }).join("") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
+      }).join("") + (uploads.incomplete_skipped ? `<div class="empty">${esc(uploads.incomplete_skipped)} Downtify song(s) in an incomplete folder were skipped.</div>` : "") + (uploadItems.length > 200 ? `<div class="empty">…and ${uploadItems.length - 200} more</div>` : "");
     }
 
     const ml = $("mirror-list");

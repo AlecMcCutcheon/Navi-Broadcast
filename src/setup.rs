@@ -94,6 +94,9 @@ pub struct StatusSummary {
     pub only_downtify_missing_file: usize,
     pub only_ibroadcast: usize,
     pub ibroadcast_missing: usize,
+    /// Songs ignored because their path contains an `incomplete` folder.
+    #[serde(default)]
+    pub incomplete: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -369,6 +372,9 @@ fn current_link_breakdown(state: &AppState, snap: &downtify::DwnSnapshot) -> (us
         if !seen.insert(t.id.as_str()) {
             continue;
         }
+        if crate::downtify::is_incomplete_path(&t.file) {
+            continue;
+        }
         if linked_ids.contains(t.id.as_str()) {
             linked += 1;
             continue;
@@ -543,6 +549,7 @@ fn status_text(status: &str) -> &'static str {
         "downtify_storage" => "Linked - file is in Downtify's slskd/ext folder, not the shared music folder",
         "only_downtify" => "Only in Downtify - no iBroadcast match yet",
         "only_ibroadcast" => "Only in iBroadcast - not in Downtify",
+        "incomplete" => "Ignored - path is inside an incomplete folder",
         "ibroadcast_missing" => "Linked, but the iBroadcast song is gone",
         _ => "Unknown",
     }
@@ -571,6 +578,29 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
 
     for d in dwn_tracks {
         if !seen_dwn.insert(d.id.as_str()) {
+            continue;
+        }
+        if crate::downtify::is_incomplete_path(&d.file) {
+            let row = by_dwn_id.get(d.id.as_str()).copied();
+            if let Some(r) = row {
+                covered_ib.insert(r.track_id.clone());
+            }
+            items.push(StatusItem {
+                downtify_id: d.id.clone(),
+                ibroadcast_id: row.map(|r| r.track_id.clone()).unwrap_or_default(),
+                title: d.title.clone(),
+                artist: d.artist.clone(),
+                album: d.album.clone(),
+                file: crate::downtify::normalize_rel(&d.file),
+                downtify_file: d.file.clone(),
+                duration: d.duration,
+                in_downtify: true,
+                in_ibroadcast: row.is_some(),
+                linked: false,
+                synced: false,
+                status: "incomplete".to_string(),
+                status_text: status_text("incomplete").to_string(),
+            });
             continue;
         }
         if let Some(row) = by_dwn_id.get(d.id.as_str()).copied() {
@@ -662,6 +692,27 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
             .filter(|r| !r.is_empty())
             .or_else(|| downloads.get(&track_id).map(|d| d.relpath.clone()))
             .unwrap_or_default();
+        let ib_incomplete = crate::downtify::is_incomplete_path(&val_str(track, "path"))
+            || crate::downtify::is_incomplete_path(&val_str(track, "file"));
+        if crate::downtify::is_incomplete_path(&rel) || ib_incomplete {
+            items.push(StatusItem {
+                downtify_id: row.map(|r| r.downtify_id.clone()).unwrap_or_default(),
+                ibroadcast_id: track_id,
+                title: val_str(track, "title"),
+                artist: lib.track_artist(track),
+                album: lib.track_album(track),
+                file: rel,
+                downtify_file: String::new(),
+                duration: val_f64(track, "length"),
+                in_downtify: false,
+                in_ibroadcast: true,
+                linked: false,
+                synced: false,
+                status: "incomplete".to_string(),
+                status_text: status_text("incomplete").to_string(),
+            });
+            continue;
+        }
         items.push(StatusItem {
             downtify_id: row.map(|r| r.downtify_id.clone()).unwrap_or_default(),
             ibroadcast_id: track_id,
@@ -729,11 +780,18 @@ pub fn library_status(state: &AppState) -> LibraryStatus {
                 }
             }
             "only_ibroadcast" => summary.only_ibroadcast += 1,
+            "incomplete" => summary.incomplete += 1,
             _ => {}
         }
     }
 
     let mut notes = Vec::new();
+    if summary.incomplete > 0 {
+        notes.push(format!(
+            "{} song(s) are in an incomplete folder and are ignored by sync.",
+            summary.incomplete
+        ));
+    }
     if !downtify::is_connected(state) {
         notes.push("Downtify is not connected. Add the Downtify API details in step 1.".to_string());
     }

@@ -72,6 +72,7 @@ struct Fake {
     token_counter: u32,
     valid_tokens: HashSet<String>,
     tracks: Vec<FTrack>,
+    track_paths: HashMap<i64, String>,
     artists: HashMap<i64, String>,
     albums: HashMap<i64, FAlbum>,
     playlists: HashMap<i64, FPlaylist>,
@@ -159,7 +160,7 @@ fn header_token(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-fn encode_tracks(tracks: &[FTrack]) -> Value {
+fn encode_tracks(tracks: &[FTrack], paths: &HashMap<i64, String>) -> Value {
     let fields = [
         "track", "year", "title", "genre", "length", "album_id", "artwork_id", "artist_id", "enid",
         "uploaded_on", "trashed", "size", "path", "uid", "plays", "rating", "file", "type",
@@ -172,7 +173,7 @@ fn encode_tracks(tracks: &[FTrack]) -> Value {
         let arr = vec![
             json!(t.track), json!(t.year), json!(t.title), json!(t.genre), json!(t.length),
             json!(t.album_id), json!(t.artwork_id), json!(t.artist_id), json!(0), json!(t.uploaded_on),
-            json!(t.trashed), json!(t.size), json!(""), json!(""), json!(t.plays), json!(t.rating),
+            json!(t.trashed), json!(t.size), json!(paths.get(&t.id).cloned().unwrap_or_default()), json!(""), json!(t.plays), json!(t.rating),
             json!(t.file), json!(t.mime), json!(""), json!(t.uploaded_time),
         ];
         obj.insert(t.id.to_string(), Value::Array(arr));
@@ -229,7 +230,7 @@ fn fake_library(fake: &Fake) -> Value {
     json!({
         "result": true,
         "library": {
-            "tracks": encode_tracks(&visible),
+            "tracks": encode_tracks(&visible, &fake.track_paths),
             "albums": encode_albums(&fake.albums),
             "artists": encode_artists(&fake.artists),
             "playlists": encode_playlists(&fake.playlists),
@@ -7328,4 +7329,157 @@ async fn duplicate_cleanup_keeps_ibroadcast_track_when_playlist_update_fails() {
     assert!(ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 104).unwrap().trashed, "extra track trashed after retry");
     assert_eq!(ctx.fake.lock().unwrap().playlists[&501].tracks, vec![101], "playlist moved to kept track");
     assert!(ctx.state.store.get_sync_map("104").is_none(), "map row removed after trash");
+}
+
+#[tokio::test]
+async fn incomplete_folder_is_never_synced_in_either_direction() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+
+    let inc_ib_path = "slskd/incomplete/Deep End/Deep End.wav";
+    let inc_map_rel = "slskd/incomplete/paci/Stale Song.wav";
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.tracks.push(FTrack {
+            id: 104, title: "Deep End Snippet".into(), artist_id: 1, album_id: 1, track: 2, length: 4,
+            genre: "Pop".into(), year: 2020, plays: 0, rating: 0, artwork_id: 0, mime: "audio/mpeg".into(),
+            file: "/128/inc/104".into(), uploaded_on: "2026-12-23".into(), uploaded_time: "01:00:00".into(),
+            trashed: false, size: 500,
+        });
+        f.tracks.push(FTrack {
+            id: 105, title: "Stale Song".into(), artist_id: 2, album_id: 2, track: 1, length: 6,
+            genre: "Pop".into(), year: 2021, plays: 0, rating: 0, artwork_id: 0, mime: "audio/mpeg".into(),
+            file: "/128/inc/105".into(), uploaded_on: "2026-12-23".into(), uploaded_time: "01:00:00".into(),
+            trashed: false, size: 600,
+        });
+        f.track_paths.insert(104, inc_ib_path.to_string());
+        f.orig.insert(104, make_wav(4, 700.0));
+        f.low.insert(104, make_wav(4, 700.0));
+        f.orig.insert(105, make_wav(6, 720.0));
+        f.low.insert(105, make_wav(6, 720.0));
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t_inc", "slskd/incomplete/paci/Deep End Snippet.wav", "Deep End Snippet", "The Band", "First Album", 4.0),
+            dwn_track("t_inc_dup", "slskd/incomplete/dup/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("t_inc_stale", "slskd/incomplete/stale/Stale Song.wav", "Stale Song", "Second Artist", "Second Album", 6.0),
+        ]);
+    }
+    // Track 105 has no raw incomplete path, only a map row in an incomplete folder
+    // that is already linked to an incomplete Downtify track.
+    seed_map_at(&ctx, "105", "", inc_map_rel);
+    let inc_abs = ctx.music_dir.join(inc_map_rel);
+    std::fs::create_dir_all(inc_abs.parent().unwrap()).unwrap();
+    std::fs::write(&inc_abs, make_wav(6, 680.0)).unwrap();
+    edit_tags(&inc_abs, |tag| {
+        use lofty::tag::Accessor as _;
+        tag.set_title("Changed Incomplete Title".to_string());
+        tag.set_artist("Second Artist".to_string());
+    });
+    let mut inc_row = ctx.state.store.get_sync_map("105").unwrap();
+    inc_row.downtify_id = "t_inc_stale".to_string();
+    inc_row.audio_md5 = "old-md5".to_string();
+    inc_row.file_size = 1;
+    inc_row.file_mtime = 0.0;
+    inc_row.file_ctime = 0.0;
+    inc_row.local_meta = TrackMeta::default();
+    inc_row.remote = RemoteMeta::default();
+    ctx.state.store.set_sync_map(&inc_row).unwrap();
+
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+    let (status, recheck, _) = json_call(&ctx.app, "POST", "/api/library/recheck", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "recheck: {recheck}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "preview: {preview}");
+    let plan = &preview["plan"];
+    assert_eq!(plan["to_download"], json!(0), "{plan}");
+    assert_eq!(plan["incomplete_skipped"], json!(2), "{plan}");
+    for (id, target) in [("104", inc_ib_path), ("105", inc_map_rel)] {
+        let item = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["track_id"] == id)
+            .unwrap_or_else(|| panic!("missing plan item {id}: {plan}"));
+        assert_eq!(item["action"], json!("skip"), "{item}");
+        assert_eq!(item["reason"], json!("incomplete_folder"), "{item}");
+        assert_eq!(item["target"], json!(target), "{item}");
+    }
+    let updates = preview["updates"]["items"].as_array().unwrap();
+    assert!(updates.iter().all(|i| i["track_id"] != "104" && i["track_id"] != "105"), "{updates:?}");
+    assert_eq!(preview["uploads"]["incomplete_skipped"], json!(2), "{preview}");
+    let upload_items = preview["uploads"]["items"].as_array().unwrap();
+    assert!(
+        upload_items.iter().all(|i| i["downtify_id"] != "t_inc" && i["downtify_id"] != "t_inc_dup"),
+        "{upload_items:?}"
+    );
+    assert!(upload_items.is_empty(), "{upload_items:?}");
+
+    // Duplicate cleanup ignores incomplete copies.
+    let (status, dupes, _) = json_call(&ctx.app, "GET", "/api/library/duplicates", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "duplicates: {dupes}");
+    assert_eq!(dupes["plan"]["summary"]["groups"], json!(0), "{dupes}");
+
+    // Upload missing does not fetch or upload incomplete Downtify files.
+    let (status, uploaded, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload missing: {uploaded}");
+    assert_eq!(uploaded["report"]["uploaded"], json!(0), "{uploaded}");
+    assert_eq!(uploaded["report"]["incomplete_skipped"], json!(2), "{uploaded}");
+    assert!(ctx.fake.lock().unwrap().upload_calls.is_empty(), "incomplete files must not be uploaded");
+    assert!(ctx.fake.lock().unwrap().dwn_media_calls.is_empty(), "incomplete files must not be fetched from Downtify");
+
+    // What-if cover repair ignores incomplete tracks, even when they are linked.
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, covers, _) = json_call(&ctx.app, "POST", "/api/library/fix-covers", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "fix covers: {covers}");
+    assert_eq!(covers["report"]["scanned"], json!(3), "incomplete Downtify tracks must be ignored: {covers}");
+    assert_eq!(covers["report"]["linked"], json!(3), "{covers}");
+    assert_eq!(covers["report"]["not_linked"], json!(0), "{covers}");
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": false})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A full sync downloads nothing and links nothing from incomplete folders.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"download_sync_enabled": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "enable download sync: {value}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "sync: {st}");
+    assert!(
+        ctx.fake.lock().unwrap().stream_calls.iter().all(|p| !p.contains("inc/")),
+        "incomplete iBroadcast tracks must not be streamed: {:?}",
+        ctx.fake.lock().unwrap().stream_calls
+    );
+    assert!(
+        ctx.fake.lock().unwrap().upload_calls.is_empty(),
+        "full sync must not upload incomplete files: {:?}",
+        ctx.fake.lock().unwrap().upload_calls
+    );
+    assert!(ctx.state.store.get_sync_map("104").is_none(), "incomplete iBroadcast track must not be mapped");
+    let map = ctx.state.store.all_sync_map();
+    assert!(
+        map.values().all(|r| r.downtify_id != "t_inc" && r.downtify_id != "t_inc_dup"),
+        "incomplete Downtify tracks must not be linked: {:?}",
+        map.values().map(|r| &r.downtify_id).collect::<Vec<_>>()
+    );
+    let inc_files = list_files(&ctx.music_dir.join("slskd/incomplete"));
+    assert_eq!(inc_files, vec!["paci/Stale Song.wav".to_string()], "no download may land in an incomplete folder: {inc_files:?}");
+    assert_eq!(
+        ctx.fake.lock().unwrap().tracks.iter().find(|t| t.id == 105).unwrap().title,
+        "Stale Song",
+        "local edits in an incomplete folder must not be sent to iBroadcast"
+    );
+    let (status, lib_status, _) = json_call(&ctx.app, "GET", "/api/library/status", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "library status: {lib_status}");
+    let sum = &lib_status["status"]["summary"];
+    assert_eq!(sum["incomplete"], json!(4), "{sum}");
+    assert_eq!(sum["only_downtify"], json!(0), "{sum}");
+    assert_eq!(sum["only_ibroadcast"], json!(0), "{sum}");
+    let items = lib_status["status"]["items"].as_array().unwrap();
+    let inc_items: Vec<&Value> = items.iter().filter(|i| i["status"] == "incomplete").collect();
+    assert_eq!(inc_items.len(), 4, "{items:?}");
 }

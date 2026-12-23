@@ -115,6 +115,15 @@ pub fn normalize_rel(path: &str) -> String {
     s
 }
 
+/// True when any folder in a file path is named `incomplete`. Such files are
+/// still being downloaded (for example `slskd/incomplete/...`) and must never
+/// be downloaded, uploaded, linked or synced in either direction.
+pub fn is_incomplete_path(path: &str) -> bool {
+    normalize_rel(path)
+        .split('/')
+        .any(|segment| segment.trim().eq_ignore_ascii_case("incomplete"))
+}
+
 /// Downtify library paths under `slskd/` (Soulseek files left in place) and
 /// `ext/` (extra music folders) live outside its shared downloads folder. It
 /// serves those only through `GET /media/<path>`, not from the shared folder.
@@ -952,6 +961,29 @@ mod tests {
         assert!(is_outside_shared_folder("slskd/downloads/x.flac"));
         assert!(is_outside_shared_folder("ext/abc/x.mp3"));
         assert!(!is_outside_shared_folder("Artist/Album/x.mp3"));
+    }
+
+    #[test]
+    fn incomplete_folder_paths_are_detected() {
+        for path in [
+            "slskd/incomplete/paci/song.mp3",
+            "slskd/INCOMPLETE/Artist/song.mp3",
+            "C:\\slskd\\Incomplete\\Artist\\song.mp3",
+            "/slskd/incomplete/song.mp3",
+            "music/incomplete/song.mp3",
+        ] {
+            assert!(is_incomplete_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "slskd/downloads/Artist/song.mp3",
+            "Artist/Album/Incomplete Song.mp3",
+            "Artist/Album/incomplete.mp3",
+            "Artist/Album/incompletely/song.mp3",
+            "Artist/Album/song-incomplete.mp3",
+        ] {
+            assert!(!is_incomplete_path(path), "{path}");
+        }
     }
 
     #[test]

@@ -583,14 +583,14 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         s.skipped = plan.already_present;
     });
     state.sync.log(format!(
-        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped)",
-        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped, {} in an incomplete folder skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped, plan.incomplete_skipped
     ));
     state.trace.record(
         "run",
         format!(
-            "Download plan: {} to download, {} already present, {} in Downtify's folder, {} duplicates skipped",
-            plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped
+            "Download plan: {} to download, {} already present, {} in Downtify's folder, {} duplicates skipped, {} in an incomplete folder skipped",
+            plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped, plan.incomplete_skipped
         ),
         None,
         json!({
@@ -599,6 +599,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             "already_present": plan.already_present,
             "in_downtify_folder": plan.in_downtify_folder,
             "duplicates_skipped": plan.duplicates_skipped,
+            "incomplete_skipped": plan.incomplete_skipped,
         }),
     );
     register_existing_mappings(state, &lib, &plan, dry).await;
@@ -1602,8 +1603,8 @@ async fn next_song_inner(state: &Arc<AppState>, report: &mut NextSongReport) -> 
         s.skipped = plan.already_present;
     });
     state.sync.log(format!(
-        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped)",
-        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped
+        "Plan: {} track(s) in iBroadcast, {} to download, {} already in the folder, {} in Downtify's own folder ({} duplicate(s) skipped, {} in an incomplete folder skipped)",
+        plan.total, plan.to_download, plan.already_present, plan.in_downtify_folder, plan.duplicates_skipped, plan.incomplete_skipped
     ));
     register_existing_mappings(state, &lib, &plan, true).await;
     apply_downtify_map(state, &dwn_snapshot);
@@ -1708,6 +1709,9 @@ pub struct Plan {
     pub duplicates_skipped: usize,
     /// iBroadcast songs already in Downtify's own slskd/ or ext/ folder.
     pub in_downtify_folder: usize,
+    /// iBroadcast songs whose path is inside an `incomplete` folder.
+    #[serde(default)]
+    pub incomplete_skipped: usize,
     pub items: Vec<PlanItem>,
 }
 
@@ -1924,6 +1928,9 @@ async fn fetch_remote_custom_meta(
         if !Library::is_playable(track) {
             continue;
         }
+        if crate::downtify::is_incomplete_path(&row.relpath) || ib_track_is_incomplete(track) {
+            continue;
+        }
         let Some(id) = tid.parse::<i64>().ok().filter(|id| *id > 0) else { continue };
         let entry = cache.get(tid);
         if let Some(c) = entry {
@@ -2091,11 +2098,11 @@ fn scan_local_index_blocking(store: crate::store::Store, music_dir: PathBuf) -> 
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .map(|name| !name.starts_with('.'))
-                .unwrap_or(true)
+            let Some(name) = entry.file_name().to_str() else { return true };
+            if name.starts_with('.') {
+                return false;
+            }
+            !(entry.file_type().is_dir() && name.eq_ignore_ascii_case("incomplete"))
         });
     for entry in walker.flatten() {
         if !entry.file_type().is_file() {
@@ -2104,7 +2111,7 @@ fn scan_local_index_blocking(store: crate::store::Store, music_dir: PathBuf) -> 
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(&music_dir) else { continue };
         let relpath = rel.to_string_lossy().replace('\\', "/");
-        if relpath.contains(".part-") || !is_audio_path(&relpath) {
+        if crate::downtify::is_incomplete_path(&relpath) || relpath.contains(".part-") || !is_audio_path(&relpath) {
             continue;
         }
         let Ok(meta_fs) = entry.metadata() else { continue };
@@ -2181,6 +2188,16 @@ async fn repair_downloaded_extensions(
     state: &Arc<AppState>,
     missing_cover_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<(String, String)>> {
+    let incomplete_downtify: HashSet<String> = crate::downtify::stored_snapshot(state)
+        .map(|s| {
+            s.tracks
+                .iter()
+                .filter(|t| crate::downtify::is_incomplete_path(&t.file))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let lib_now = state.library.snapshot();
     let downloads = state.store.all_downloads();
     let mut map = state.store.all_sync_map();
     let mut targets: Vec<(String, Option<DownloadRow>)> = Vec::new();
@@ -2213,6 +2230,15 @@ async fn repair_downloaded_extensions(
             break;
         }
         let Some(row) = map.get_mut(&track_id) else { continue };
+        if crate::downtify::is_incomplete_path(&row.relpath) {
+            continue;
+        }
+        if !row.downtify_id.is_empty() && incomplete_downtify.contains(&row.downtify_id) {
+            continue;
+        }
+        if lib_now.track(&track_id).map(ib_track_is_incomplete).unwrap_or(false) {
+            continue;
+        }
         let ext = Path::new(&row.relpath).extension().and_then(|e| e.to_str()).unwrap_or("");
         if missing_cover_ids.is_none() && !row.props.format.is_empty() && extension_matches_format(&row.props.format, ext) {
             continue;
@@ -2363,6 +2389,12 @@ fn unique_target(target: &str, track_id: &str, taken: &HashSet<String>) -> Strin
     }
 }
 
+/// True when an iBroadcast track's original file path is inside an `incomplete` folder.
+fn ib_track_is_incomplete(track: &Value) -> bool {
+    crate::downtify::is_incomplete_path(&val_str(track, "path"))
+        || crate::downtify::is_incomplete_path(&val_str(track, "file"))
+}
+
 fn plan_from(
     state: &AppState,
     lib: &Library,
@@ -2381,14 +2413,21 @@ fn plan_from(
     // again. The duplicate cleanup command removes it from iBroadcast.
     let mut linked_live_songs: Vec<(String, f64, String, String)> = Vec::new();
     if let Some(snap) = crate::downtify::stored_snapshot(state) {
-        let live_by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
-        let live_by_file: HashMap<String, &DwnTrack> = snap
+        let live_tracks: Vec<&DwnTrack> = snap
             .tracks
             .iter()
-            .map(|t| (crate::downtify::normalize_rel(&t.file), t))
+            .filter(|t| !crate::downtify::is_incomplete_path(&t.file))
+            .collect();
+        let live_by_id: HashMap<&str, &DwnTrack> = live_tracks.iter().map(|t| (t.id.as_str(), *t)).collect();
+        let live_by_file: HashMap<String, &DwnTrack> = live_tracks
+            .iter()
+            .map(|t| (crate::downtify::normalize_rel(&t.file), *t))
             .collect();
         for row in sync_map.values() {
-            if row.track_id.is_empty() || !lib.track(&row.track_id).map(Library::is_playable).unwrap_or(false) {
+            if row.track_id.is_empty()
+                || crate::downtify::is_incomplete_path(&row.relpath)
+                || !lib.track(&row.track_id).map(Library::is_playable).unwrap_or(false)
+            {
                 continue;
             }
             let live = (!row.downtify_id.is_empty())
@@ -2425,6 +2464,40 @@ fn plan_from(
         let duration = val_f64(track, "length").round() as i64;
         let predicted = lib.predicted_relpath(track, None);
         plan.total += 1;
+        let bad_path = [
+            val_str(track, "path"),
+            val_str(track, "file"),
+            downloads.get(&track_id).map(|row| row.relpath.clone()).unwrap_or_default(),
+            sync_map.get(&track_id).map(|row| row.relpath.clone()).unwrap_or_default(),
+        ]
+        .into_iter()
+        .find(|path| crate::downtify::is_incomplete_path(path));
+        if let Some(path) = bad_path {
+            plan.incomplete_skipped += 1;
+            let target = crate::downtify::normalize_rel(&path);
+            if trace {
+                state.trace.record_capped(
+                    "incomplete folder",
+                    40,
+                    "decision",
+                    format!("Skipped incomplete file: \"{artist} - {title}\" ({target})"),
+                    Some("The path is inside an incomplete folder, so it is never downloaded or synced."),
+                    json!({ "track_id": &track_id, "path": &target }),
+                );
+            }
+            plan.items.push(PlanItem {
+                track_id,
+                title,
+                artist,
+                album,
+                duration,
+                target: target.clone(),
+                action: "skip".to_string(),
+                reason: "incomplete_folder".to_string(),
+                matched_file: Some(target),
+            });
+            continue;
+        }
         // A linked sync-map row whose file exists is already downloaded even if
         // the older downloads table is missing or points at an old path.
         let existing_rel = [
@@ -2580,7 +2653,10 @@ pub fn downtify_storage_tracks(state: &AppState) -> HashMap<String, String> {
     };
     let mut outside: HashMap<String, String> = HashMap::new();
     for t in &snap.tracks {
-        if !t.id.is_empty() && crate::downtify::is_outside_shared_folder(&t.file) {
+        if !t.id.is_empty()
+            && crate::downtify::is_outside_shared_folder(&t.file)
+            && !crate::downtify::is_incomplete_path(&t.file)
+        {
             outside.insert(t.id.clone(), crate::downtify::normalize_rel(&t.file));
         }
     }
@@ -3461,6 +3537,9 @@ async fn backfill_sync_map(state: &Arc<AppState>, lib: &Library) {
             continue;
         }
         let Some(track) = lib.track(track_id) else { continue };
+        if crate::downtify::is_incomplete_path(&row.relpath) {
+            continue;
+        }
         if !state.cfg.music_dir.join(&row.relpath).is_file() {
             continue;
         }
@@ -3577,10 +3656,16 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
     let by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut by_file: HashMap<String, &DwnTrack> = HashMap::new();
     for t in &snap.tracks {
+        if crate::downtify::is_incomplete_path(&t.file) {
+            continue;
+        }
         by_file.entry(crate::downtify::normalize_rel(&t.file)).or_insert(t);
     }
     let mut moved = 0usize;
     for mut row in rows {
+        if crate::downtify::is_incomplete_path(&row.relpath) {
+            continue;
+        }
         let mut found = if row.downtify_id.is_empty() { None } else { by_id.get(row.downtify_id.as_str()).copied() };
         if found.is_none() {
             found = by_file.get(&crate::downtify::normalize_rel(&row.relpath)).copied();
@@ -3596,6 +3681,9 @@ pub fn apply_downtify_map(state: &Arc<AppState>, snap: &DwnSnapshot) -> ApplyRep
             }
             continue;
         };
+        if crate::downtify::is_incomplete_path(&d.file) {
+            continue;
+        }
         let file = crate::downtify::normalize_rel(&d.file);
         let mut changed = false;
         if row.downtify_id != d.id {
@@ -3653,13 +3741,18 @@ async fn link_pass(
         .collect();
     let mut by_relpath: HashMap<String, String> = HashMap::new();
     for row in map.values() {
-        if !row.relpath.is_empty() {
+        if !row.relpath.is_empty() && !crate::downtify::is_incomplete_path(&row.relpath) {
             by_relpath
                 .entry(crate::downtify::normalize_rel(&row.relpath))
                 .or_insert_with(|| row.track_id.clone());
         }
     }
-    let ib_tracks: Vec<Value> = lib.playable_tracks().into_iter().cloned().collect();
+    let ib_tracks: Vec<Value> = lib
+        .playable_tracks()
+        .into_iter()
+        .filter(|t| !ib_track_is_incomplete(t))
+        .cloned()
+        .collect();
     // Group iBroadcast songs by normalized title so unmatched Downtify songs do
     // not scan the whole library each time.
     let mut title_index: HashMap<String, Vec<&Value>> = HashMap::new();
@@ -3678,6 +3771,19 @@ async fn link_pass(
         let file = crate::downtify::normalize_rel(&d.file);
         let query = dwn_track_trace(d);
         let d_label = format!("{} - {}", d.artist, d.title);
+        if crate::downtify::is_incomplete_path(&file) {
+            if trace_matches {
+                state.trace.record_capped(
+                    "incomplete folder",
+                    40,
+                    "match",
+                    format!("Link skipped: \"{d_label}\" is inside an incomplete folder"),
+                    Some("Navi-Broadcast never links or syncs files in an incomplete folder."),
+                    json!({ "downtify": query, "file": file }),
+                );
+            }
+            continue;
+        }
         // 1) A mapped song at the same file path.
         if let Some(tid) = by_relpath.get(&file).cloned() {
             let playable = lib.track(&tid).map(Library::is_playable).unwrap_or(false);
@@ -4091,13 +4197,25 @@ fn evaluate_downloaded_track(
     artist: &str,
     duration: f64,
 ) -> (Option<String>, String, Vec<Value>) {
-    let exact = crate::downtify::track_id_for_file(snap, relpath);
+    let mut exact = crate::downtify::track_id_for_file(snap, relpath);
+    if let Some(id) = exact.as_deref() {
+        if snap
+            .tracks
+            .iter()
+            .any(|t| t.id == id && crate::downtify::is_incomplete_path(&t.file))
+        {
+            exact = None;
+        }
+    }
     let title_norm = norm_text(title);
     let artist_norm = norm_text(artist);
     let mut rows: Vec<(String, Value)> = Vec::new();
     let mut eligible: Vec<(String, f64, bool)> = Vec::new();
     if !title_norm.is_empty() {
         for t in new_tracks {
+            if crate::downtify::is_incomplete_path(&t.file) {
+                continue;
+            }
             if norm_text(&t.title) != title_norm {
                 continue;
             }
@@ -4527,11 +4645,23 @@ async fn compute_update_plan_custom(
     let map = state.store.all_sync_map();
     let downloads = state.store.all_downloads();
     let music_dir = state.cfg.music_dir.clone();
-    let outside_ids: HashSet<String> = crate::downtify::stored_snapshot(state)
+    let snap = crate::downtify::stored_snapshot(state);
+    let outside_ids: HashSet<String> = snap
+        .as_ref()
         .map(|s| {
             s.tracks
                 .iter()
                 .filter(|t| crate::downtify::is_outside_shared_folder(&t.file))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let incomplete_downtify: HashSet<String> = snap
+        .as_ref()
+        .map(|s| {
+            s.tracks
+                .iter()
+                .filter(|t| crate::downtify::is_incomplete_path(&t.file))
                 .map(|t| t.id.clone())
                 .collect()
         })
@@ -4549,13 +4679,19 @@ async fn compute_update_plan_custom(
         if !Library::is_playable(track) {
             continue;
         }
+        if crate::downtify::is_incomplete_path(&row.relpath)
+            || ib_track_is_incomplete(track)
+            || (!row.downtify_id.is_empty() && incomplete_downtify.contains(&row.downtify_id))
+        {
+            continue;
+        }
         plan.scanned += 1;
         let mut relpath = row.relpath.clone();
         let mut abs = music_dir.join(&relpath);
         if !abs.is_file() {
             if let Some(d) = downloads.get(&row.track_id) {
                 let alt = music_dir.join(&d.relpath);
-                if alt.is_file() {
+                if !crate::downtify::is_incomplete_path(&d.relpath) && alt.is_file() {
                     relpath = d.relpath.clone();
                     abs = alt;
                 }
@@ -5461,7 +5597,35 @@ async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
         return 0;
     }
     let mut resumed = 0usize;
+    let mut dropped: Vec<String> = Vec::new();
+    let incomplete_downtify: HashSet<String> = crate::downtify::stored_snapshot(state)
+        .map(|s| {
+            s.tracks
+                .iter()
+                .filter(|t| crate::downtify::is_incomplete_path(&t.file))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let old_lib = state.library.snapshot();
     for (old_key, p) in pending {
+        let old_ib_incomplete = old_lib.track(&old_key).map(ib_track_is_incomplete).unwrap_or(false);
+        let old_row_incomplete = state
+            .store
+            .get_sync_map(&old_key)
+            .map(|r| {
+                crate::downtify::is_incomplete_path(&r.relpath)
+                    || (!r.downtify_id.is_empty() && incomplete_downtify.contains(&r.downtify_id))
+            })
+            .unwrap_or(false);
+        if crate::downtify::is_incomplete_path(&p.relpath) || old_ib_incomplete || old_row_incomplete {
+            state.sync.log(format!(
+                "Dropping earlier audio replacement for {}: file is in an incomplete folder",
+                p.relpath
+            ));
+            dropped.push(old_key);
+            continue;
+        }
         let Ok(old_id) = old_key.parse::<i64>() else { continue };
         let abs = state.cfg.music_dir.join(&p.relpath);
         let task_abs = abs.clone();
@@ -5477,6 +5641,14 @@ async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
             Ok(()) => resumed += 1,
             Err(err) => state.sync.log(format!("Could not finish earlier replacement for {}: {err}", p.relpath)),
         }
+    }
+    if !dropped.is_empty() {
+        let _edit = sync_state_lock().lock().await;
+        let mut current = load_pending(state);
+        for key in &dropped {
+            current.remove(key);
+        }
+        save_pending(state, &current);
     }
     if resumed > 0 {
         state.sync.log(format!("Finished {resumed} earlier audio replacement(s) without uploading again"));
@@ -5764,6 +5936,9 @@ pub struct UploadPlan {
     /// song and length (or the same file name and size).
     #[serde(default)]
     pub duplicates_skipped: usize,
+    /// Unlinked Downtify files whose path is inside an `incomplete` folder.
+    #[serde(default)]
+    pub incomplete_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -5782,6 +5957,8 @@ pub struct UploadReport {
     pub uploadable: usize,
     #[serde(default)]
     pub duplicates_skipped: usize,
+    #[serde(default)]
+    pub incomplete_skipped: usize,
     pub in_shared_folder: usize,
     pub from_downtify: usize,
     pub unavailable: usize,
@@ -5811,14 +5988,28 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
     // Signatures of songs already linked in the map. A duplicate Downtify copy
     // must not become a new iBroadcast song just because its file path is not
     // in the map yet.
-    let snap_by_id: HashMap<&str, &DwnTrack> = snap.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let incomplete_downtify: HashSet<&str> = snap
+        .tracks
+        .iter()
+        .filter(|t| crate::downtify::is_incomplete_path(&t.file))
+        .map(|t| t.id.as_str())
+        .collect();
+    let snap_by_id: HashMap<&str, &DwnTrack> = snap
+        .tracks
+        .iter()
+        .filter(|t| !crate::downtify::is_incomplete_path(&t.file))
+        .map(|t| (t.id.as_str(), t))
+        .collect();
     let ib_lib = state.library.snapshot();
     let mut linked_songs: Vec<(String, f64)> = Vec::new();
     let mut linked_content: HashSet<String> = HashSet::new();
     {
         let map = state.store.all_sync_map();
         for row in map.values() {
-            if row.downtify_id.is_empty() {
+            if row.downtify_id.is_empty()
+                || crate::downtify::is_incomplete_path(&row.relpath)
+                || incomplete_downtify.contains(row.downtify_id.as_str())
+            {
                 continue;
             }
             let mut artist: String;
@@ -5873,6 +6064,10 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
             continue;
         }
         plan.only_downtify += 1;
+        if crate::downtify::is_incomplete_path(&file) {
+            plan.incomplete_skipped += 1;
+            continue;
+        }
         let ck = crate::dedupe::content_key(&d.file, d.size);
         let song = crate::dedupe::song_key(&d.artist, &d.title);
         let duplicate = (!ck.is_empty() && linked_content.contains(&ck))
@@ -5922,6 +6117,12 @@ fn log_upload_summary(state: &Arc<AppState>, plan: &UploadPlan) {
         state.sync.log(format!(
             "Upload to iBroadcast: skipped {} duplicate copy(ies) of songs already linked in iBroadcast",
             plan.duplicates_skipped
+        ));
+    }
+    if plan.incomplete_skipped > 0 {
+        state.sync.log(format!(
+            "Upload to iBroadcast: skipped {} track(s) in an incomplete folder",
+            plan.incomplete_skipped
         ));
     }
 }
@@ -5985,6 +6186,9 @@ async fn upload_source_path(
     file: &str,
     downtify_id: &str,
 ) -> Result<(PathBuf, Option<TempSource>)> {
+    if crate::downtify::is_incomplete_path(file) {
+        bail!("file is in an incomplete folder and is never uploaded: {file}");
+    }
     let shared = state.cfg.music_dir.join(file);
     if shared.is_file() {
         return Ok((shared, None));
@@ -6240,6 +6444,9 @@ fn find_uploaded_track_detailed(
     let mut eligible_ids: Vec<String> = Vec::new();
     let mut narrowed_by_album = false;
     for t in lib.playable_tracks() {
+        if ib_track_is_incomplete(t) {
+            continue;
+        }
         if !titles.contains(&norm_text(&val_str(t, "title"))) {
             continue;
         }
@@ -6506,7 +6713,7 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
         let mapped = state.store.get_sync_map(&key).map(|r| !r.downtify_id.is_empty()).unwrap_or(false);
         match lib.track(&key) {
             None => keep.push(item),
-            Some(t) if mapped || val_truthy(t, "trashed") => {}
+            Some(t) if mapped || val_truthy(t, "trashed") || ib_track_is_incomplete(t) => {}
             Some(t) => {
                 let titles: HashSet<String> = item.titles.iter().cloned().collect();
                 if track_matches_upload(lib, t, &titles, &item.artist, &item.album_artist, item.duration) {
@@ -6561,6 +6768,9 @@ async fn finish_confirmed_upload(
     {
         let _map = state.sync_map_lock.lock().await;
         for mut row in state.store.all_sync_map().into_values() {
+            if crate::downtify::is_incomplete_path(&row.relpath) {
+                continue;
+            }
             if row.downtify_id == d.id && row.track_id != found_id.to_string() {
                 row.downtify_id.clear();
                 row.updated_at = now_iso();
@@ -6584,8 +6794,9 @@ async fn finish_confirmed_upload(
             }
             // Only trash a listed track that matches this song, so a wrong ID
             // from an upload reply never removes another song.
-            match lib.track(&key).filter(|t| !val_truthy(t, "trashed")) {
-                Some(t) if track_matches_upload(&lib, t, &titles, &artist, &album_artist, duration) => trash.push(id),
+            match lib.track(&key) {
+                Some(t) if ib_track_is_incomplete(t) => {}
+                Some(t) if !val_truthy(t, "trashed") && track_matches_upload(&lib, t, &titles, &artist, &album_artist, duration) => trash.push(id),
                 Some(_) => {}
                 None => late.push(leftover_for(d, local, id, &entry.file)),
             }
@@ -6630,6 +6841,9 @@ async fn upload_one_downtify(
 ) -> Result<UploadOne, String> {
     let existing = load_pending_uploads(state).get(&d.id).cloned();
     let file = existing.as_ref().map(|p| p.file.clone()).unwrap_or_else(|| item.file.clone());
+    if crate::downtify::is_incomplete_path(&file) {
+        return Err(format!("file is in an incomplete folder and is never uploaded: {file}"));
+    }
     let (path, _tmp) = upload_source_path(state, &file, &d.id).await.map_err(|e| format!("{e:#}"))?;
     let local = read_upload_file(path.clone(), file.clone())
         .await
@@ -6815,7 +7029,7 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
         "Upload failed for the songs below.".to_string()
     } else if r.only_downtify == 0 {
         "All Downtify songs are already in iBroadcast.".to_string()
-    } else if r.duplicates_skipped > 0 && r.remaining == 0 && r.uploadable == 0 && r.unavailable == 0 {
+    } else if r.duplicates_skipped > 0 && r.remaining == 0 && r.uploadable == 0 && r.unavailable == 0 && r.incomplete_skipped == 0 {
         format!(
             "All Downtify songs are already in iBroadcast ({} duplicate copy(ies) skipped).",
             r.duplicates_skipped
@@ -6836,6 +7050,12 @@ fn upload_summary_message(r: &UploadReport, dry: bool) -> String {
     }
     if r.unavailable > 0 {
         m.push_str(&format!(" {} Downtify song(s) have no readable file.", r.unavailable));
+    }
+    if r.incomplete_skipped > 0 {
+        m.push_str(&format!(
+            " {} Downtify song(s) in an incomplete folder were skipped.",
+            r.incomplete_skipped
+        ));
     }
     m
 }
@@ -6981,6 +7201,14 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
                     dropped.push(dwn_id);
                     continue;
                 };
+                if crate::downtify::is_incomplete_path(&p.file) {
+                    state.sync.log(format!(
+                        "Pending upload track {} for Downtify {dwn_id} is in an incomplete folder; dropping the pending entry",
+                        p.new_id
+                    ));
+                    dropped.push(dwn_id);
+                    continue;
+                }
                 let source = if state.cfg.music_dir.join(&p.file).is_file() || !crate::downtify::is_outside_shared_folder(&p.file) {
                     "shared"
                 } else {
@@ -7039,14 +7267,15 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     report.only_downtify = plan.only_downtify;
     report.uploadable = plan.items.len();
     report.duplicates_skipped = plan.duplicates_skipped;
+    report.incomplete_skipped = plan.incomplete_skipped;
     report.in_shared_folder = plan.in_shared_folder;
     report.from_downtify = plan.from_downtify;
     report.unavailable = plan.unavailable;
     state.trace.record(
         "run",
         format!(
-            "Upload plan: {} only in Downtify, {} ready to upload ({} shared folder, {} Downtify folder), {} without a readable file",
-            plan.only_downtify, plan.items.len(), plan.in_shared_folder, plan.from_downtify, plan.unavailable
+            "Upload plan: {} only in Downtify, {} ready to upload ({} shared folder, {} Downtify folder), {} without a readable file, {} in an incomplete folder skipped",
+            plan.only_downtify, plan.items.len(), plan.in_shared_folder, plan.from_downtify, plan.unavailable, plan.incomplete_skipped
         ),
         None,
         json!({
@@ -7055,6 +7284,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
             "in_shared_folder": plan.in_shared_folder,
             "from_downtify": plan.from_downtify,
             "unavailable": plan.unavailable,
+            "incomplete_skipped": plan.incomplete_skipped,
             "items": plan.items.iter().map(|i| json!({
                 "downtify_id": i.downtify_id,
                 "title": i.title,
@@ -7129,6 +7359,7 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     report.only_downtify = plan2.only_downtify;
     report.uploadable = plan2.items.len();
     report.duplicates_skipped = plan2.duplicates_skipped;
+    report.incomplete_skipped = plan2.incomplete_skipped;
     report.remaining = plan2.items.len();
     report.result = if stopped_for_dry {
         "dry-run".to_string()
@@ -7993,7 +8224,7 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
         let missing_cover_ids: HashSet<String> = snap
             .tracks
             .iter()
-            .filter(|d| d.has_cover == Some(false))
+            .filter(|d| d.has_cover == Some(false) && !crate::downtify::is_incomplete_path(&d.file))
             .map(|d| d.id.clone())
             .collect();
         if !missing_cover_ids.is_empty() {
@@ -8013,6 +8244,9 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
         let mut by_dwn: HashMap<&str, &SyncMapRow> = HashMap::new();
         let mut by_rel: HashMap<String, &SyncMapRow> = HashMap::new();
         for row in map.values() {
+            if crate::downtify::is_incomplete_path(&row.relpath) {
+                continue;
+            }
             if !row.downtify_id.is_empty() {
                 by_dwn.entry(row.downtify_id.as_str()).or_insert(row);
             }
@@ -8026,8 +8260,11 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
             if d.id.is_empty() || !seen.insert(d.id.as_str()) {
                 continue;
             }
-            report.scanned += 1;
             let d_file = crate::downtify::normalize_rel(&d.file);
+            if crate::downtify::is_incomplete_path(&d_file) {
+                continue;
+            }
+            report.scanned += 1;
             let Some(row) = by_dwn.get(d.id.as_str()).copied().or_else(|| by_rel.get(&d_file).copied()) else {
                 report.not_linked += 1;
                 continue;
@@ -8036,6 +8273,9 @@ async fn fix_missing_covers_inner(state: &Arc<AppState>, dry: bool, report: &mut
                 report.ibroadcast_missing += 1;
                 continue;
             };
+            if ib_track_is_incomplete(track) {
+                continue;
+            }
             report.linked += 1;
             let relpath = if !row.relpath.is_empty() { row.relpath.clone() } else { d_file.clone() };
             let abs = state.cfg.music_dir.join(&relpath);
