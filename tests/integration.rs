@@ -141,6 +141,7 @@ struct Fake {
     upload_wrong_id: bool,
     fail_upload_checksums: bool,
     library_fetches: usize,
+    library_fetch_starts: usize,
     library_down: bool,
     fail_library_after_upload: bool,
     fail_artwork: bool,
@@ -316,7 +317,11 @@ async fn fake_status(State(fake): State<FakeRef>, headers: HeaderMap) -> Respons
 }
 
 async fn fake_library_handler(State(fake): State<FakeRef>, headers: HeaderMap) -> Response {
-    let delay_ms = fake.lock().unwrap().library_delay_ms;
+    let delay_ms = {
+        let mut data = fake.lock().unwrap();
+        data.library_fetch_starts += 1;
+        data.library_delay_ms
+    };
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
@@ -5885,38 +5890,22 @@ async fn sync_confirms_each_download_in_downtify_before_next() {
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
     assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
 
-    // Every download is followed by a Downtify rescan before the next song starts.
-    // A song can try the original stream and then the 128 kbps fallback.
+    // Workers no longer wait for one song to be confirmed before starting the
+    // next one. The batched confirmer still checks every downloaded file and
+    // saves its Downtify ID before the download phase ends.
     let events = ctx.fake.lock().unwrap().dwn_events.clone();
     let stream_ids: Vec<&str> = events
         .iter()
         .filter_map(|e| e.strip_prefix("stream:"))
         .collect();
-    let first_id = *stream_ids.first().expect("first song streamed");
-    let second_id = *stream_ids
-        .iter()
-        .find(|id| **id != first_id)
-        .expect("second song streamed");
-    let first_last = events
-        .iter()
-        .rposition(|e| e == &format!("stream:{first_id}"))
-        .unwrap();
-    let second_first = events
-        .iter()
-        .position(|e| e == &format!("stream:{second_id}"))
-        .unwrap();
-    let first_refresh = events[first_last..]
-        .iter()
-        .position(|e| e == "refresh")
-        .map(|i| i + first_last)
-        .unwrap_or_else(|| panic!("events: {events:?}"));
-    assert!(
-        first_refresh > first_last && first_refresh < second_first,
-        "Downtify must be checked after song 1 and before song 2: {events:?}"
-    );
+    let unique: HashSet<&str> = stream_ids.iter().copied().collect();
+    assert_eq!(unique.len(), 2, "both songs must be streamed: {events:?}");
     let last_stream = events.iter().rposition(|e| e.starts_with("stream:")).unwrap();
-    let last_refresh = events.iter().rposition(|e| e == "refresh").unwrap();
-    assert!(last_refresh > last_stream, "Downtify must be checked after song 2: {events:?}");
+    let last_refresh = events
+        .iter()
+        .rposition(|e| e == "refresh")
+        .unwrap_or_else(|| panic!("events: {events:?}"));
+    assert!(last_refresh > last_stream, "Downtify must be checked after the last song: {events:?}");
 
     // The Downtify IDs found by those scans are saved in the map and status list.
     let snap = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("snapshot saved");
@@ -5953,10 +5942,11 @@ async fn sync_stops_when_downtify_does_not_confirm_download() {
 
     // Downtify does not pick up new files from the shared folder.
     ctx.fake.lock().unwrap().dwn_scan = false;
-    let st = trigger_and_wait(&ctx, &cookie, "failed").await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
     let err = st["sync"]["last_error"].as_str().unwrap_or("");
     assert!(err.contains("Downtify did not report the downloaded file"), "error: {st}");
-    assert_eq!(st["sync"]["downloaded"], json!(1), "must stop after the first unconfirmed song: {st}");
+    assert_eq!(st["sync"]["downloaded"], json!(2), "both songs download when neither is confirmed: {st}");
+    assert_eq!(st["sync"]["failed"], json!(2), "each unconfirmed file counts as failed: {st}");
     let stream_ids: HashSet<String> = ctx
         .fake
         .lock()
@@ -5965,25 +5955,299 @@ async fn sync_stops_when_downtify_does_not_confirm_download() {
         .iter()
         .filter_map(|s| s.rsplit('/').next().map(|id| id.to_string()))
         .collect();
-    assert_eq!(stream_ids.len(), 1, "the second song must not be streamed: {stream_ids:?}");
-    assert_eq!(list_files(&ctx.music_dir).len(), 3, "two pre-existing files plus one download");
-    let first_id = ["102", "103"]
-        .into_iter()
-        .find(|tid| ctx.state.store.all_downloads().contains_key(*tid))
-        .expect("the downloaded song must have a download record");
-    let row = ctx.state.store.get_sync_map(first_id).expect("first download must be mapped");
-    assert_eq!(row.downtify_id, "", "Downtify did not list it yet: {row:?}");
+    assert_eq!(stream_ids.len(), 2, "both songs must be streamed: {stream_ids:?}");
+    assert_eq!(list_files(&ctx.music_dir).len(), 4, "two pre-existing files plus two downloads");
+    for tid in ["102", "103"] {
+        assert!(
+            ctx.state.store.all_downloads().contains_key(tid),
+            "the downloaded song {tid} must have a download record"
+        );
+        let row = ctx.state.store.get_sync_map(tid).expect("download must be mapped");
+        assert_eq!(row.downtify_id, "", "Downtify did not list it yet: {row:?}");
+        assert!(ctx.music_dir.join(&row.relpath).is_file(), "the downloaded file must stay: {row:?}");
+    }
 
-    // Downtify works again: the next sync links the saved file and downloads the rest.
+    // Downtify works again: the next sync links the saved files without downloading them again.
     ctx.fake.lock().unwrap().dwn_scan = true;
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
-    assert_eq!(st["sync"]["downloaded"], json!(1), "only the second song is left: {st}");
+    assert_eq!(st["sync"]["downloaded"], json!(0), "both files are already saved: {st}");
     let row102 = ctx.state.store.get_sync_map("102").unwrap();
     let row103 = ctx.state.store.get_sync_map("103").unwrap();
     assert!(
         !row102.downtify_id.is_empty() && !row103.downtify_id.is_empty(),
-        "both downloads get their Downtify IDs: {row102:?} {row103:?}"
+        "both saved downloads get their Downtify IDs: {row102:?} {row103:?}"
     );
+}
+
+#[tokio::test]
+async fn hidden_download_does_not_stop_other_downloads() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+
+    // Downtify never lists track 102, but it lists track 103 normally.
+    let hidden = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    ctx.fake.lock().unwrap().hidden_dwn_files.insert(hidden.to_string());
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "both files download: {st}");
+    assert_eq!(st["sync"]["failed"], json!(1), "only the hidden file fails confirmation: {st}");
+    let row102 = ctx.state.store.get_sync_map("102").expect("map row 102");
+    let row103 = ctx.state.store.get_sync_map("103").expect("map row 103");
+    assert_eq!(row102.downtify_id, "", "track 102 is not confirmed: {row102:?}");
+    assert!(!row103.downtify_id.is_empty(), "track 103 must be confirmed: {row103:?}");
+    assert!(ctx.music_dir.join(&row102.relpath).is_file(), "unconfirmed file stays on disk");
+    assert!(ctx.music_dir.join(&row103.relpath).is_file(), "confirmed file is saved");
+    let snap = navi_broadcast::downtify::stored_snapshot(&ctx.state).expect("snapshot saved");
+    let d103 = snap.tracks.iter().find(|t| t.id == row103.downtify_id).expect("103 in snapshot");
+    assert_eq!(d103.file, row103.relpath);
+
+    // Once Downtify lists the hidden file, the next sync links it without a download.
+    ctx.fake.lock().unwrap().hidden_dwn_files.clear();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(0), "saved files are not downloaded again: {st}");
+    let row102 = ctx.state.store.get_sync_map("102").expect("map row 102");
+    assert!(!row102.downtify_id.is_empty(), "track 102 is linked on the next sync: {row102:?}");
+}
+
+#[tokio::test]
+async fn unconfirmed_download_circuit_breaker_stops_downloads() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.downtify_confirm_attempts = 2;
+        cfg.downtify_confirm_delay_ms = 10;
+        cfg.side_sync_interval_seconds = 0;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    // Add eight songs so ten songs are queued for download.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        for n in 0..8i64 {
+            let id = 104 + n;
+            f.tracks.push(FTrack {
+                id,
+                title: format!("Unconfirmed Song {n}"),
+                artist_id: 2,
+                album_id: 2,
+                track: n + 3,
+                length: 1,
+                genre: "Pop".into(),
+                year: 2021,
+                plays: 0,
+                rating: 0,
+                artwork_id: 0,
+                mime: "audio/wav".into(),
+                file: format!("/128/unconfirmed/{id}"),
+                uploaded_on: "2024-08-01".into(),
+                uploaded_time: "10:00:00".into(),
+                trashed: false,
+                size: 800,
+            });
+            f.orig.insert(id, make_wav(1, 700.0 + n as f32 * 5.0));
+        }
+    }
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.stream_delay_ms = 80;
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    let streamed: HashSet<String> = ctx
+        .fake
+        .lock()
+        .unwrap()
+        .stream_calls
+        .iter()
+        .filter_map(|s| s.rsplit('/').next().map(|id| id.to_string()))
+        .collect();
+    assert!(
+        streamed.len() >= 5 && streamed.len() < 10,
+        "the circuit breaker must stop the remaining downloads: {streamed:?}"
+    );
+    let downloaded = st["sync"]["downloaded"].as_u64().unwrap();
+    assert!((5..10).contains(&downloaded), "downloaded: {st}");
+    assert!(st["sync"]["failed"].as_u64().unwrap() >= 5, "failed: {st}");
+    let logs = st["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        logs.contains("Stopped downloading after 5 downloaded files in a row were not confirmed by Downtify"),
+        "circuit breaker message: {logs}"
+    );
+    assert!(
+        st["sync"]["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Stopped downloading after 5"),
+        "last_error: {st}"
+    );
+}
+
+#[tokio::test]
+async fn waiting_downloads_share_downtify_polls() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 3;
+        cfg.downtify_confirm_attempts = 3;
+        cfg.downtify_confirm_delay_ms = 60;
+        cfg.side_sync_interval_seconds = 0;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    // Add a third download so three workers can wait for confirmation together.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.tracks.push(FTrack {
+            id: 104,
+            title: "Batch Song".into(),
+            artist_id: 2,
+            album_id: 2,
+            track: 3,
+            length: 1,
+            genre: "Pop".into(),
+            year: 2021,
+            plays: 0,
+            rating: 0,
+            artwork_id: 0,
+            mime: "audio/wav".into(),
+            file: "/128/batch/104".into(),
+            uploaded_on: "2024-08-01".into(),
+            uploaded_time: "10:00:00".into(),
+            trashed: false,
+            size: 800,
+        });
+        f.orig.insert(104, make_wav(1, 770.0));
+    }
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 20;
+        f.dwn_events.clear();
+        // Upload rescan uses one delay, then the first confirmer poll misses and
+        // the next shared poll lists all three downloaded files.
+        f.dwn_scan_delay = 2;
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(3), "sync: {st}");
+    let events = ctx.fake.lock().unwrap().dwn_events.clone();
+    let first_stream = events
+        .iter()
+        .position(|e| e.starts_with("stream:"))
+        .unwrap_or_else(|| panic!("events: {events:?}"));
+    let refreshes_after_stream = events[first_stream..]
+        .iter()
+        .filter(|e| e.as_str() == "refresh")
+        .count();
+    assert!(
+        (1..=2).contains(&refreshes_after_stream),
+        "three waiting files must share polls: {events:?}"
+    );
+    let logs = st["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(logs.contains("Downtify has not listed the new file yet (1/3)"), "log: {logs}");
+    for tid in ["102", "103", "104"] {
+        let row = ctx.state.store.get_sync_map(tid).expect("map row");
+        assert!(!row.downtify_id.is_empty(), "row {tid} must be confirmed: {row:?}");
+    }
+}
+
+#[tokio::test]
+async fn concurrent_forced_library_refreshes_share_a_fetch() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let base_starts = ctx.fake.lock().unwrap().library_fetch_starts;
+    let base_generation = ctx.state.library.generation();
+    ctx.fake.lock().unwrap().library_delay_ms = 400;
+
+    let state_a = ctx.state.clone();
+    let a = tokio::spawn(async move { state_a.library.refresh(&state_a.ib, true, 0).await });
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().library_fetch_starts > base_starts {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        ctx.fake.lock().unwrap().library_fetch_starts > base_starts,
+        "the first forced refresh must start"
+    );
+    let state_b = ctx.state.clone();
+    let b = tokio::spawn(async move { state_b.library.refresh(&state_b.ib, true, 0).await });
+    let state_c = ctx.state.clone();
+    let c = tokio::spawn(async move { state_c.library.refresh(&state_c.ib, true, 0).await });
+    // Let both later callers ask while the first fetch is still running.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let ra = a.await.unwrap().unwrap();
+    let rb = b.await.unwrap().unwrap();
+    let rc = c.await.unwrap().unwrap();
+    assert!(ra, "the first forced refresh fetches");
+    assert!(rb, "the first caller after the ask starts a fresh fetch");
+    assert!(!rc, "the second caller reuses the fresh fetch it waited for");
+    let starts = ctx.fake.lock().unwrap().library_fetch_starts - base_starts;
+    assert_eq!(starts, 2, "three forced callers must share one fetch plus one fresh fetch");
+    assert_eq!(
+        ctx.state.library.generation() - base_generation,
+        2,
+        "generation counts each successful fetch"
+    );
+}
+
+#[tokio::test]
+async fn scan_link_during_stopping_sync_leaves_stop_set() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().library_delay_ms = 1000;
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now failed: {value}");
+    let mut saw_running = false;
+    for _ in 0..60 {
+        if get_status(&ctx, &cookie).await["sync"]["running"].as_bool() == Some(true) {
+            saw_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_running, "sync should start");
+    let (status, stop, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "stop failed: {stop}");
+    assert!(ctx.state.sync.stop_requested(), "stop request must be pending");
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "scan during a sync must be refused: {scan}");
+    assert!(
+        ctx.state.sync.stop_requested(),
+        "the refused scan must not clear the pending stop request"
+    );
+    assert_eq!(
+        get_status(&ctx, &cookie).await["sync"]["running"],
+        json!(true),
+        "the sync must still be stopping"
+    );
+    let st = wait_new_run(&ctx, &cookie, prev_run, "stopped").await;
+    assert_eq!(st["sync"]["last_result"], json!("stopped"), "{st}");
+    assert!(!ctx.state.sync.stop_requested(), "the stop request clears when the job ends");
+    ctx.fake.lock().unwrap().library_delay_ms = 0;
 }
 
 #[tokio::test]

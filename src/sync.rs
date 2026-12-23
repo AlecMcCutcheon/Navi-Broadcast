@@ -761,8 +761,8 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
 
     // 4. Bulk downloads last, using the latest iBroadcast library snapshot.
     // Several workers download songs at once. Each song is checked against the
-    // map before it starts, and Downtify confirmations run one at a time so the
-    // saved Downtify snapshot stays correct.
+    // map before it starts, then sent to one confirmer task that polls Downtify
+    // once for all waiting files. Workers start the next song at once.
     let lib = state.library.snapshot();
     if !stopped_for_dry && !stopped_by_user {
         state.sync.update(|s| s.phase = "downloading".to_string());
@@ -774,16 +774,27 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             let next_idx = Arc::new(AtomicUsize::new(0));
             let stop_workers = Arc::new(AtomicBool::new(false));
             let fatal = Arc::new(AtomicBool::new(false));
+            let circuit_open = Arc::new(AtomicBool::new(false));
             let confirm_lock = Arc::new(tokio::sync::Mutex::new(()));
-            // Cheap copy of the known Downtify track IDs so the map gate does
-            // not wait while another worker polls Downtify during confirmation.
-            let known_dwn: Arc<std::sync::RwLock<std::collections::HashSet<String>>> = Arc::new(
+            // Cheap copies of the known Downtify track IDs and files so the map
+            // gate and confirmation do not wait for one poll's network reply.
+            let known_dwn: Arc<std::sync::RwLock<HashSet<String>>> = Arc::new(
                 std::sync::RwLock::new(
                     dwn_snapshot
                         .tracks
                         .iter()
                         .map(|t| t.id.clone())
                         .filter(|id| !id.is_empty())
+                        .collect(),
+                ),
+            );
+            let known_dwn_files: Arc<std::sync::RwLock<HashSet<String>>> = Arc::new(
+                std::sync::RwLock::new(
+                    dwn_snapshot
+                        .tracks
+                        .iter()
+                        .map(|t| crate::downtify::normalize_rel(&t.file))
+                        .filter(|file| !file.is_empty())
                         .collect(),
                 ),
             );
@@ -798,11 +809,21 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 confirm_lock: confirm_lock.clone(),
                 dwn_shared: dwn_shared.clone(),
                 known_dwn: known_dwn.clone(),
+                known_dwn_files: known_dwn_files.clone(),
                 downloading_ids: queue.iter().map(|i| i.track_id.clone()).collect(),
                 stop: AtomicBool::new(false),
                 wake: tokio::sync::Notify::new(),
             });
             let side_handle = Some(tokio::spawn(download_side_sync_loop(state.clone(), side_shared.clone())));
+            let (confirm_tx, confirm_rx) = tokio::sync::mpsc::unbounded_channel::<PreparedDownload>();
+            let confirm_handle = tokio::spawn(run_download_confirmer(
+                state.clone(),
+                side_shared.clone(),
+                confirm_rx,
+                stop_workers.clone(),
+                circuit_open.clone(),
+                failed_msgs.clone(),
+            ));
             let mut handles = Vec::new();
             for _ in 0..worker_count {
                 let state = state.clone();
@@ -810,16 +831,18 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 let queue = queue.clone();
                 let next_idx = next_idx.clone();
                 let stop_workers = stop_workers.clone();
+                let circuit_open = circuit_open.clone();
                 let fatal = fatal.clone();
-                let confirm_lock = confirm_lock.clone();
-                let dwn_shared = dwn_shared.clone();
                 let known_dwn = known_dwn.clone();
+                let known_dwn_files = known_dwn_files.clone();
                 let failed_msgs = failed_msgs.clone();
+                let confirm_tx = confirm_tx.clone();
                 let quality = quality.clone();
                 handles.push(tokio::spawn(async move {
                     loop {
                         if state.sync.stop_requested()
                             || stop_workers.load(Ordering::SeqCst)
+                            || circuit_open.load(Ordering::SeqCst)
                             || fatal.load(Ordering::SeqCst)
                             || dry_run_enabled(&state)
                         {
@@ -861,14 +884,21 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                             stop_workers.store(true, Ordering::SeqCst);
                             break;
                         }
+                        if circuit_open.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let Some(track) = lib.track(&item.track_id) else {
                             state.sync.update(|s| s.processed += 1);
                             continue;
                         };
+                        let known_before = known_dwn_files
+                            .read()
+                            .map(|files| files.clone())
+                            .unwrap_or_default();
                         state.sync.update(|s| s.active_downloads += 1);
                         let prepared = prepare_download(&state, &lib, track, &item, &quality).await;
                         state.sync.update(|s| s.active_downloads = s.active_downloads.saturating_sub(1));
-                        let prepared = match prepared {
+                        let mut prepared = match prepared {
                             Ok(PrepareOutcome::Prepared(p)) => p,
                             Ok(PrepareOutcome::DownloadFailed(msg)) => {
                                 failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
@@ -879,6 +909,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                                 return Err(err);
                             }
                         };
+                        prepared.known_files_before = known_before;
                         if fatal.load(Ordering::SeqCst)
                             || stop_workers.load(Ordering::SeqCst)
                             || state.sync.stop_requested()
@@ -890,40 +921,16 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                             ));
                             continue;
                         }
-                        let _confirm = confirm_lock.lock().await;
-                        if fatal.load(Ordering::SeqCst)
-                            || stop_workers.load(Ordering::SeqCst)
-                            || state.sync.stop_requested()
-                            || dry_run_enabled(&state)
-                        {
-                            state.sync.log(format!(
-                                "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
-                                prepared.relpath
-                            ));
-                            continue;
-                        }
-                        let mut snap = dwn_shared.lock().await;
-                        match confirm_prepared(&state, &prepared, &mut snap).await {
-                            Ok(ConfirmOutcome::Confirmed(id)) => {
-                                if let Ok(mut ids) = known_dwn.write() {
-                                    ids.insert(id);
-                                }
-                            }
-                            Ok(ConfirmOutcome::DryRun) => {
-                                stop_workers.store(true, Ordering::SeqCst);
-                            }
-                            Ok(ConfirmOutcome::Stopped) => {
-                                stop_workers.store(true, Ordering::SeqCst);
-                            }
-                            Err(err) => {
-                                fatal.store(true, Ordering::SeqCst);
-                                return Err(err);
-                            }
+                        if confirm_tx.send(prepared).is_err() {
+                            state.sync.log("Downtify confirmation stopped before this file was sent (the next sync links it)");
                         }
                     }
                     Ok::<(), anyhow::Error>(())
                 }));
             }
+            // Close this sender so the confirmer can drain and finish after
+            // the workers exit.
+            drop(confirm_tx);
             let mut fatal_err: Option<anyhow::Error> = None;
             for handle in handles {
                 match handle.await {
@@ -952,6 +959,12 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 }
             }
             state.sync.set_background_stop(false);
+            // Drain the batched confirmer before the download phase ends.
+            if let Err(err) = confirm_handle.await {
+                if fatal_err.is_none() {
+                    fatal_err = Some(anyhow!("download confirmer stopped: {err}"));
+                }
+            }
             // A final background pass catches changes that arrived during short
             // downloads, when the periodic loop had no time to run.
             if settings::side_sync_interval_seconds(state) > 0
@@ -1039,6 +1052,7 @@ struct DownloadSideShared {
     confirm_lock: Arc<tokio::sync::Mutex<()>>,
     dwn_shared: Arc<tokio::sync::Mutex<DwnSnapshot>>,
     known_dwn: Arc<std::sync::RwLock<HashSet<String>>>,
+    known_dwn_files: Arc<std::sync::RwLock<HashSet<String>>>,
     downloading_ids: HashSet<String>,
     stop: AtomicBool,
     wake: tokio::sync::Notify,
@@ -1119,6 +1133,15 @@ async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShar
                     if let Ok(mut ids) = shared.known_dwn.write() {
                         ids.clear();
                         ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
+                    }
+                    if let Ok(mut files) = shared.known_dwn_files.write() {
+                        files.clear();
+                        files.extend(
+                            snap.tracks
+                                .iter()
+                                .map(|t| crate::downtify::normalize_rel(&t.file))
+                                .filter(|file| !file.is_empty()),
+                        );
                     }
                     if snap.tracks.len() != before {
                         state.trace.record(
@@ -1317,6 +1340,9 @@ struct PreparedDownload {
     title: String,
     artist: String,
     duration: f64,
+    /// Downtify files known just before this file was written. A shared poll
+    /// checks new tracks against this set for each waiting file.
+    known_files_before: HashSet<String>,
 }
 
 enum PrepareOutcome {
@@ -1328,6 +1354,12 @@ enum ConfirmOutcome {
     Confirmed(String),
     DryRun,
     Stopped,
+}
+
+struct WaitingDownload {
+    prepared: PreparedDownload,
+    attempts: u32,
+    last_error: Option<String>,
 }
 
 /// Download one planned song, write the current iBroadcast tags and cover,
@@ -1415,11 +1447,37 @@ async fn prepare_download(
         title,
         artist,
         duration,
+        known_files_before: HashSet::new(),
     }))
 }
 
+/// Save the Downtify track ID for a confirmed download in its map row.
+async fn save_confirmed_download(
+    state: &Arc<AppState>,
+    prepared: &PreparedDownload,
+    dwn_id: &str,
+) -> Result<()> {
+    let _map = state.sync_map_lock.lock().await;
+    let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
+        bail!(
+            "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
+            prepared.relpath
+        );
+    };
+    row.downtify_id = dwn_id.to_string();
+    row.updated_at = now_iso();
+    if let Err(err) = state.store.set_sync_map(&row) {
+        bail!(
+            "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
+            prepared.relpath
+        );
+    }
+    state.sync.log(format!("Downtify confirmed: {} -> {dwn_id}", prepared.relpath));
+    Ok(())
+}
+
 /// Wait for Downtify to list one downloaded file and save its track ID in the
-/// map. Callers run confirmations one at a time.
+/// map. Used by Sync next song and other one-song paths.
 async fn confirm_prepared(
     state: &Arc<AppState>,
     prepared: &PreparedDownload,
@@ -1439,25 +1497,265 @@ async fn confirm_prepared(
         ConfirmWait::DryRun => return Ok(ConfirmOutcome::DryRun),
         ConfirmWait::Stopped => return Ok(ConfirmOutcome::Stopped),
     };
-    {
-        let _map = state.sync_map_lock.lock().await;
-        let Some(mut row) = state.store.get_sync_map(&prepared.track_id) else {
-            bail!(
-                "Downloaded {} and Downtify lists it as {dwn_id}, but its map entry is missing",
-                prepared.relpath
+    save_confirmed_download(state, prepared, &dwn_id).await?;
+    Ok(ConfirmOutcome::Confirmed(dwn_id))
+}
+
+/// Confirm downloaded files together. Workers send each prepared file here
+/// and start the next song. One poll of Downtify checks every waiting file, so
+/// slow rescans do not hold worker slots or one global lock across sleeps.
+async fn run_download_confirmer(
+    state: Arc<AppState>,
+    shared: Arc<DownloadSideShared>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<PreparedDownload>,
+    stop_workers: Arc<AtomicBool>,
+    circuit_open: Arc<AtomicBool>,
+    failed_msgs: Arc<Mutex<Vec<String>>>,
+) {
+    let attempts_limit = settings::downtify_confirm_attempts(&state);
+    let delay = Duration::from_millis(settings::downtify_confirm_delay_ms(&state));
+    let mut waiting: Vec<WaitingDownload> = Vec::new();
+    let mut claimed_ids: HashSet<String> = HashSet::new();
+    let mut consecutive_unconfirmed = 0usize;
+    let mut rx_closed = false;
+    let mut next_poll = tokio::time::Instant::now();
+
+    loop {
+        if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
+            stop_workers.store(true, Ordering::SeqCst);
+            for w in waiting.drain(..) {
+                state.sync.log(format!(
+                    "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
+                    w.prepared.relpath
+                ));
+            }
+            break;
+        }
+        if waiting.is_empty() {
+            if rx_closed {
+                break;
+            }
+            match rx.recv().await {
+                Some(prepared) => {
+                    waiting.push(WaitingDownload {
+                        prepared,
+                        attempts: 0,
+                        last_error: None,
+                    });
+                    next_poll = tokio::time::Instant::now();
+                }
+                None => {
+                    break;
+                }
+            }
+        }
+        // Wait for the next shared poll, taking new files as they arrive.
+        while tokio::time::Instant::now() < next_poll {
+            if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
+                break;
+            }
+            let left = next_poll.saturating_duration_since(tokio::time::Instant::now());
+            let step = left.min(Duration::from_millis(25));
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                msg = rx.recv(), if !rx_closed => match msg {
+                    Some(prepared) => waiting.push(WaitingDownload {
+                        prepared,
+                        attempts: 0,
+                        last_error: None,
+                    }),
+                    None => {
+                        rx_closed = true;
+                    }
+                }
+            }
+        }
+        if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
+            continue;
+        }
+        if waiting.is_empty() {
+            continue;
+        }
+
+        let mut confirmed: Vec<(PreparedDownload, String)> = Vec::new();
+        let mut unconfirmed: Vec<WaitingDownload> = Vec::new();
+        {
+            let _confirm = shared.confirm_lock.lock().await;
+            if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
+                continue;
+            }
+            let mut snap = shared.dwn_shared.lock().await;
+            match crate::downtify::poll_library_changes(&state, snap.cursor).await {
+                Ok(change) => {
+                    crate::downtify::apply_library_changes(&mut snap, change);
+                    let _ = crate::downtify::save_snapshot(&state, &snap);
+                    if let Ok(mut ids) = shared.known_dwn.write() {
+                        ids.clear();
+                        ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
+                    }
+                    if let Ok(mut files) = shared.known_dwn_files.write() {
+                        files.clear();
+                        files.extend(
+                            snap.tracks
+                                .iter()
+                                .map(|t| crate::downtify::normalize_rel(&t.file))
+                                .filter(|file| !file.is_empty()),
+                        );
+                    }
+                    let mut keep = Vec::new();
+                    for mut w in waiting.drain(..) {
+                        w.attempts += 1;
+                        let new_tracks: Vec<DwnTrack> = snap
+                            .tracks
+                            .iter()
+                            .filter(|t| {
+                                !w.prepared
+                                    .known_files_before
+                                    .contains(&crate::downtify::normalize_rel(&t.file))
+                            })
+                            .filter(|t| !claimed_ids.contains(&t.id))
+                            .cloned()
+                            .collect();
+                        let (found_raw, reason, candidates) = evaluate_downloaded_track(
+                            &snap,
+                            &new_tracks,
+                            &w.prepared.relpath,
+                            &w.prepared.title,
+                            &w.prepared.artist,
+                            w.prepared.duration,
+                        );
+                        let found = found_raw.filter(|id| !claimed_ids.contains(id));
+                        let data = json!({
+                            "relpath": w.prepared.relpath,
+                            "query": {
+                                "title": w.prepared.title,
+                                "artist": w.prepared.artist,
+                                "expected_duration_seconds": w.prepared.duration,
+                            },
+                            "attempt": w.attempts,
+                            "max_attempts": attempts_limit,
+                            "new_downtify_tracks": new_tracks.len(),
+                            "candidates": candidates,
+                            "chosen": &found,
+                        });
+                        if let Some(id) = found {
+                            claimed_ids.insert(id.clone());
+                            state.trace.record(
+                                "match",
+                                format!(
+                                    "Downtify confirmed download \"{} - {}\" -> {id}",
+                                    w.prepared.artist, w.prepared.title
+                                ),
+                                Some(&reason),
+                                data,
+                            );
+                            confirmed.push((w.prepared, id));
+                        } else {
+                            if w.attempts == 1 || !candidates.is_empty() || w.attempts >= attempts_limit {
+                                state.trace.record(
+                                    "match",
+                                    format!(
+                                        "Downtify search for downloaded file (attempt {}/{}): not listed yet",
+                                        w.attempts, attempts_limit
+                                    ),
+                                    Some(&reason),
+                                    data,
+                                );
+                            }
+                            if w.attempts >= attempts_limit {
+                                unconfirmed.push(w);
+                            } else {
+                                state.sync.log(format!(
+                                    "Downtify has not listed the new file yet ({}/{}): {}",
+                                    w.attempts, attempts_limit, w.prepared.relpath
+                                ));
+                                keep.push(w);
+                            }
+                        }
+                    }
+                    waiting = keep;
+                }
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let mut keep = Vec::new();
+                    for mut w in waiting.drain(..) {
+                        w.attempts += 1;
+                        w.last_error = Some(err_text.clone());
+                        if w.attempts >= attempts_limit {
+                            unconfirmed.push(w);
+                        } else {
+                            state.sync.log(format!(
+                                "Downtify library check failed ({}/{}): {err_text}",
+                                w.attempts, attempts_limit
+                            ));
+                            state.sync.log(format!(
+                                "Downtify has not listed the new file yet ({}/{}): {}",
+                                w.attempts, attempts_limit, w.prepared.relpath
+                            ));
+                            keep.push(w);
+                        }
+                    }
+                    waiting = keep;
+                }
+            }
+            drop(snap);
+            for (prepared, dwn_id) in &confirmed {
+                match save_confirmed_download(&state, prepared, dwn_id).await {
+                    Ok(()) => {
+                        if let Ok(mut ids) = shared.known_dwn.write() {
+                            ids.insert(dwn_id.clone());
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        state.sync.update(|s| s.failed += 1);
+                        state.sync.log(msg.clone());
+                        failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                    }
+                }
+            }
+        }
+        if !confirmed.is_empty() {
+            consecutive_unconfirmed = 0;
+        }
+        for w in unconfirmed {
+            let detail = match &w.last_error {
+                Some(err) => format!(" Last Downtify error: {err}."),
+                None => String::new(),
+            };
+            let msg = format!(
+                "Downtify did not report the downloaded file {} after {attempts_limit} check(s).{detail} The file and its map entry are saved; the next scan or sync will link it when Downtify lists it.",
+                w.prepared.relpath
             );
-        };
-        row.downtify_id = dwn_id.clone();
-        row.updated_at = now_iso();
-        if let Err(err) = state.store.set_sync_map(&row) {
-            bail!(
-                "Downloaded {} and Downtify lists it as {dwn_id}, but the map entry could not be saved: {err}",
-                prepared.relpath
+            state.sync.update(|s| s.failed += 1);
+            state.sync.log(msg.clone());
+            state.trace.record(
+                "error",
+                format!(
+                    "Downtify did not list the downloaded file after {attempts_limit} check(s): {}",
+                    w.prepared.relpath
+                ),
+                Some(msg.as_str()),
+                json!({
+                    "relpath": w.prepared.relpath,
+                    "title": w.prepared.title,
+                    "artist": w.prepared.artist,
+                    "attempts": attempts_limit,
+                    "last_downtify_error": w.last_error,
+                }),
             );
+            failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            consecutive_unconfirmed += 1;
+            if consecutive_unconfirmed >= 5 && !circuit_open.swap(true, Ordering::SeqCst) {
+                let msg = "Stopped downloading after 5 downloaded files in a row were not confirmed by Downtify. Check that Downtify can read the shared music folder and lists new files.".to_string();
+                state.sync.log(msg.clone());
+                failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            }
+        }
+        if !waiting.is_empty() {
+            next_poll = tokio::time::Instant::now() + delay;
         }
     }
-    state.sync.log(format!("Downtify confirmed: {} -> {}", prepared.relpath, dwn_id));
-    Ok(ConfirmOutcome::Confirmed(dwn_id))
 }
 
 /// Download one planned song, write the current iBroadcast tags and cover,
@@ -4791,7 +5089,6 @@ async fn folder_guard(state: &Arc<AppState>, snap: &DwnSnapshot, action: &str, c
 /// Checklist step 3: refresh both libraries, build the map from Downtify IDs,
 /// and match Downtify songs with iBroadcast songs. Local map writes only.
 pub async fn scan_and_link(state: &Arc<AppState>) -> Result<LinkReport> {
-    state.sync.clear_stop();
     let run_id = state.trace.begin_run("scan and link", "manual");
     match scan_and_link_inner(state).await {
         Ok(report) => Ok(report),
@@ -4811,6 +5108,7 @@ pub async fn scan_and_link(state: &Arc<AppState>) -> Result<LinkReport> {
 
 async fn scan_and_link_inner(state: &Arc<AppState>) -> Result<LinkReport> {
     let _busy = acquire_busy(state)?;
+    state.sync.clear_stop();
     if !crate::downtify::is_connected(state) {
         bail!("Step 1: add the Downtify API details first.");
     }
@@ -4863,7 +5161,6 @@ async fn scan_and_link_inner(state: &Arc<AppState>) -> Result<LinkReport> {
 
 /// Checklist step 4: run a check of both libraries and save the song status counts.
 pub async fn recheck_libraries(state: &Arc<AppState>) -> Result<RecheckReport> {
-    state.sync.clear_stop();
     let run_id = state.trace.begin_run("recheck", "manual");
     match recheck_inner(state).await {
         Ok(report) => Ok(report),
@@ -4883,6 +5180,7 @@ pub async fn recheck_libraries(state: &Arc<AppState>) -> Result<RecheckReport> {
 
 async fn recheck_inner(state: &Arc<AppState>) -> Result<RecheckReport> {
     let _busy = acquire_busy(state)?;
+    state.sync.clear_stop();
     if let Err(msg) = crate::setup::ready_to_enable(state) {
         // Step 4 itself needs steps 1 to 3 done.
         if !crate::downtify::is_connected(state) || !state.ib.connected() || state.store.get_setting(crate::setup::K_LINK).is_none() {
