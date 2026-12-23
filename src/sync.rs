@@ -2433,6 +2433,9 @@ async fn repair_downloaded_file_names(
                 snapshot = Some(snap);
             }
         }
+        if !path_changed && !title_cleaned {
+            continue;
+        }
         let old_size = dl.as_ref().map(|d| d.size).unwrap_or(row.file_size);
         let old_mtime = dl.as_ref().map(|d| d.mtime).unwrap_or(row.file_mtime);
         let meta = std::fs::metadata(&new_abs).ok();
