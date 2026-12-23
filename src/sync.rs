@@ -4340,6 +4340,73 @@ async fn build_map_row(state: &Arc<AppState>, lib: &Library, track: &Value, relp
 /// Copy `built` into `stored`, but keep any field that another writer changed
 /// after `previous` was read. A link ID in the stored row is kept when `built`
 /// has no link ID. The caller holds the map lock.
+fn merge_track_meta(previous: Option<&TrackMeta>, stored: &mut TrackMeta, built: &TrackMeta) {
+    if previous.is_none_or(|p| p.title == stored.title) {
+        stored.title = built.title.clone();
+    }
+    if previous.is_none_or(|p| p.artist == stored.artist) {
+        stored.artist = built.artist.clone();
+    }
+    if previous.is_none_or(|p| p.album == stored.album) {
+        stored.album = built.album.clone();
+    }
+    if previous.is_none_or(|p| p.album_artist == stored.album_artist) {
+        stored.album_artist = built.album_artist.clone();
+    }
+    if previous.is_none_or(|p| p.genre == stored.genre) {
+        stored.genre = built.genre.clone();
+    }
+    if previous.is_none_or(|p| p.year == stored.year) {
+        stored.year = built.year;
+    }
+    if previous.is_none_or(|p| p.track == stored.track) {
+        stored.track = built.track;
+    }
+    if previous.is_none_or(|p| p.isrc == stored.isrc) {
+        stored.isrc = built.isrc.clone();
+    }
+}
+
+fn merge_audio_props(previous: Option<&AudioProps>, stored: &mut AudioProps, built: &AudioProps) {
+    if previous.is_none_or(|p| p.format == stored.format) {
+        stored.format = built.format.clone();
+    }
+    if previous.is_none_or(|p| p.duration_ms == stored.duration_ms) {
+        stored.duration_ms = built.duration_ms;
+    }
+    if previous.is_none_or(|p| p.bitrate == stored.bitrate) {
+        stored.bitrate = built.bitrate;
+    }
+    if previous.is_none_or(|p| p.sample_rate == stored.sample_rate) {
+        stored.sample_rate = built.sample_rate;
+    }
+    if previous.is_none_or(|p| p.channels == stored.channels) {
+        stored.channels = built.channels;
+    }
+    if previous.is_none_or(|p| p.cover_hash == stored.cover_hash) {
+        stored.cover_hash = built.cover_hash.clone();
+    }
+    if previous.is_none_or(|p| p.has_cover == stored.has_cover) {
+        stored.has_cover = built.has_cover;
+    }
+}
+
+fn merge_remote_meta(previous: Option<&RemoteMeta>, stored: &mut RemoteMeta, built: &RemoteMeta) {
+    merge_track_meta(previous.map(|p| &p.meta), &mut stored.meta, &built.meta);
+    if previous.is_none_or(|p| p.album_id == stored.album_id) {
+        stored.album_id = built.album_id.clone();
+    }
+    if previous.is_none_or(|p| p.album_year == stored.album_year) {
+        stored.album_year = built.album_year;
+    }
+    if previous.is_none_or(|p| p.artwork_id == stored.artwork_id) {
+        stored.artwork_id = built.artwork_id;
+    }
+    if previous.is_none_or(|p| p.artwork_pending == stored.artwork_pending) {
+        stored.artwork_pending = built.artwork_pending;
+    }
+}
+
 fn merge_map_row(previous: Option<&SyncMapRow>, stored: &mut SyncMapRow, built: &SyncMapRow) {
     if previous.is_none_or(|p| p.relpath == stored.relpath) {
         stored.relpath = built.relpath.clone();
@@ -4361,15 +4428,9 @@ fn merge_map_row(previous: Option<&SyncMapRow>, stored: &mut SyncMapRow, built: 
     if previous.is_none_or(|p| (p.file_ctime - stored.file_ctime).abs() <= 0.001) {
         stored.file_ctime = built.file_ctime;
     }
-    if previous.is_none_or(|p| p.props == stored.props) {
-        stored.props = built.props.clone();
-    }
-    if previous.is_none_or(|p| p.local_meta == stored.local_meta) {
-        stored.local_meta = built.local_meta.clone();
-    }
-    if previous.is_none_or(|p| p.remote == stored.remote) {
-        stored.remote = built.remote.clone();
-    }
+    merge_audio_props(previous.map(|p| &p.props), &mut stored.props, &built.props);
+    merge_track_meta(previous.map(|p| &p.local_meta), &mut stored.local_meta, &built.local_meta);
+    merge_remote_meta(previous.map(|p| &p.remote), &mut stored.remote, &built.remote);
 }
 
 /// Save a map row after async work: merge into an existing row, or insert it
@@ -11014,5 +11075,31 @@ mod map_merge_tests {
         merge_map_row(None, &mut stored, &built);
         assert_eq!(stored.relpath, "new.wav");
         assert_eq!(stored.downtify_id, "dwn9");
+    }
+
+    #[test]
+    fn merge_takes_new_metadata_fields_while_keeping_a_changed_artwork_flag() {
+        let previous = row("old.wav", "dwn1", "Old");
+        let mut stored = previous.clone();
+        stored.local_meta.genre = "Rock".to_string();
+        stored.props.bitrate = 320;
+        stored.remote.artwork_pending = true;
+        let mut built = row("new.wav", "", "New");
+        built.local_meta.title = "New Title".to_string();
+        built.local_meta.genre = "Pop".to_string();
+        built.props.format = "flac".to_string();
+        built.props.bitrate = 128;
+        built.remote.meta.title = "New Remote".to_string();
+        built.remote.album_id = "album-9".to_string();
+        built.remote.artwork_id = 42;
+        merge_map_row(Some(&previous), &mut stored, &built);
+        assert_eq!(stored.local_meta.title, "New Title", "unchanged local field takes the new value");
+        assert_eq!(stored.local_meta.genre, "Rock", "changed local field is kept");
+        assert_eq!(stored.props.format, "flac", "unchanged audio field takes the new value");
+        assert_eq!(stored.props.bitrate, 320, "changed audio field is kept");
+        assert_eq!(stored.remote.meta.title, "New Remote", "unchanged remote field takes the new value");
+        assert_eq!(stored.remote.album_id, "album-9");
+        assert_eq!(stored.remote.artwork_id, 42);
+        assert!(stored.remote.artwork_pending, "changed artwork flag is kept");
     }
 }
