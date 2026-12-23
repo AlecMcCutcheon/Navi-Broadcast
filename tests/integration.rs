@@ -1692,6 +1692,82 @@ async fn setup_login_api_key_and_pages() {
 }
 
 #[tokio::test]
+async fn ibroadcast_api_proxy_forwards_and_guards() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let api_key = get_status(&ctx, &cookie).await["api_key"].as_str().unwrap().to_string();
+    let key_hdr = [("x-api-key", api_key.as_str())];
+
+    // The proxy needs auth and a connected iBroadcast account.
+    let body = json!({"mode": "gettrackuserdata", "track_id": 101});
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/proxy", Some(body.clone()), &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/proxy", Some(body.clone()), &key_hdr).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not connected: {value}");
+    connect_ib(&ctx, &cookie).await;
+
+    let items101 = vec![
+        json!({"type": "lyrics", "value": "line one"}),
+        json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"}),
+    ];
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.userdata.insert(101, items101.clone());
+        f.userdata.insert(102, vec![json!({"type": "custom", "name": "Catalog", "value": "CAT-2"})]);
+        f.api_calls.clear();
+    }
+
+    // Top-level request fields work with the API key and return the raw reply.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/proxy", Some(body), &key_hdr).await;
+    assert_eq!(status, StatusCode::OK, "proxy: {value}");
+    assert_eq!(value["result"], json!(true));
+    assert_eq!(value["userdata"], json!(items101));
+    assert!(value.get("token").is_none(), "proxy reply must not add the saved token: {value}");
+    assert!(ctx.fake.lock().unwrap().api_calls.iter().any(|m| m == "gettrackuserdata"));
+
+    // The session cookie works for the proxy too.
+    let second = json!({"mode": "gettrackuserdata", "track_id": 102});
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/proxy", Some(second), &cookie_header(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "proxy with cookie: {value}");
+    assert_eq!(value["userdata"], json!([{"type": "custom", "name": "Catalog", "value": "CAT-2"}]));
+
+    // Bad bodies, mode names and attempts to override login fields fail before
+    // any iBroadcast call is made.
+    let calls_before = ctx.fake.lock().unwrap().api_calls.len();
+    let long_mode = format!("get{}", "a".repeat(70));
+    let bad_bodies = [
+        json!([]),
+        json!({}),
+        json!({"mode": ""}),
+        json!({"mode": "../trash"}),
+        json!({"mode": "get-track"}),
+        json!({"mode": long_mode}),
+        json!({"mode": "gettrackuserdata", "token": "override"}),
+        json!({"mode": "gettrackuserdata", "user_id": "999"}),
+        json!({"mode": "gettrackuserdata", "supported_types": true}),
+        json!({"mode": "status", "client": "other"}),
+    ];
+    for bad in bad_bodies {
+        let (status, value, _) = json_call(&ctx.app, "POST", "/api/ibroadcast/proxy", Some(bad.clone()), &key_hdr).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad proxy request {bad}: {value}");
+    }
+    assert_eq!(ctx.fake.lock().unwrap().api_calls.len(), calls_before, "invalid proxy requests must not reach iBroadcast");
+
+    // An iBroadcast refusal is reported as a gateway error with its message.
+    let (status, value, _) = json_call(
+        &ctx.app,
+        "POST",
+        "/api/ibroadcast/proxy",
+        Some(json!({"mode": "gettrackuserdata", "track_id": 9999})),
+        &key_hdr,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "upstream refusal: {value}");
+    assert!(value["error"].as_str().unwrap_or("").contains("track not found"), "{value}");
+}
+
+#[tokio::test]
 async fn ibroadcast_refresh_failure_keeps_login_unless_rejected() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());

@@ -16,6 +16,19 @@ const API_RATE_LIMIT_RETRIES: u32 = 4;
 const API_RATE_LIMIT_START_GAP_MS: u64 = 150;
 const API_RATE_LIMIT_MAX_GAP_MS: u64 = 2_000;
 
+/// Request fields that the saved iBroadcast login fills itself. The API proxy
+/// refuses to let a caller override them.
+pub const PROXY_RESERVED_PARAMS: [&str; 8] = [
+    "client",
+    "version",
+    "device_name",
+    "user_agent",
+    "mode",
+    "supported_types",
+    "token",
+    "user_id",
+];
+
 const TKEY_TOKEN: &str = "ib_token";
 const TKEY_SERVER: &str = "ib_server_info";
 const TKEY_CLIENT_ID: &str = "ib_client_id";
@@ -736,6 +749,62 @@ impl IBClient {
         let base = self.cfg.api_url.trim_end_matches('/');
         let url = format!("{base}/s/API/{mode}");
         self.post_json(&url, mode, extra).await
+    }
+
+    /// True when `mode` is a safe iBroadcast API mode name to put in the URL.
+    pub fn valid_proxy_mode(mode: &str) -> bool {
+        let mut chars = mode.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && mode.len() <= 64
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    fn validate_proxy_params(params: &Map<String, Value>) -> Result<(), String> {
+        for key in PROXY_RESERVED_PARAMS {
+            if params.contains_key(key) {
+                return Err(format!(
+                    "Request may not set {key}; Navi-Broadcast fills it from the saved login"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Turn a proxy request body into the API mode and its fields. The body is
+    /// flat: `mode` plus the request fields for that iBroadcast mode.
+    pub fn parse_proxy_request(body: &Value) -> Result<(String, Value), String> {
+        let Some(obj) = body.as_object() else {
+            return Err("Request body must be a JSON object with a mode".to_string());
+        };
+        let mode = obj.get("mode").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        if mode.is_empty() {
+            return Err("Missing iBroadcast API mode".to_string());
+        }
+        if !Self::valid_proxy_mode(mode) {
+            return Err("Invalid iBroadcast API mode: use letters, digits and underscores only".to_string());
+        }
+        let mut params = obj.clone();
+        params.remove("mode");
+        Self::validate_proxy_params(&params)?;
+        Ok((mode.to_string(), Value::Object(params)))
+    }
+
+    /// Send one iBroadcast API mode with the saved account login. Callers pass
+    /// only the mode fields; the client, token and account fields are filled
+    /// from the saved connection and cannot be overridden.
+    pub async fn proxy_api_mode(&self, mode: &str, params: Value) -> Result<Value> {
+        if !Self::valid_proxy_mode(mode) {
+            bail!("invalid iBroadcast API mode");
+        }
+        let extra = match params {
+            Value::Object(map) => map,
+            Value::Null => Map::new(),
+            _ => bail!("iBroadcast proxy params must be a JSON object"),
+        };
+        if let Err(msg) = Self::validate_proxy_params(&extra) {
+            bail!("{msg}");
+        }
+        self.api_mode(mode, Value::Object(extra)).await
     }
 
     pub async fn playlist_create(&self, name: &str, tracks: &[i64], description: &str, make_public: bool) -> Result<i64> {

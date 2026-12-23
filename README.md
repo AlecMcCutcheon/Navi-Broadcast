@@ -132,6 +132,18 @@ An API key is generated automatically. It is shown in the web UI, with a **Copy*
 - the Subsonic password (with user `admin`), and
 - a bearer token for the `/api/*` endpoints (`Authorization: Bearer <key>` or `X-API-Key: <key>`).
 
+### iBroadcast API proxy
+
+With the API key you can send one iBroadcast API call through Navi-Broadcast with the saved iBroadcast login. This helps to check what iBroadcast returns for a track, for example its custom metadata:
+
+```bash
+curl -sS -X POST -H "X-API-Key: $NAVI_KEY" -H "Content-Type: application/json" \
+  -d '{"mode":"gettrackuserdata","track_id":568411395}' \
+  http://127.0.0.1:4533/api/ibroadcast/proxy
+```
+
+`POST /api/ibroadcast/proxy` takes a flat JSON body: `mode` plus the request fields for that iBroadcast mode. The reply is the iBroadcast JSON reply unchanged. Navi-Broadcast adds the saved login, token, user ID and client fields; the request may not set `client`, `version`, `device_name`, `user_agent`, `supported_types`, `token` or `user_id`. Modes may use only letters, digits and underscores. This endpoint needs the same login or API key as the other `/api/*` endpoints. It returns 409 when iBroadcast is not connected and 502 when iBroadcast refuses the call. It forwards every mode, including modes that change iBroadcast data, so use a read mode unless you mean to change the account.
+
 ### Connect Downtify
 
 In Downtify's Navidrome settings use:

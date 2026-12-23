@@ -69,6 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ibroadcast/device/start", post(api_device_start))
         .route("/api/ibroadcast/device/status", get(api_device_status))
         .route("/api/ibroadcast/disconnect", post(api_disconnect))
+        .route("/api/ibroadcast/proxy", post(api_ibroadcast_proxy))
         .route("/api/downtify/connect", post(api_downtify_connect))
         .route("/api/downtify/update", post(api_downtify_update))
         .route("/api/downtify/disconnect", post(api_downtify_disconnect))
@@ -557,6 +558,28 @@ async fn api_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let _ = state.store.delete_setting("preview_playlists");
     state.log("iBroadcast account disconnected");
     Ok(Json(json!({"ok": true})))
+}
+
+/// Forward one iBroadcast API mode with the saved account login, so scripts
+/// and the admin can check iBroadcast replies (for example gettrackuserdata to
+/// see custom metadata). The saved token is added by the iBroadcast client and
+/// never returned. Needs the normal session cookie or API key.
+async fn api_ibroadcast_proxy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect your iBroadcast account first"));
+    }
+    let (mode, params) = crate::ibclient::IBClient::parse_proxy_request(&body).map_err(ApiError::bad_request)?;
+    state
+        .ib
+        .proxy_api_mode(&mode, params)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
 }
 
 async fn api_downtify_connect(
