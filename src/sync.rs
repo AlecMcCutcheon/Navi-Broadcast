@@ -800,6 +800,10 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
             );
             let dwn_shared = Arc::new(tokio::sync::Mutex::new(dwn_snapshot));
             let failed_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            // Target paths of downloads whose file is on disk but whose map
+            // row is not saved yet. The confirmer uses these to keep another
+            // download from matching one of these files by title and artist.
+            let in_flight: Arc<std::sync::RwLock<HashSet<String>>> = Arc::new(std::sync::RwLock::new(HashSet::new()));
             let queue = Arc::new(queue);
             // While the download workers run, a background sync pass handles
             // new Downtify songs, local edits, iBroadcast edits, uploads and
@@ -810,6 +814,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 dwn_shared: dwn_shared.clone(),
                 known_dwn: known_dwn.clone(),
                 known_dwn_files: known_dwn_files.clone(),
+                in_flight: in_flight.clone(),
                 downloading_ids: queue.iter().map(|i| i.track_id.clone()).collect(),
                 stop: AtomicBool::new(false),
                 wake: tokio::sync::Notify::new(),
@@ -835,6 +840,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                 let fatal = fatal.clone();
                 let known_dwn = known_dwn.clone();
                 let known_dwn_files = known_dwn_files.clone();
+                let in_flight = in_flight.clone();
                 let failed_msgs = failed_msgs.clone();
                 let confirm_tx = confirm_tx.clone();
                 let quality = quality.clone();
@@ -896,7 +902,10 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
                             .map(|files| files.clone())
                             .unwrap_or_default();
                         state.sync.update(|s| s.active_downloads += 1);
-                        let prepared = prepare_download(&state, &lib, track, &item, &quality).await;
+                        let reservation = InflightReservation::new(in_flight.clone());
+                        reservation.reserve(&item.target);
+                        let prepared = prepare_download(&state, &lib, track, &item, &quality, Some(&reservation)).await;
+                        drop(reservation);
                         state.sync.update(|s| s.active_downloads = s.active_downloads.saturating_sub(1));
                         let mut prepared = match prepared {
                             Ok(PrepareOutcome::Prepared(p)) => p,
@@ -1053,9 +1062,75 @@ struct DownloadSideShared {
     dwn_shared: Arc<tokio::sync::Mutex<DwnSnapshot>>,
     known_dwn: Arc<std::sync::RwLock<HashSet<String>>>,
     known_dwn_files: Arc<std::sync::RwLock<HashSet<String>>>,
+    in_flight: Arc<std::sync::RwLock<HashSet<String>>>,
     downloading_ids: HashSet<String>,
     stop: AtomicBool,
     wake: tokio::sync::Notify,
+}
+
+/// Keeps a download's target paths reserved while its file is on disk but its
+/// map row is not saved yet. Drop removes the reservations.
+struct InflightReservation {
+    shared: Arc<std::sync::RwLock<HashSet<String>>>,
+    reserved: std::sync::Mutex<Vec<String>>,
+}
+
+impl InflightReservation {
+    fn new(shared: Arc<std::sync::RwLock<HashSet<String>>>) -> Self {
+        Self {
+            shared,
+            reserved: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reserve(&self, relpath: &str) {
+        let rel = crate::downtify::normalize_rel(relpath);
+        if rel.is_empty() {
+            return;
+        }
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if reserved.iter().any(|path| path == &rel) {
+            return;
+        }
+        if let Ok(mut shared) = self.shared.write() {
+            shared.insert(rel.clone());
+        }
+        reserved.push(rel);
+    }
+}
+
+impl Drop for InflightReservation {
+    fn drop(&mut self) {
+        let reserved = self.reserved.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut shared) = self.shared.write() {
+            for rel in reserved.iter() {
+                shared.remove(rel);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::InflightReservation;
+    use std::collections::HashSet;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn reservation_blocks_until_dropped() {
+        let shared = Arc::new(RwLock::new(HashSet::new()));
+        {
+            let reservation = InflightReservation::new(shared.clone());
+            reservation.reserve("Artist/Album/Artist - Song.wav");
+            reservation.reserve("Artist/Album/Artist - Song.flac");
+            reservation.reserve("Artist/Album/Artist - Song.wav");
+            let files = shared.read().unwrap();
+            assert_eq!(files.len(), 2, "each path is reserved once: {files:?}");
+            assert!(files.contains("Artist/Album/Artist - Song.wav"));
+            assert!(files.contains("Artist/Album/Artist - Song.flac"));
+        }
+        assert!(shared.read().unwrap().is_empty(), "drop removes all reservations");
+    }
 }
 
 async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<DownloadSideShared>) {
@@ -1370,8 +1445,9 @@ async fn prepare_download(
     track: &Value,
     item: &PlanItem,
     quality: &str,
+    inflight: Option<&InflightReservation>,
 ) -> Result<PrepareOutcome> {
-    let done = match download_track(state, track, &item.target, quality).await {
+    let done = match download_track(state, track, &item.target, quality, inflight).await {
         Ok(done) => done,
         Err(err) => {
             let msg = err.to_string();
@@ -1603,7 +1679,9 @@ async fn run_download_confirmer(
                         );
                     }
                     // Files that belong to another track in the sync map must
-                    // never be linked to this download.
+                    // never be linked to this download. Also collect the
+                    // paths of downloads still being prepared, before their
+                    // map rows exist.
                     let map_owners: HashMap<String, HashSet<String>> = {
                         let _map = state.sync_map_lock.lock().await;
                         let mut owners: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1615,6 +1693,11 @@ async fn run_download_confirmer(
                         }
                         owners
                     };
+                    let in_flight_files: HashSet<String> = shared
+                        .in_flight
+                        .read()
+                        .map(|files| files.clone())
+                        .unwrap_or_default();
                     let blocked_for = |track_id: &str| -> HashSet<String> {
                         map_owners
                             .iter()
@@ -1655,7 +1738,9 @@ async fn run_download_confirmer(
                                 .map(|t| t.id.clone())
                         };
                         let Some(id) = exact_id else {
-                            exact_missed.push((w, new_tracks, blocked));
+                            let mut fallback_blocked = blocked;
+                            fallback_blocked.extend(in_flight_files.iter().cloned());
+                            exact_missed.push((w, new_tracks, fallback_blocked));
                             continue;
                         };
                         claimed_ids.insert(id.clone());
@@ -1850,7 +1935,7 @@ async fn sync_one_download(
     quality: &str,
     dwn_snapshot: &mut DwnSnapshot,
 ) -> Result<OneSongResult> {
-    match prepare_download(state, lib, track, item, quality).await? {
+    match prepare_download(state, lib, track, item, quality, None).await? {
         PrepareOutcome::DownloadFailed(msg) => Ok(OneSongResult::DownloadFailed(msg)),
         PrepareOutcome::Prepared(prepared) => match confirm_prepared(state, &prepared, dwn_snapshot).await? {
             ConfirmOutcome::Confirmed(id) => Ok(OneSongResult::Confirmed(id)),
@@ -3736,7 +3821,13 @@ fn write_download_tags(path: &Path, tags: &DownloadTags) -> Result<()> {
     Ok(())
 }
 
-async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, quality: &str) -> Result<DownloadDone> {
+async fn download_track(
+    state: &Arc<AppState>,
+    track: &Value,
+    target: &str,
+    quality: &str,
+    inflight: Option<&InflightReservation>,
+) -> Result<DownloadDone> {
     let mut candidates: Vec<(&str, String)> = Vec::new();
     if quality == "128" {
         candidates.push(("128", swap_to_mp3(target)));
@@ -3774,6 +3865,9 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
     let track_title = val_str(track, "title");
     let track_artist = lib.track_artist(track);
     for (index, (q, relpath)) in candidates.into_iter().enumerate() {
+        if let Some(reservation) = inflight {
+            reservation.reserve(&relpath);
+        }
         let abs = state.cfg.music_dir.join(&relpath);
         match download_attempt(state, track, &abs, q).await {
             Ok((_, format)) => {
@@ -3787,6 +3881,9 @@ async fn download_track(state: &Arc<AppState>, track: &Value, target: &str, qual
                             &relpath_with_extension(&relpath, want),
                         );
                         let wanted_abs = state.cfg.music_dir.join(&wanted_rel);
+                        if let Some(reservation) = inflight {
+                            reservation.reserve(&wanted_rel);
+                        }
                         if let Some(parent) = wanted_abs.parent() {
                             let _ = tokio::fs::create_dir_all(parent).await;
                         }
