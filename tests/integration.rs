@@ -96,6 +96,9 @@ struct Fake {
     stream_calls: Vec<String>,
     api_calls: Vec<String>,
     dwn_tracks: Vec<Value>,
+    // Downtify library files hidden from API replies (stored relative paths).
+    hidden_dwn_files: HashSet<String>,
+    dwn_library_fetches: usize,
     // Downtify merge aliases: old track ID -> kept track ID.
     dwn_aliases: HashMap<String, String>,
     dwn_users: Vec<String>,
@@ -137,6 +140,7 @@ struct Fake {
     upload_no_id: bool,
     upload_wrong_id: bool,
     fail_upload_checksums: bool,
+    library_fetches: usize,
     library_down: bool,
     fail_library_after_upload: bool,
     fail_artwork: bool,
@@ -320,6 +324,7 @@ async fn fake_library_handler(State(fake): State<FakeRef>, headers: HeaderMap) -
     if !data.valid_tokens.contains(&header_token(&headers)) {
         return Json(json!({"result": false, "authenticated": false})).into_response();
     }
+    data.library_fetches += 1;
     if data.library_down {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"result": false, "message": "library unavailable"}))).into_response();
     }
@@ -968,6 +973,7 @@ async fn fake_dwn_library(
     if !f.dwn_open && !f.dwn_accounts_off && auth != format!("Bearer {}", f.dwn_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "login required"}))).into_response();
     }
+    f.dwn_library_fetches += 1;
     if want_refresh {
         f.dwn_events.push("refresh".to_string());
         if f.dwn_scan_delay > 0 {
@@ -979,7 +985,16 @@ async fn fake_dwn_library(
     let cursor = f.dwn_cursor;
     let full = since <= 0 || since > cursor;
     if full {
-        let tracks = with_dwn_playlists(&f.dwn_tracks, &f.dwn_playlists);
+        let visible: Vec<Value> = f
+            .dwn_tracks
+            .iter()
+            .filter(|t| {
+                let file = t["file"].as_str().unwrap_or("").trim_start_matches('/').replace('\\', "/");
+                !f.hidden_dwn_files.contains(&file)
+            })
+            .cloned()
+            .collect();
+        let tracks = with_dwn_playlists(&visible, &f.dwn_playlists);
         f.dwn_pending.clear();
         (
             StatusCode::OK,
@@ -987,8 +1002,15 @@ async fn fake_dwn_library(
         )
             .into_response()
     } else {
-        let pending = if since < cursor { std::mem::take(&mut f.dwn_pending) } else { Vec::new() };
-        let tracks = with_dwn_playlists(&pending, &f.dwn_playlists);
+        let pending: Vec<Value> = if since < cursor { std::mem::take(&mut f.dwn_pending) } else { Vec::new() };
+        let visible: Vec<Value> = pending
+            .into_iter()
+            .filter(|t| {
+                let file = t["file"].as_str().unwrap_or("").trim_start_matches('/').replace('\\', "/");
+                !f.hidden_dwn_files.contains(&file)
+            })
+            .collect();
+        let tracks = with_dwn_playlists(&visible, &f.dwn_playlists);
         (
             StatusCode::OK,
             Json(json!({"cursor": cursor, "full": false, "tracks": tracks, "deleted": []})),
