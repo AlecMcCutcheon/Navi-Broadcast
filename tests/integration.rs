@@ -8015,6 +8015,15 @@ async fn sync_settings_apply_live_and_validate() {
         assert!(err["error"].as_str().unwrap_or("").contains(expect), "{body}: {err}");
     }
 
+    // Old or unknown setting keys are ignored and leave saved settings alone.
+    let (status, ignored, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({
+        "side_sync_interval_seconds": 25,
+        "old_side_loop_enabled": true,
+        "confirm_lock_seconds": 30
+    })), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{ignored}");
+    assert_eq!(ignored["settings"]["side_sync_interval_seconds"], json!(25), "{ignored}");
+
     // A body with one bad field saves none of its fields.
     let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({
         "sync_interval_seconds": 120,
