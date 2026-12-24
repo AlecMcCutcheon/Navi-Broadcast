@@ -267,7 +267,7 @@ impl Store {
         Ok(Self { conn: Arc::new(Mutex::new(Connection::open(&db_path)?)), data_dir: data_dir.to_path_buf() })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 

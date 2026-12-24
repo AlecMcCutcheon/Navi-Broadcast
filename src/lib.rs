@@ -1,9 +1,11 @@
 pub mod app;
 pub mod config;
+pub mod coordinator;
 pub mod dedupe;
 pub mod downtify;
 pub mod folders;
 pub mod ibclient;
+pub mod jobs;
 pub mod library;
 pub mod playlists;
 pub mod settings;

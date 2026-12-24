@@ -6828,6 +6828,90 @@ async fn watchers_handle_credential_changes_while_active() {
 }
 
 #[tokio::test]
+async fn download_coordinator_persists_revalidates_and_completes_jobs() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.download_workers = 2;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let rel102 = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    let rel103 = "Low Artist/Low Album/Low Artist - Low Only Song.wav";
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 0;
+        f.dwn_tracks = vec![
+            dwn_track("t1", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+            dwn_track("t2", rel102, "Orig Song", "Second Artist", "Second Album", 1.0),
+            dwn_track("t3", rel103, "Low Only Song", "Low Artist", "Low Album", 1.0),
+            dwn_track("t7", "Local Artist/Local Album/Local Artist - Local Song.wav", "Local Song", "Local Artist", "Local Album", 1.0),
+        ];
+    }
+    complete_checklist(&ctx, &cookie).await;
+
+    // A stale queued job must be revalidated against the current watcher
+    // snapshot before any file or map write.
+    let stale = ctx
+        .state
+        .coordinator
+        .jobs()
+        .enqueue_downloads(&[(
+            "99999".to_string(),
+            "Ghost/Ghost - Missing.wav".to_string(),
+            "orig".to_string(),
+        )])
+        .unwrap();
+    let outcome = ctx
+        .state
+        .coordinator
+        .run_downloads()
+        .await
+        .expect("stale job run");
+    assert!(outcome.failed_messages.is_empty(), "{:?}", outcome.failed_messages);
+    let job = ctx.state.coordinator.jobs().get(stale[0]).expect("stale job");
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.message.contains("no longer listed"), "{job:?}");
+    assert!(ctx.fake.lock().unwrap().stream_calls.is_empty());
+    assert!(!ctx.music_dir.join("Ghost/Ghost - Missing.wav").exists());
+
+    // A real sync creates one durable job per planned download, and two
+    // workers run them. Both jobs finish with their Downtify confirmation IDs.
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["skipped"], json!(1), "{st}");
+    let jobs = ctx.state.coordinator.jobs().recent(20);
+    let job102 = jobs.iter().find(|j| j.track_id == "102").expect("job 102");
+    let job103 = jobs.iter().find(|j| j.track_id == "103").expect("job 103");
+    assert_eq!(job102.state, JobState::Completed);
+    assert_eq!(job102.relpath, rel102);
+    assert_eq!(job102.downtify_id, "t2");
+    assert_eq!(job103.state, JobState::Completed);
+    assert_eq!(job103.relpath, rel103);
+    assert_eq!(job103.downtify_id, "t3");
+    assert!(
+        jobs.iter().all(|j| j.track_id != "101"),
+        "skipped plan items must not create jobs"
+    );
+    assert!(
+        jobs.iter().all(|j| j.track_id != "99999" || j.state == JobState::Failed),
+        "the stale job stays failed"
+    );
+
+    // Jobs are durable in SQLite: a fresh Store and job store see the record.
+    let reopened = navi_broadcast::store::Store::open(&ctx.state.cfg.data_dir).expect("reopen store");
+    let stored_jobs =
+        navi_broadcast::jobs::DownloadJobStore::new(&reopened).expect("open job store");
+    let stored = stored_jobs.get(job102.id).expect("stored job");
+    assert_eq!(stored.state, JobState::Completed);
+    assert_eq!(stored.downtify_id, "t2");
+    assert_eq!(stored.relpath, rel102);
+}
+
+#[tokio::test]
 async fn scan_link_during_stopping_sync_leaves_stop_set() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
