@@ -15,9 +15,15 @@ use std::sync::Arc;
 pub async fn enqueue_plan(state: &Arc<AppState>, plan: &Plan) -> Result<Vec<i64>> {
     let jobs = state.coordinator.jobs();
     let quality = settings::download_quality(state);
+    let upload_ids = jobs.active_upload_ib_ids()?;
     let mut ids = Vec::new();
     let mut keep = HashSet::new();
     for item in plan.items.iter().filter(|i| i.action == "download") {
+        // An iBroadcast track that a waiting/finishing upload job owns must not
+        // be downloaded while that job sets its tags and map rows.
+        if upload_ids.contains(&item.track_id) {
+            continue;
+        }
         let intent = DownloadIntent::from_item(&item.track_id, &item.target, &quality);
         let key = format!("{KIND_DOWNLOAD}:{}", item.track_id);
         ids.push(jobs.enqueue(KIND_DOWNLOAD, &key, serde_json::to_value(intent)?)?);

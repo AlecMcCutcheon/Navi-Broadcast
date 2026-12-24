@@ -254,6 +254,10 @@ async fn handle_refresh(
             let lib = Arc::new(Library::from_raw(raw.clone()));
             let _generation = state.library.install_fetched(raw, lib).await;
             *last_fetch_started = Some(fetch_started);
+            let match_state = state.clone();
+            tokio::spawn(async move {
+                crate::sync::match_waiting_uploads(&match_state).await;
+            });
             Ok(true)
         }
         Err(err) => {

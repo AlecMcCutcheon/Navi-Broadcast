@@ -1,11 +1,15 @@
 //! Durable SQLite job store. The schema and in-place upgrade live here and are
 //! called from `Store::open`, so an existing `navi.db` upgrades without data loss.
 
-use crate::jobs::model::{DownloadIntent, DownloadJob, Job, JobState, KIND_DOWNLOAD};
+use crate::jobs::model::{
+    DownloadIntent, DownloadJob, Job, JobState, UploadCleanupIntent, UploadIntent, KIND_DOWNLOAD,
+    KIND_UPLOAD, KIND_UPLOAD_CLEANUP,
+};
 use crate::store::Store;
 use crate::util::{now_iso, now_unix};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -59,32 +63,173 @@ pub(crate) fn ensure_schema(conn: &mut Connection) -> Result<()> {
     let cols = table_columns(conn, "jobs")?;
     if cols.is_empty() {
         create_jobs_table(conn, "jobs")?;
-        create_jobs_indices(conn)?;
-        return Ok(());
-    }
-    let generic = cols.iter().any(|c| c == "dedupe_key") && cols.iter().any(|c| c == "payload");
-    if generic {
-        // Add any missing generic columns to a partial earlier table.
-        for (name, definition) in [
-            ("attempts", "INTEGER NOT NULL DEFAULT 0"),
-            ("not_before", "INTEGER NOT NULL DEFAULT 0"),
-            ("last_error", "TEXT NOT NULL DEFAULT ''"),
-            ("dirty", "INTEGER NOT NULL DEFAULT 0"),
-            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
-        ] {
-            if !cols.iter().any(|c| c == name) {
-                conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {name} {definition}"))?;
+    } else {
+        let generic = cols.iter().any(|c| c == "dedupe_key") && cols.iter().any(|c| c == "payload");
+        if generic {
+            // Add any missing generic columns to a partial earlier table.
+            for (name, definition) in [
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("not_before", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_error", "TEXT NOT NULL DEFAULT ''"),
+                ("dirty", "INTEGER NOT NULL DEFAULT 0"),
+                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+            ] {
+                if !cols.iter().any(|c| c == name) {
+                    conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {name} {definition}"))?;
+                }
             }
+        } else if cols.iter().any(|c| c == "track_id") {
+            migrate_legacy_download_table(conn)?;
+        } else {
+            bail!("jobs table exists with an unsupported schema: {cols:?}");
         }
-        create_jobs_indices(conn)?;
+    }
+    create_jobs_indices(conn)?;
+    migrate_legacy_upload_settings(conn)?;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct LegacyPendingUpload {
+    #[serde(default)]
+    new_id: i64,
+    #[serde(default)]
+    old_ids: Vec<i64>,
+    #[serde(default)]
+    file: String,
+}
+
+#[derive(Deserialize, Default)]
+struct LegacyUploadLeftover {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    titles: Vec<String>,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album_artist: String,
+    #[serde(default)]
+    duration: f64,
+}
+
+fn setting_value(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// One-time upgrade of the old `pending_uploads` and `upload_leftovers`
+/// settings into durable jobs. The old keys are removed after a successful
+/// parse so reopening the database does not create duplicate jobs.
+fn migrate_legacy_upload_settings(conn: &mut Connection) -> Result<()> {
+    let pending_raw = setting_value(conn, "pending_uploads");
+    let leftovers_raw = setting_value(conn, "upload_leftovers");
+    if pending_raw.is_none() && leftovers_raw.is_none() {
         return Ok(());
     }
-    if cols.iter().any(|c| c == "track_id") {
-        migrate_legacy_download_table(conn)?;
-        create_jobs_indices(conn)?;
-        return Ok(());
+    let pending: Option<std::collections::HashMap<String, LegacyPendingUpload>> = pending_raw
+        .as_deref()
+        .map(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(None);
+    let leftovers: Option<Vec<LegacyUploadLeftover>> = leftovers_raw
+        .as_deref()
+        .map(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(None);
+    let tx = conn.transaction()?;
+    let now = now_iso();
+    if let Some(pending) = pending {
+        for (dwn_id, entry) in pending {
+            if dwn_id.trim().is_empty() {
+                continue;
+            }
+            let dedupe_key = format!("{KIND_UPLOAD}:{dwn_id}");
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM jobs WHERE dedupe_key = ?1 AND state NOT IN ('done', 'cancelled') LIMIT 1",
+                    params![dedupe_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let intent = UploadIntent {
+                downtify_id: dwn_id,
+                file: entry.file,
+                new_id: entry.new_id,
+                old_ids: entry.old_ids,
+                stage: "wait".to_string(),
+                rounds: 1,
+                check_duplicate_on_send: true,
+                resumed: true,
+                ..Default::default()
+            };
+            let payload = serde_json::to_string(&intent)?;
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'waiting_external', ?3, 1, 0, ?4, 0, ?5, ?5)",
+                params![
+                    KIND_UPLOAD,
+                    format!("{KIND_UPLOAD}:{}", intent.downtify_id),
+                    payload,
+                    "Migrated pending upload; checking iBroadcast before uploading again",
+                    now,
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM settings WHERE key = 'pending_uploads'", [])?;
     }
-    bail!("jobs table exists with an unsupported schema: {cols:?}");
+    if let Some(leftovers) = leftovers {
+        let mut seen = HashSet::new();
+        for item in leftovers {
+            if item.id <= 0 || !seen.insert(item.id) {
+                continue;
+            }
+            let dedupe_key = format!("{KIND_UPLOAD_CLEANUP}:{}", item.id);
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM jobs WHERE dedupe_key = ?1 AND state NOT IN ('done', 'cancelled') LIMIT 1",
+                    params![dedupe_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let intent = UploadCleanupIntent {
+                id: item.id,
+                file: item.file,
+                titles: item.titles,
+                artist: item.artist,
+                album_artist: item.album_artist,
+                duration: item.duration,
+            };
+            let payload = serde_json::to_string(&intent)?;
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'queued', ?3, 0, 0, ?4, 0, ?5, ?5)",
+                params![
+                    KIND_UPLOAD_CLEANUP,
+                    format!("{KIND_UPLOAD_CLEANUP}:{}", intent.id),
+                    payload,
+                    "Migrated late upload copy; waiting to trash it",
+                    now,
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM settings WHERE key = 'upload_leftovers'", [])?;
+    }
+    tx.commit()?;
+    // A malformed legacy value is left harmless rather than deleted.
+    Ok(())
 }
 
 /// Upgrade the first PR #5 download-only `jobs` table into the generic schema.
@@ -265,6 +410,273 @@ impl JobStore {
             ids.push(self.enqueue(KIND_DOWNLOAD, &key, serde_json::to_value(intent)?)?);
         }
         Ok(ids)
+    }
+
+    /// Add one queued upload job. An open job for the same Downtify ID is
+    /// reused so repeated plans never create duplicate uploads.
+    pub fn enqueue_upload_new(&self, intent: &UploadIntent) -> Result<i64> {
+        let dedupe_key = format!("{KIND_UPLOAD}:{}", intent.downtify_id);
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE kind = ?1 AND dedupe_key = ?2
+                 AND state NOT IN ('done', 'cancelled', 'needs_attention') LIMIT 1",
+                params![KIND_UPLOAD, dedupe_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let payload = serde_json::to_string(intent)?;
+            let now = now_iso();
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'queued', ?3, 0, 0, '', 0, ?4, ?4)",
+                params![KIND_UPLOAD, dedupe_key, payload, now],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Add one waiting upload job (for a pending upload without a job row yet).
+    pub fn insert_upload_waiting(&self, intent: &UploadIntent, message: &str) -> Result<i64> {
+        let dedupe_key = format!("{KIND_UPLOAD}:{}", intent.downtify_id);
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE kind = ?1 AND dedupe_key = ?2
+                 AND state NOT IN ('done', 'cancelled', 'needs_attention') LIMIT 1",
+                params![KIND_UPLOAD, dedupe_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let payload = serde_json::to_string(intent)?;
+            let now = now_iso();
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'waiting_external', ?3, 1, 0, ?4, 0, ?5, ?5)",
+                params![KIND_UPLOAD, dedupe_key, payload, message, now],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn upload_jobs_in_states(&self, states: &[JobState]) -> Result<Vec<Job>> {
+        self.jobs_in_states(KIND_UPLOAD, states)
+    }
+
+    pub fn waiting_upload_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_in_states(KIND_UPLOAD, &[JobState::WaitingExternal])
+    }
+
+    pub fn queued_upload_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_in_states(KIND_UPLOAD, &[JobState::Queued, JobState::RetryWait])
+    }
+
+    pub fn open_upload_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_in_states(
+            KIND_UPLOAD,
+            &[
+                JobState::Queued,
+                JobState::Running,
+                JobState::WaitingExternal,
+                JobState::RetryWait,
+            ],
+        )
+    }
+
+    pub fn running_upload_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_in_states(KIND_UPLOAD, &[JobState::Running])
+    }
+
+    pub fn has_open_uploads(&self) -> Result<bool> {
+        let count: i64 = self.store.db().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind = ?1 AND state IN ('queued', 'running', 'waiting_external', 'retry_wait')",
+            params![KIND_UPLOAD],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn active_upload_ib_ids(&self) -> Result<HashSet<String>> {
+        let jobs = self.jobs_in_states(
+            KIND_UPLOAD,
+            &[
+                JobState::Queued,
+                JobState::Running,
+                JobState::WaitingExternal,
+                JobState::RetryWait,
+            ],
+        )?;
+        let mut out = HashSet::new();
+        for job in jobs {
+            if let Some(intent) = job.upload_intent() {
+                for id in intent.candidate_ids() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn claim_next_upload(&self) -> Result<Option<Job>> {
+        self.claim_next_queued(KIND_UPLOAD)
+    }
+
+    /// Claim one specific queued upload job (used by the watcher when no
+    /// upload batch is active). Returns None when a batch already claimed it.
+    pub fn claim_upload_job(&self, id: i64) -> Result<Option<Job>> {
+        let now = now_iso();
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?2
+             WHERE id = ?1 AND kind = ?3 AND state = 'queued'",
+            params![id, now, KIND_UPLOAD],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        self.get_job(id)
+    }
+
+    pub fn mark_upload_waiting_external(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<()> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'waiting_external', payload = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'running'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        if changed != 1 {
+            bail!("running upload job {id} was not found for waiting confirmation");
+        }
+        Ok(())
+    }
+
+    pub fn mark_upload_recovered_queued(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<()> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', payload = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'running'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        if changed != 1 {
+            bail!("running upload job {id} was not found for recovery");
+        }
+        Ok(())
+    }
+
+    pub fn update_waiting_upload(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET payload = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'waiting_external'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn requeue_upload_for_finish(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', payload = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'waiting_external'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn requeue_upload_for_send(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', payload = ?2, last_error = ?3, not_before = 0, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state IN ('waiting_external', 'retry_wait')",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn promote_upload_retry_to_queued(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', payload = ?2, last_error = ?3, not_before = 0, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'retry_wait'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn promote_upload_retry_to_waiting(&self, id: i64, intent: &UploadIntent, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'waiting_external', payload = ?2, last_error = ?3, not_before = 0, updated_at = ?4
+             WHERE id = ?1 AND kind = ?5 AND state = 'retry_wait'",
+            params![id, serde_json::to_string(intent)?, message, now_iso(), KIND_UPLOAD],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn mark_upload_retry_wait(&self, id: i64, intent: &UploadIntent, not_before: i64, message: &str) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'retry_wait', payload = ?2, not_before = ?3, last_error = ?4, dirty = 0, updated_at = ?5
+             WHERE id = ?1 AND kind = ?6 AND state NOT IN ('done', 'cancelled')",
+            params![
+                id,
+                serde_json::to_string(intent)?,
+                not_before,
+                message,
+                now_iso(),
+                KIND_UPLOAD,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn mark_done_payload(&self, id: i64, payload: &Value, message: &str) -> Result<()> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'done', payload = ?2, last_error = ?3, dirty = 0, updated_at = ?4
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
+            params![id, serde_json::to_string(payload)?, message, now_iso()],
+        )?;
+        if changed != 1 {
+            bail!("job {id} is already finished or cancelled");
+        }
+        Ok(())
+    }
+
+    pub fn enqueue_upload_cleanup(&self, intent: &UploadCleanupIntent) -> Result<i64> {
+        let dedupe_key = format!("{KIND_UPLOAD_CLEANUP}:{}", intent.id);
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM jobs WHERE dedupe_key = ?1 AND state NOT IN ('done', 'cancelled') LIMIT 1",
+                params![dedupe_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let payload = serde_json::to_string(intent)?;
+            let now = now_iso();
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'queued', ?3, 0, 0, '', 0, ?4, ?4)",
+                params![KIND_UPLOAD_CLEANUP, dedupe_key, payload, now],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn open_upload_cleanup_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_in_states(
+            KIND_UPLOAD_CLEANUP,
+            &[JobState::Queued, JobState::Running, JobState::WaitingExternal, JobState::RetryWait],
+        )
     }
 
     pub fn get_job(&self, id: i64) -> Result<Option<Job>> {
@@ -507,15 +919,8 @@ impl JobStore {
     }
 
     pub fn mark_done(&self, id: i64, intent: &DownloadIntent, message: &str) -> Result<()> {
-        let changed = self.store.db().execute(
-            "UPDATE jobs SET state = 'done', payload = ?2, last_error = ?3, dirty = 0, updated_at = ?4
-             WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
-            params![id, serde_json::to_string(intent)?, message, now_iso()],
-        )?;
-        if changed != 1 {
-            bail!("download job {id} is already finished or cancelled");
-        }
-        Ok(())
+        let payload = serde_json::to_value(intent)?;
+        self.mark_done_payload(id, &payload, message)
     }
 
     pub fn mark_cancelled(&self, id: i64, message: &str) -> Result<()> {

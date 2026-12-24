@@ -11785,3 +11785,243 @@ async fn multiple_subsonic_writers_keep_all_playlist_changes() {
     assert_eq!(f.playlists[&mix2_id].tracks, vec![102, 103], "created Mix 2 keeps its songs");
     assert_eq!(f.playlists[&claire_id].tracks, vec![road_id], "folder still holds only Road Trip");
 }
+
+#[tokio::test]
+async fn downloads_proceed_while_upload_waits_for_ibroadcast() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 0;
+        cfg.upload_confirm_timeout_ms = 5_000;
+        cfg.upload_confirm_interval_ms = 20;
+        cfg.pending_upload_retry_seconds = 3600;
+        cfg.download_workers = 1;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    // Keep the extra local song out of this test so only the waiting song is
+    // uploaded; the two missing iBroadcast songs are the downloads.
+    let _ = std::fs::remove_file(ctx.music_dir.join("Local Artist/Local Album/Local Artist - Local Song.wav"));
+    let rel = "Shared Only/Album W/Shared Only - Waiting Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 490.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.hide_new_upload_checks = 1_000_000;
+        f.hide_uploaded_matching = "Waiting Song".to_string();
+        f.stream_delay_ms = 400;
+        f.dwn_tracks = vec![dwn_track(
+            "t_wait",
+            rel,
+            "Waiting Song",
+            "Shared Only",
+            "Album W",
+            1.0,
+        )];
+    }
+    complete_checklist(&ctx, &cookie).await;
+
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = ctx.state.coordinator.jobs();
+    let mut waiting_id = None;
+    let mut saw_both = false;
+    for _ in 0..200 {
+        let waiting = jobs.waiting_upload_jobs().unwrap_or_default();
+        let streaming = !ctx.fake.lock().unwrap().stream_calls.is_empty();
+        if let Some(job) = waiting.first() {
+            waiting_id = Some(job.id);
+        }
+        if !waiting.is_empty() && streaming {
+            saw_both = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_both, "downloads must start while the hidden upload is waiting_external");
+    let waiting_id = waiting_id.expect("waiting upload job id");
+    assert_eq!(jobs.get_job(waiting_id).unwrap().expect("waiting job").state, JobState::WaitingExternal);
+
+    ctx.fake.lock().unwrap().hidden_uploads.clear();
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    assert_eq!(st["sync"]["uploaded_to_ibroadcast"], json!(1), "{st}");
+    let f = ctx.fake.lock().unwrap();
+    assert_eq!(f.upload_calls.len(), 1, "one upload, no re-upload while downloads ran: {:?}", f.upload_calls);
+    drop(f);
+    let job = jobs.get_job(waiting_id).unwrap().expect("finished upload job");
+    assert_eq!(job.state, JobState::Done, "{job:?}");
+    let intent = job.upload_intent().expect("upload intent");
+    let row = ctx
+        .state
+        .store
+        .get_sync_map(&intent.effective_id().to_string())
+        .expect("waiting upload mapped after downloads");
+    assert_eq!(row.downtify_id, "t_wait");
+    assert_eq!(ctx.state.store.get_setting("pending_uploads"), None);
+}
+
+#[tokio::test]
+async fn restart_while_upload_waits_does_not_upload_again() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 0;
+        cfg.upload_confirm_timeout_ms = 10_000;
+        cfg.upload_confirm_interval_ms = 20;
+        cfg.pending_upload_retry_seconds = 3600;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    let rel = "Shared Only/Album R/Shared Only - Restart Song.wav";
+    let abs = ctx.music_dir.join(rel);
+    std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+    std::fs::write(&abs, make_wav(1, 510.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.hide_new_upload_checks = 1_000_000;
+        f.hide_uploaded_matching = "Restart Song".to_string();
+        f.dwn_scan = false;
+        f.dwn_tracks = vec![dwn_track(
+            "t_restart",
+            rel,
+            "Restart Song",
+            "Shared Only",
+            "Album R",
+            1.0,
+        )];
+    }
+    complete_checklist(&ctx, &cookie).await;
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = ctx.state.coordinator.jobs();
+    let mut waiting = None;
+    for _ in 0..200 {
+        if let Some(job) = jobs.waiting_upload_jobs().unwrap_or_default().into_iter().next() {
+            if job.upload_intent().map(|i| i.new_id > 0).unwrap_or(false) {
+                waiting = Some(job);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let waiting = waiting.expect("upload job waiting for iBroadcast");
+    let waiting_id = waiting.id;
+    let reply_id = waiting.upload_intent().unwrap().new_id;
+
+    // Restart on the same data and music folders while the upload is waiting.
+    let state2 = AppState::build(ctx.state.cfg.clone()).expect("restart app state");
+    let jobs2 = state2.coordinator.jobs();
+    let recovered = jobs2.get_job(waiting_id).expect("recovered upload job").expect("job row");
+    assert_eq!(recovered.state, JobState::WaitingExternal, "waiting job survives restart: {recovered:?}");
+    assert_eq!(recovered.upload_intent().unwrap().new_id, reply_id);
+    assert_eq!(recovered.upload_intent().unwrap().file, rel);
+
+    // The restarted app's watcher finishes the pending upload without sending
+    // the audio again.
+    ctx.fake.lock().unwrap().hidden_uploads.clear();
+    let mut done = false;
+    for _ in 0..200 {
+        if let Some(job) = jobs2.get_job(waiting_id).unwrap() {
+            if job.state == JobState::Done {
+                done = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(done, "restarted app must finish the waiting upload");
+    assert_eq!(ctx.fake.lock().unwrap().upload_calls.len(), 1, "restart must not upload again");
+    let row = state2
+        .store
+        .get_sync_map(&reply_id.to_string())
+        .expect("waiting upload mapped after restart");
+    assert_eq!(row.downtify_id, "t_restart");
+    assert_eq!(state2.store.get_setting("pending_uploads"), None);
+}
+
+#[tokio::test]
+async fn old_navi_db_with_pending_uploads_migrates_to_upload_jobs() {
+    use navi_broadcast::jobs::{JobStore, JobState};
+    use navi_broadcast::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let pending = json!({
+        "t_old": {
+            "new_id": 2001,
+            "old_ids": [1999],
+            "file": "Old Artist/Old Album/Old Artist - Old Song.wav"
+        }
+    });
+    let leftovers = json!([{
+        "id": 2050,
+        "file": "Old Artist/Old Album/Old Artist - Old Song.wav",
+        "titles": ["Old Song"],
+        "artist": "Old Artist",
+        "album_artist": "Old Artist",
+        "duration": 1.0
+    }]);
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("navi.db")).unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('pending_uploads', ?1)",
+            rusqlite::params![pending.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('upload_leftovers', ?1)",
+            rusqlite::params![leftovers.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(data_dir).expect("open old navi.db");
+    let jobs = JobStore::new(&store).expect("migrated job store");
+    let waiting = jobs.waiting_upload_jobs().expect("waiting upload jobs");
+    assert_eq!(waiting.len(), 1, "pending upload migrated: {waiting:?}");
+    let waiting_job = &waiting[0];
+    assert_eq!(waiting_job.state, JobState::WaitingExternal);
+    let intent = waiting_job.upload_intent().expect("migrated upload intent");
+    assert_eq!(intent.downtify_id, "t_old");
+    assert_eq!(intent.new_id, 2001);
+    assert_eq!(intent.old_ids, vec![1999]);
+    assert_eq!(intent.file, "Old Artist/Old Album/Old Artist - Old Song.wav");
+    assert_eq!(intent.stage, "wait");
+    assert_eq!(intent.rounds, 1);
+    assert!(intent.resumed);
+    assert!(intent.check_duplicate_on_send);
+
+    let cleanups = jobs.open_upload_cleanup_jobs().expect("upload cleanup jobs");
+    assert_eq!(cleanups.len(), 1, "upload leftover migrated: {cleanups:?}");
+    assert_eq!(cleanups[0].state, JobState::Queued);
+    let cleanup = cleanups[0].upload_cleanup_intent().expect("cleanup intent");
+    assert_eq!(cleanup.id, 2050);
+    assert_eq!(cleanup.file, "Old Artist/Old Album/Old Artist - Old Song.wav");
+    assert_eq!(cleanup.titles, vec!["Old Song".to_string()]);
+    assert_eq!(cleanup.artist, "Old Artist");
+    assert_eq!(cleanup.duration, 1.0);
+
+    assert_eq!(store.get_setting("pending_uploads"), None, "old pending_uploads setting removed");
+    assert_eq!(store.get_setting("upload_leftovers"), None, "old upload_leftovers setting removed");
+    drop(jobs);
+    drop(store);
+
+    // Opening the same database again must not duplicate the migrated jobs.
+    let reopened = Store::open(data_dir).expect("reopen migrated store");
+    let jobs2 = JobStore::new(&reopened).expect("reopen migrated jobs");
+    assert_eq!(jobs2.waiting_upload_jobs().unwrap().len(), 1);
+    assert_eq!(jobs2.open_upload_cleanup_jobs().unwrap().len(), 1);
+}
