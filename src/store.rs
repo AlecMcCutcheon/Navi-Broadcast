@@ -138,6 +138,17 @@ pub struct UserdataCacheRow {
     pub checked_at: i64,
 }
 
+/// A pushed ISRC that iBroadcast has not shown yet. Later checks confirm it,
+/// reschedule it, or settle it so the same value is not pushed forever.
+#[derive(Clone, Debug, Default)]
+pub struct IsrcConfirmationRow {
+    pub isrc: String,
+    pub attempts: i64,
+    pub next_check_at: i64,
+    pub settled: bool,
+    pub created_at: i64,
+}
+
 /// One mapped song: iBroadcast track id <-> local file in the shared folder.
 #[derive(Clone, Debug)]
 pub struct SyncMapRow {
@@ -218,6 +229,14 @@ impl Store {
                 track_id TEXT PRIMARY KEY,
                 isrc TEXT NOT NULL DEFAULT '',
                 checked_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS isrc_confirmations (
+                track_id TEXT PRIMARY KEY,
+                isrc TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_check_at INTEGER NOT NULL DEFAULT 0,
+                settled INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mirror_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -527,8 +546,98 @@ impl Store {
     }
 
     pub fn clear_userdata_cache(&self) -> Result<()> {
-        self.db().execute("DELETE FROM track_userdata_cache", [])?;
+        let db = self.db();
+        db.execute("DELETE FROM track_userdata_cache", [])?;
+        db.execute("DELETE FROM isrc_confirmations", [])?;
         Ok(())
+    }
+
+    pub fn all_isrc_confirmations(&self) -> HashMap<String, IsrcConfirmationRow> {
+        let mut out = HashMap::new();
+        let db = self.db();
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT track_id, isrc, attempts, next_check_at, settled, created_at FROM isrc_confirmations",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    IsrcConfirmationRow {
+                        isrc: r.get(1)?,
+                        attempts: r.get(2)?,
+                        next_check_at: r.get(3)?,
+                        settled: r.get::<_, i64>(4)? != 0,
+                        created_at: r.get(5)?,
+                    },
+                ))
+            }) {
+                for (track_id, row) in rows.flatten() {
+                    out.insert(track_id, row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_isrc_confirmation(&self, track_id: &str) -> Option<IsrcConfirmationRow> {
+        self.db()
+            .query_row(
+                "SELECT isrc, attempts, next_check_at, settled, created_at FROM isrc_confirmations WHERE track_id = ?1",
+                params![track_id],
+                |r| {
+                    Ok(IsrcConfirmationRow {
+                        isrc: r.get(0)?,
+                        attempts: r.get(1)?,
+                        next_check_at: r.get(2)?,
+                        settled: r.get::<_, i64>(3)? != 0,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_isrc_confirmation(
+        &self,
+        track_id: &str,
+        isrc: &str,
+        attempts: i64,
+        next_check_at: i64,
+        settled: bool,
+    ) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO isrc_confirmations(track_id, isrc, attempts, next_check_at, settled, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_id) DO UPDATE SET isrc = excluded.isrc, attempts = excluded.attempts,
+             next_check_at = excluded.next_check_at, settled = excluded.settled",
+            params![
+                track_id,
+                isrc,
+                attempts,
+                next_check_at,
+                if settled { 1 } else { 0 },
+                now_unix()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_isrc_confirmation(&self, track_id: &str) {
+        let _ = self
+            .db()
+            .execute("DELETE FROM isrc_confirmations WHERE track_id = ?1", params![track_id]);
+    }
+
+    pub fn has_due_isrc_confirmation(&self, now: i64) -> bool {
+        self.db()
+            .query_row(
+                "SELECT COUNT(*) FROM isrc_confirmations WHERE settled = 0 AND next_check_at <= ?1",
+                params![now],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0
     }
 
     pub fn get_sync_map(&self, track_id: &str) -> Option<SyncMapRow> {

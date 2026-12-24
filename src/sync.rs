@@ -300,6 +300,16 @@ pub fn start_scheduler(state: Arc<AppState>) {
                 *state.sync.last_finish_unix.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_unix());
                 continue;
             }
+            // Confirm pushed ISRC values that iBroadcast has not shown yet.
+            // This is a small read-only pass, so a late value does not wait for
+            // the next full sync and an unconfirmed value is not pushed again.
+            if two_way_enabled(&state)
+                && !state.sync.status().running
+                && state.store.has_due_isrc_confirmation(now_unix())
+            {
+                let lib = state.library.snapshot();
+                fetch_remote_custom_meta(&state, &lib, false).await;
+            }
             let paused = auto_sync_paused(&state);
             if manual {
                 state.sync.update(|s| s.queued = false);

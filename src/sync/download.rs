@@ -457,6 +457,16 @@ async fn push_custom_isrc(state: &Arc<AppState>, track_id: i64, isrc: &str) -> R
     if isrc.is_empty() {
         return Ok(());
     }
+    // Space custom ISRC writes so a large batch does not hit iBroadcast rate
+    // limits. The first write starts at once.
+    {
+        let mut next = state.isrc_push_next.lock().await;
+        let now = tokio::time::Instant::now();
+        if *next > now {
+            tokio::time::sleep_until(*next).await;
+        }
+        *next = tokio::time::Instant::now() + Duration::from_millis(state.cfg.isrc_push_gap_ms);
+    }
     let items = state.ib.get_track_userdata(track_id).await?;
     let updated = userdata_with_isrc(&items, isrc);
     state.ib.update_track_userdata(track_id, &updated).await?;
@@ -471,6 +481,32 @@ const CUSTOM_ISRC_CACHE_TTL_SECS: i64 = 12 * 3600;
 /// unchecked and stale songs are read first; songs with an ISRC on either side
 /// go before the rest.
 const CUSTOM_ISRC_FETCH_BUDGET: usize = 250;
+/// Deferred ISRC confirmation checks after a push. iBroadcast can show a new
+/// custom field a little later, so a missing value is checked again before it
+/// is treated as lost; after three empty checks it is settled and not pushed
+/// in a loop.
+const ISRC_CONFIRM_MAX_CHECKS: i64 = 3;
+
+fn isrc_confirm_delay_secs(attempts: i64) -> i64 {
+    match attempts {
+        0 => 20,
+        1 => 60,
+        _ => 120,
+    }
+}
+
+/// Remember a pushed ISRC until iBroadcast shows it, so later sync passes can
+/// confirm it without sending the same write again.
+fn schedule_isrc_confirmation(state: &AppState, track_id: &str, isrc: &str) {
+    let isrc = isrc.trim();
+    if isrc.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    let _ = state
+        .store
+        .set_isrc_confirmation(track_id, isrc, 0, now + isrc_confirm_delay_secs(0), false);
+}
 
 fn cached_custom_meta(state: &AppState) -> HashMap<String, String> {
     state
@@ -505,11 +541,13 @@ async fn fetch_remote_custom_meta(
 ) -> HashMap<String, String> {
     let map = state.store.all_sync_map();
     let cache = state.store.all_userdata_cache();
+    let confirmations = state.store.all_isrc_confirmations();
     let now = now_unix();
     let mut out: HashMap<String, String> = HashMap::new();
-    // (track id, iBroadcast id, sort group, checked_at): group 0 = has an ISRC
-    // on either side, group 1 = no ISRC seen yet.
-    let mut refresh: Vec<(String, i64, bool, i64)> = Vec::new();
+    // (track id, iBroadcast id, sort group, checked_at): group 0 = due ISRC
+    // confirmation, group 1 = has an ISRC on either side, group 2 = no ISRC
+    // seen yet.
+    let mut refresh: Vec<(String, i64, u8, i64)> = Vec::new();
     for (tid, row) in &map {
         let Some(track) = lib.track(tid) else { continue };
         if !Library::is_playable(track) {
@@ -525,7 +563,12 @@ async fn fetch_remote_custom_meta(
                 out.insert(tid.clone(), c.isrc.clone());
             }
         }
+        let pending_due = confirmations
+            .get(tid)
+            .map(|c| !c.settled && c.next_check_at <= now)
+            .unwrap_or(false);
         let fresh = !force_stale
+            && !pending_due
             && entry
                 .map(|c| c.checked_at > 0 && now.saturating_sub(c.checked_at) < CUSTOM_ISRC_CACHE_TTL_SECS)
                 .unwrap_or(false);
@@ -533,7 +576,14 @@ async fn fetch_remote_custom_meta(
             continue;
         }
         let has_isrc = !row.local_meta.isrc.trim().is_empty() || !row.remote.meta.isrc.trim().is_empty();
-        refresh.push((tid.clone(), id, !has_isrc, entry.map(|c| c.checked_at).unwrap_or(0)));
+        let group = if pending_due {
+            0
+        } else if has_isrc {
+            1
+        } else {
+            2
+        };
+        refresh.push((tid.clone(), id, group, entry.map(|c| c.checked_at).unwrap_or(0)));
     }
     refresh.sort_by(|a, b| (a.2, a.3, &a.0).cmp(&(b.2, b.3, &b.0)));
     refresh.truncate(CUSTOM_ISRC_FETCH_BUDGET);
@@ -570,6 +620,48 @@ async fn fetch_remote_custom_meta(
         match res {
             Ok(items) => {
                 let isrc = isrc_from_userdata(&items);
+                if let Some(p) = confirmations.get(&tid) {
+                    if !isrc.is_empty() {
+                        // iBroadcast has an ISRC now. When it is the value that
+                        // was pushed, accept it and move the remote baseline.
+                        if isrc.trim() == p.isrc.trim() {
+                            let confirmed = isrc.trim().to_string();
+                            let _ = state.store.update_sync_map(&tid, |row| {
+                                if row.remote.meta.isrc == confirmed {
+                                    return false;
+                                }
+                                row.remote.meta.isrc = confirmed.clone();
+                                true
+                            });
+                            let label = map
+                                .get(&tid)
+                                .map(|r| format!("{} - {}", r.local_meta.artist, r.local_meta.title))
+                                .unwrap_or_else(|| tid.clone());
+                            state.sync.log(format!("iBroadcast confirmed the ISRC for {label}"));
+                        }
+                        state.store.delete_isrc_confirmation(&tid);
+                    } else if !p.settled && p.next_check_at <= now {
+                        let attempts = p.attempts + 1;
+                        let label = map
+                            .get(&tid)
+                            .map(|r| format!("{} - {}", r.local_meta.artist, r.local_meta.title))
+                            .unwrap_or_else(|| tid.clone());
+                        if attempts >= ISRC_CONFIRM_MAX_CHECKS {
+                            let _ = state.store.set_isrc_confirmation(&tid, &p.isrc, attempts, now, true);
+                            state.sync.log(format!(
+                                "iBroadcast did not show the ISRC for {label} after {attempts} checks; it will not be retried unless the local ISRC changes"
+                            ));
+                        } else {
+                            let _ = state.store.set_isrc_confirmation(
+                                &tid,
+                                &p.isrc,
+                                attempts,
+                                now + isrc_confirm_delay_secs(attempts),
+                                false,
+                            );
+                        }
+                    }
+                }
                 out.insert(tid.clone(), isrc.clone());
                 cache_rows.push((tid, isrc, now));
             }
@@ -581,6 +673,13 @@ async fn fetch_remote_custom_meta(
                 }
                 if first_error.is_none() {
                     first_error = Some(msg);
+                }
+                // A failed read is not a check; try the pending value again
+                // later instead of checking on every scheduler tick.
+                if let Some(p) = confirmations.get(&tid) {
+                    if !p.settled && p.next_check_at <= now {
+                        let _ = state.store.set_isrc_confirmation(&tid, &p.isrc, p.attempts, now + 30, false);
+                    }
                 }
             }
         }

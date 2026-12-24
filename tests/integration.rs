@@ -1491,6 +1491,7 @@ async fn setup_ctx_with(tweak: impl FnOnce(&mut Config)) -> Ctx {
     cfg.upload_confirm_interval_ms = 15;
     cfg.pending_upload_retry_seconds = 3600;
     cfg.ib_rate_limit_pause_ms = 100;
+    cfg.isrc_push_gap_ms = 0;
     cfg.ib_refresh_retry_ms = 60;
     cfg.download_workers = 1;
     cfg.playlist_sync_interval_seconds = 0;
@@ -3784,7 +3785,7 @@ async fn isrc_update_retries_rate_limit_and_confirms() {
 }
 
 #[tokio::test]
-async fn unconfirmed_isrc_update_retries_for_untouched_file() {
+async fn unconfirmed_isrc_update_is_reconfirmed_without_retrying_write() {
     let ctx = setup_ctx().await;
     sync::start_scheduler(ctx.state.clone());
     let cookie = setup_admin(&ctx).await;
@@ -3798,42 +3799,130 @@ async fn unconfirmed_isrc_update_retries_for_untouched_file() {
         tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
     });
     ctx.fake.lock().unwrap().drop_next_userdata_update = true;
-    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
-    assert_eq!(st["sync"]["update_failed"], json!(1), "unconfirmed write must be reported: {st}");
-    assert_eq!(st["sync"]["metadata_updated"], json!(0), "unconfirmed write must not count as updated: {st}");
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "accepted write must count as updated: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "unconfirmed ISRC must not fail the sync: {st}");
     let row = ctx.state.store.get_sync_map("102").unwrap();
     assert_eq!(row.local_meta.isrc, "USRC17607839");
-    assert_eq!(row.remote.meta.isrc, "");
+    assert_eq!(row.remote.meta.isrc, "", "remote baseline waits for confirmation");
+    let pending = ctx.state.store.get_isrc_confirmation("102").expect("pending ISRC confirmation");
+    assert_eq!(pending.isrc, "USRC17607839");
+    assert!(!pending.settled);
+    assert!(pending.next_check_at > 0);
     assert!(!ctx.fake.lock().unwrap().userdata.get(&102).map(|u| u.iter().any(|v| v.get("value") == Some(&json!("USRC17607839")))).unwrap_or(false));
 
-    // The next full sync will retry the unconfirmed ISRC, so Changes to sync
-    // must list and count it even though the local file did not change again.
+    // Nothing is planned again while the check is pending.
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
-    let preview_items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
-    assert_eq!(preview_items.len(), 1, "pending ISRC retry must appear in preview: {preview}");
-    assert_eq!(preview_items[0]["action"], json!("metadata"), "{:?}", preview_items[0]);
-    assert_eq!(preview_items[0]["direction"], json!("to_ibroadcast"), "{:?}", preview_items[0]);
-    let fields: Vec<&str> = preview_items[0]["fields"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-    assert_eq!(fields, vec!["isrc"], "preview fields: {fields:?}");
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "pending check must not be planned as a retry: {preview}");
 
-    // Without a cached iBroadcast value, preview still shows the ISRC work as
-    // pending instead of returning to zero.
-    ctx.state.store.set_userdata_cache("102", "", 0).unwrap();
-    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
-    let preview_items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
-    assert_eq!(preview_items.len(), 1, "unchecked remote ISRC must appear in preview: {preview}");
-    assert_eq!(preview_items[0]["detail"], json!("isrc (remote check pending)"), "{:?}", preview_items[0]);
-
-    // The file is not touched now, but the saved remote baseline is still empty,
-    // so the next sync sends and confirms the local ISRC.
+    // Before the check is due, the write is not sent again.
+    ctx.fake.lock().unwrap().api_calls.clear();
     let st = trigger_and_wait(&ctx, &cookie, "completed").await;
-    assert_eq!(st["sync"]["metadata_updated"], json!(1), "retry must confirm: {st}");
-    assert_eq!(st["sync"]["update_failed"], json!(0), "retry must not fail: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    assert!(
+        !ctx.fake.lock().unwrap().api_calls.iter().any(|m| m == "update_track"),
+        "pending ISRC must not be written again"
+    );
+
+    // iBroadcast often stores custom metadata a little later. A due check
+    // confirms the value without sending the update again.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.userdata.insert(
+            102,
+            vec![
+                json!({"type": "lyrics", "value": "line one"}),
+                json!({"type": "custom", "name": "Catalog", "value": "CAT-1"}),
+                json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"}),
+            ],
+        );
+        f.api_calls.clear();
+    }
+    ctx.state
+        .store
+        .set_isrc_confirmation("102", "USRC17607839", pending.attempts, 0, false)
+        .unwrap();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "sync: {st}");
+    assert!(ctx.state.store.get_isrc_confirmation("102").is_none(), "confirmed ISRC leaves the pending list");
     let row = ctx.state.store.get_sync_map("102").unwrap();
     assert_eq!(row.remote.meta.isrc, "USRC17607839");
-    assert!(ctx.fake.lock().unwrap().userdata.get(&102).unwrap().iter().any(|v| v == &json!({"type": "custom", "name": "ISRC", "value": "USRC17607839"})));
+    assert!(
+        !ctx.fake.lock().unwrap().api_calls.iter().any(|m| m == "update_track"),
+        "confirmation must only read"
+    );
     let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
-    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "confirmed ISRC retry must leave the preview: {preview}");
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "nothing left: {preview}");
+}
+
+#[tokio::test]
+async fn unconfirmed_isrc_is_settled_after_bounded_checks() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "sync: {st}");
+    let path102 = ctx.music_dir.join("Second Artist").join("Second Album").join("Second Artist - Orig Song.wav");
+    edit_tags(&path102, |tag| {
+        tag.insert_text(ItemKey::Isrc, "USRC17607839".to_string());
+    });
+    ctx.fake.lock().unwrap().drop_next_userdata_update = true;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+
+    // Each due check reads iBroadcast again. After the third empty check the
+    // value is settled and no more writes or checks happen by themselves.
+    for check in 1..=3 {
+        let p = ctx.state.store.get_isrc_confirmation("102").expect("pending ISRC");
+        ctx.state
+            .store
+            .set_isrc_confirmation("102", &p.isrc, p.attempts, 0, p.settled)
+            .unwrap();
+        ctx.fake.lock().unwrap().api_calls.clear();
+        let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+        assert_eq!(st["sync"]["update_failed"], json!(0), "check {check}: {st}");
+        assert_eq!(st["sync"]["metadata_updated"], json!(0), "check {check}: {st}");
+        let calls = ctx.fake.lock().unwrap().api_calls.clone();
+        assert!(calls.iter().any(|m| m == "gettrackuserdata"), "check {check} must read iBroadcast: {calls:?}");
+        assert!(
+            calls.iter().all(|m| m != "update_track"),
+            "check {check} must not resend the update: {calls:?}"
+        );
+        let p = ctx.state.store.get_isrc_confirmation("102").expect("pending ISRC");
+        assert_eq!(p.attempts, check);
+        assert_eq!(p.settled, check == 3, "check {check}: {p:?}");
+    }
+
+    // Settled work is not planned or written again on later syncs.
+    ctx.fake.lock().unwrap().api_calls.clear();
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    assert!(
+        !ctx.fake.lock().unwrap().api_calls.iter().any(|m| m == "update_track"),
+        "settled ISRC must not be written again"
+    );
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(preview["updates"]["items"].as_array().unwrap().len(), 0, "settled ISRC must not show as pending: {preview}");
+
+    // A new local ISRC value is synced again and confirmed when iBroadcast takes it.
+    edit_tags(&path102, |tag| {
+        tag.insert_text(ItemKey::Isrc, "GBAYE0601498".to_string());
+    });
+    let (_, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    let items: Vec<&Value> = preview["updates"]["items"].as_array().unwrap().iter().filter(|i| i["track_id"] == json!("102")).collect();
+    assert_eq!(items.len(), 1, "new local ISRC must be planned: {preview}");
+    assert_eq!(items[0]["fields"].as_array().unwrap(), &vec![json!("isrc")], "{:?}", items[0]);
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "sync: {st}");
+    assert_eq!(st["sync"]["update_failed"], json!(0), "sync: {st}");
+    let row = ctx.state.store.get_sync_map("102").unwrap();
+    assert_eq!(row.local_meta.isrc, "GBAYE0601498");
+    assert_eq!(row.remote.meta.isrc, "GBAYE0601498");
+    assert!(ctx.state.store.get_isrc_confirmation("102").is_none(), "accepted ISRC is confirmed right away");
 }
 
 #[tokio::test]
@@ -9008,13 +9097,14 @@ async fn background_pass_does_not_repeat_unconfirmed_isrc_update() {
     }
     assert!(first_push > 0, "background pass must try the local ISRC edit once");
     // Two more background passes run while the download is still active, but
-    // the failed ISRC update must not be sent again until the next full sync.
+    // the unconfirmed ISRC update must not be sent again.
     tokio::time::sleep(Duration::from_millis(2300)).await;
     let calls = ctx.fake.lock().unwrap().api_calls.clone();
-    assert_eq!(count_updates(), first_push, "background passes must not repeat the failed ISRC update: {calls:?}");
-    let st = wait_new_run(&ctx, &cookie, prev_run, "completed with errors").await;
-    assert_eq!(st["sync"]["update_failed"], json!(1), "sync: {st}");
-    assert_eq!(st["sync"]["metadata_updated"], json!(0), "sync: {st}");
+    assert_eq!(count_updates(), first_push, "background passes must not repeat the unconfirmed ISRC update: {calls:?}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["update_failed"], json!(0), "unconfirmed ISRC must not fail the sync: {st}");
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "accepted ISRC write counts as updated: {st}");
+    assert!(ctx.state.store.get_isrc_confirmation("101").is_some(), "unconfirmed ISRC waits for a later check");
 }
 
 #[tokio::test]

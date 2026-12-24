@@ -25,6 +25,9 @@ pub struct AppState {
     /// Local snapshot reused by the wait/finish stages of one upload job so
     /// external Downtify files are fetched once per upload, not once per step.
     pub(crate) upload_local_cache: tokio::sync::Mutex<HashMap<String, crate::sync::LocalSnapshot>>,
+    /// Next time a custom ISRC write may start; spaces a large batch so
+    /// iBroadcast does not rate-limit the burst.
+    pub(crate) isrc_push_next: tokio::sync::Mutex<tokio::time::Instant>,
     /// Number of upload batches currently dispatching or waiting. The library
     /// watcher only finishes waiting uploads itself when this is zero.
     pub(crate) active_upload_batches: AtomicUsize,
@@ -74,6 +77,7 @@ impl AppState {
             coordinator,
             upload_claims: tokio::sync::Mutex::new(None),
             upload_local_cache: tokio::sync::Mutex::new(HashMap::new()),
+            isrc_push_next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             active_upload_batches: AtomicUsize::new(0),
             sync,
             sync_map_lock: tokio::sync::Mutex::new(()),

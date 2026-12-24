@@ -583,6 +583,7 @@ async fn compute_update_plan_custom(
         return plan;
     }
     let map = state.store.all_sync_map();
+    let isrc_confirmations = state.store.all_isrc_confirmations();
     let downloads = state.store.all_downloads();
     let music_dir = state.cfg.music_dir.clone();
     let snap = crate::downtify::stored_snapshot(state);
@@ -978,8 +979,13 @@ async fn compute_update_plan_custom(
             IsrcRetryMode::Confirmed => remote_isrc_empty,
             IsrcRetryMode::ConfirmedOrUnchecked => !remote_isrc_checked || remote_isrc_empty,
         };
+        let isrc_check_pending = isrc_confirmations
+            .get(&row.track_id)
+            .map(|c| c.isrc.trim() == row.local_meta.isrc.trim())
+            .unwrap_or(false);
         if push_item.is_none()
             && retry_unconfirmed_isrc
+            && !isrc_check_pending
             && local_opt.is_none()
             && remote.meta.isrc.trim().is_empty()
             && row.remote.meta.isrc.trim().is_empty()
@@ -1700,8 +1706,9 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
                     }
                     Err(err) => {
                         // A failed check is not proof that iBroadcast lacks the
-                        // ISRC. Keep the saved baseline so the next sync checks again.
-                        remote.meta.isrc = old_isrc;
+                        // ISRC. Keep the saved baseline; a later check reads it.
+                        remote.meta.isrc = old_isrc.clone();
+                        let _ = state.store.set_userdata_cache(&t.track_id, &old_isrc, now_unix());
                         isrc_check_failed = Some(err.to_string());
                     }
                 }
@@ -1709,7 +1716,30 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
                 remote.meta.isrc = old_isrc;
             }
             for f in &t.pushed {
-                if f == "isrc" && isrc_check_failed.is_some() {
+                if f == "isrc" {
+                    let local_isrc = t.local.meta.isrc.trim();
+                    if local_isrc.is_empty() {
+                        continue;
+                    }
+                    if let Some(err) = &isrc_check_failed {
+                        schedule_isrc_confirmation(state, &t.track_id, local_isrc);
+                        state.sync.log(format!(
+                            "Could not check the iBroadcast ISRC for {} - {}; it will be checked again shortly: {err}",
+                            t.artist, t.title
+                        ));
+                    } else if remote.meta.isrc.trim() == local_isrc {
+                        state.store.delete_isrc_confirmation(&t.track_id);
+                        confirmed_fields.push(f.clone());
+                    } else {
+                        // iBroadcast accepted the write. It can show custom
+                        // metadata a little later, so keep the old baseline and
+                        // check again shortly instead of failing or resending.
+                        schedule_isrc_confirmation(state, &t.track_id, local_isrc);
+                        state.sync.log(format!(
+                            "iBroadcast accepted the ISRC for {} - {}; it will be checked again shortly",
+                            t.artist, t.title
+                        ));
+                    }
                     continue;
                 }
                 let confirmed = if f == "album_year" {
@@ -1724,12 +1754,6 @@ async fn finalize_touched(state: &Arc<AppState>, touched: Vec<Touched>, counts: 
                 }
             }
             fresh_remote = Some(remote);
-            if let Some(err) = &isrc_check_failed {
-                state.sync.log(format!(
-                    "Could not check the iBroadcast ISRC for {} - {}; it will be checked again on the next sync: {err}",
-                    t.artist, t.title
-                ));
-            }
         }
         // Only the values actually sent move the baseline, never a later file
         // or library re-read. A change made during the send still differs from
