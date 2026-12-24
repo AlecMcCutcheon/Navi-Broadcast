@@ -641,6 +641,16 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+/// A What-if action is read-only. It can run at once beside active sync work
+/// or while dispatch is paused, without taking the exclusive busy slot.
+pub(crate) fn preview_bypasses_busy(state: &AppState) -> bool {
+    dry_run_enabled(state)
+        && (state.sync.sync_busy()
+            || state.sync.downloads_active.load(Ordering::SeqCst)
+            || state.sync.status().running
+            || state.sync.dispatch_paused())
+}
+
 /// One sync-like job at a time: scan/link and recheck must not write the map
 /// while a sync is downloading or sending changes.
 pub(crate) fn acquire_busy(state: &AppState) -> Result<BusyGuard<'_>> {

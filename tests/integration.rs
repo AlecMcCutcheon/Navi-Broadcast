@@ -12458,3 +12458,64 @@ async fn retry_needs_attention_download_job_starts_a_sync_batch() {
     let rel = "Second Artist/Second Album/Second Artist - Orig Song.wav";
     assert!(ctx.music_dir.join(rel).is_file(), "retried download file exists");
 }
+
+#[tokio::test]
+async fn what_if_action_previews_run_immediately_during_a_sync() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.playlist_sync_interval_seconds = 0;
+        cfg.side_sync_interval_seconds = 0;
+        cfg.download_workers = 1;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().stream_delay_ms = 2500;
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut downloading = false;
+    for _ in 0..300 {
+        let st = get_status(&ctx, &cookie).await;
+        if st["sync"]["running"].as_bool() == Some(true)
+            && st["sync"]["phase"].as_str() == Some("downloading")
+        {
+            downloading = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(downloading, "sync must be downloading before the preview");
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // What-if previews return the report at once instead of joining the queue.
+    for (path, queued_msg) in [
+        ("/api/library/fix-covers", "Fix missing cover art queued"),
+        ("/api/library/dedupe", "Duplicate cleanup queued"),
+        ("/api/library/upload-missing", "Upload missing songs queued"),
+    ] {
+        let (status, value, _) = json_call(&ctx.app, "POST", path, None, &ch).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        assert_eq!(value["queued"], json!(false), "{path} must preview at once: {value}");
+        assert_eq!(value["report"]["dry_run"], json!(true), "{path}: {value}");
+        assert!(
+            !value["report"]["message"].as_str().unwrap_or("").contains(queued_msg),
+            "{path} returned a queued report: {value}"
+        );
+        assert_ne!(value["report"]["result"], json!("queued"), "{path}: {value}");
+        let st = get_status(&ctx, &cookie).await;
+        assert_eq!(st["sync"]["running"], json!(true), "{path} must not stop or wait for the sync: {}", st["sync"]);
+    }
+    let mut finished = Value::Null;
+    for _ in 0..400 {
+        let st = get_status(&ctx, &cookie).await;
+        if st["sync"]["running"].as_bool() == Some(false) && st["sync"]["last_run"].is_string() {
+            finished = st;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(finished["sync"]["last_run"].is_string(), "sync did not finish: {}", finished["sync"]);
+}
