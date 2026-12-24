@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
@@ -671,7 +671,6 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     // covers, audio), uploads of Downtify-only songs and playlist folders
     // finish first, so they never wait behind a long download queue. Downloads
     // then use a fresh library snapshot that includes those changes.
-    let quality = effective_quality(state);
     let mut last_error: Option<String> = None;
     let mut stopped_for_dry = false;
     let mut stopped_by_user = false;
@@ -769,23 +768,17 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         }
     }
 
-    // 4. Bulk downloads last. The coordinator owns the durable download jobs,
-    // worker scheduling, confirmation and job lifecycle. Each job keeps only
-    // its intent and resource IDs and is revalidated before writes.
+    // 4. Bulk downloads last. The planner creates durable jobs and the
+    // coordinator owns worker scheduling, confirmation and job lifecycle.
+    // Each job keeps only its intent and resource IDs and is revalidated
+    // against the current watcher snapshots before writes.
     if !stopped_for_dry && !stopped_by_user {
         state.sync.update(|s| s.phase = "downloading".to_string());
-        let queue: Vec<(String, String, String)> = plan
-            .items
-            .iter()
-            .filter(|i| i.action == "download")
-            .map(|i| (i.track_id.clone(), i.target.clone(), quality.clone()))
-            .collect();
+        let queue_len = plan.items.iter().filter(|i| i.action == "download").count();
+        crate::jobs::planner::enqueue_plan(state, &plan).await?;
         let worker_count = settings::download_workers(state);
         state.sync.update(|s| s.download_workers = worker_count);
-        state.coordinator.enqueue_downloads(&queue)?;
-        let planned: HashSet<String> = queue.iter().map(|(track_id, _, _)| track_id.clone()).collect();
-        state.coordinator.reconcile_queued_downloads(&planned)?;
-        if !queue.is_empty() {
+        if queue_len > 0 || state.coordinator.jobs().has_open_downloads()? {
             let outcome = state.coordinator.run_downloads().await?;
             for msg in outcome.failed_messages {
                 push_sync_error(&mut last_error, msg);
@@ -860,7 +853,10 @@ pub(crate) struct DownloadSideShared {
     pub(crate) known_dwn: Arc<std::sync::RwLock<HashSet<String>>>,
     pub(crate) known_dwn_files: Arc<std::sync::RwLock<HashSet<String>>>,
     pub(crate) in_flight: Arc<std::sync::RwLock<HashSet<String>>>,
-    pub(crate) downloading_ids: HashSet<String>,
+    // Track resource IDs that are actively downloading, waiting for Downtify
+    // confirmation, or finished in this batch. Queued jobs are not locked.
+    pub(crate) downloading_ids: Arc<RwLock<HashSet<String>>>,
+    pub(crate) pending_confirms: Arc<AtomicUsize>,
     pub(crate) stop: AtomicBool,
     pub(crate) wake: tokio::sync::Notify,
 }
@@ -1076,10 +1072,9 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
             .filter(|(id, t)| Library::is_playable(t) && !before_ids.contains(*id))
             .count();
         if new_tracks > 0 {
-            state.sync.pending.store(true, Ordering::SeqCst);
             state.sync.update(|s| s.queued = s.running || s.queued);
             state.sync.log(format!(
-                "Found {new_tracks} new iBroadcast track(s) during downloads; queued for the next sync"
+                "Found {new_tracks} new iBroadcast track(s) during downloads; adding to the download queue"
             ));
         }
     }
@@ -1095,13 +1090,18 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
     } else {
         HashMap::new()
     };
+    let active_ids: HashSet<String> = shared
+        .downloading_ids
+        .read()
+        .map(|ids| ids.clone())
+        .unwrap_or_default();
     let update_plan = compute_update_plan_custom(
         state,
         &lib,
         true,
         false,
         &remote_custom,
-        &shared.downloading_ids,
+        &active_ids,
         IsrcRetryMode::Off,
     )
     .await;
@@ -1111,7 +1111,7 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
         && !state.sync.stop_requested()
         && !dry_run_enabled(state)
     {
-        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &shared.downloading_ids).await;
+        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &active_ids).await;
         state.sync.update(|s| {
             s.metadata_updated += outcome.counts.metadata;
             s.audio_replaced += outcome.counts.audio;
@@ -1221,6 +1221,7 @@ pub(crate) struct PreparedDownload {
 pub(crate) enum PrepareOutcome {
     Prepared(PreparedDownload),
     DownloadFailed(String),
+    SourceChanged(String),
 }
 
 enum ConfirmOutcome {
@@ -1235,6 +1236,32 @@ struct WaitingDownload {
     last_error: Option<String>,
 }
 
+/// Fingerprint of the iBroadcast fields and artwork used for a download. It is
+/// checked again under the map lock before the download and map rows are saved.
+fn download_source_fingerprint(lib: &Library, track: &Value) -> String {
+    let remote = remote_meta_for(lib, track);
+    json!({
+        "title": val_str(track, "title"),
+        "artist": lib.track_artist(track),
+        "album": lib.track_album(track),
+        "album_artist": lib.album_artist_name(track),
+        "remote_meta": remote.meta,
+        "artwork_id": track_artwork_id(lib, track),
+        "path": val_str(track, "path"),
+        "file": val_str(track, "file"),
+        "isrc": val_str(track, "isrc"),
+    })
+    .to_string()
+}
+
+fn confirm_finished(
+    _active_tracks: &Arc<RwLock<HashSet<String>>>,
+    pending_confirms: &Arc<AtomicUsize>,
+    _track_id: &str,
+) {
+    pending_confirms.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// Download one planned song, write the current iBroadcast tags and cover,
 /// save its download and map rows, and return what Downtify confirmation needs.
 pub(crate) async fn prepare_download(
@@ -1247,6 +1274,7 @@ pub(crate) async fn prepare_download(
 ) -> Result<PrepareOutcome> {
     // Compare against this snapshot under the map lock so a background pass
     // that changes the row while the download runs is not overwritten.
+    let source_before = download_source_fingerprint(lib, track);
     let previous = state.store.get_sync_map(&item.track_id);
     let done = match download_track(state, track, &item.target, quality, inflight).await {
         Ok(done) => done,
@@ -1262,10 +1290,13 @@ pub(crate) async fn prepare_download(
     };
     let mut row = match build_map_row(state, lib, track, &done.relpath).await {
         Some(row) => row,
-        None => bail!(
-            "Downloaded {} but its map entry could not be built from the file; sync stopped",
-            done.relpath
-        ),
+        None => {
+            let _ = tokio::fs::remove_file(state.cfg.music_dir.join(&done.relpath)).await;
+            bail!(
+                "Downloaded {} but its map entry could not be built from the file; the file was removed and sync stopped",
+                done.relpath
+            )
+        }
     };
     row.remote.meta.isrc = done.remote_isrc.clone();
     if row.remote.artwork_id > 0 && (!done.cover_fetched || !done.tags_written || !row.props.has_cover) {
@@ -1273,34 +1304,62 @@ pub(crate) async fn prepare_download(
         // repair/tag sync fetches the current iBroadcast cover on the next check.
         row.remote.artwork_pending = true;
     }
+    let mut source_issue: Option<String> = None;
+    let mut save_error: Option<anyhow::Error> = None;
     {
         // A background sync pass can link files or follow moves beside the
         // download workers, so map read-modify-write steps use one lock.
         let _map = state.sync_map_lock.lock().await;
-        // Revalidate the source resource against the current watcher snapshot
-        // immediately before writing the download and map rows.
+        // Revalidate the source resource against the latest watcher snapshot
+        // immediately before writing the download and map rows. Check the
+        // fields/artwork fingerprint, not only existence and playability.
         let latest = state.library.snapshot();
-        let Some(latest_track) = latest.track(&item.track_id) else {
-            bail!(
-                "Downloaded {} but iBroadcast track {} is no longer listed; its map entry was not saved",
-                done.relpath, item.track_id
-            );
-        };
-        if !Library::is_playable(&latest_track) {
-            bail!(
-                "Downloaded {} but iBroadcast track {} is no longer playable; its map entry was not saved",
-                done.relpath, item.track_id
-            );
+        match latest.track(&item.track_id) {
+            None => {
+                source_issue = Some(format!(
+                    "iBroadcast track {} is no longer listed",
+                    item.track_id
+                ));
+            }
+            Some(latest_track) if !Library::is_playable(latest_track) => {
+                source_issue = Some(format!(
+                    "iBroadcast track {} is no longer playable",
+                    item.track_id
+                ));
+            }
+            Some(latest_track)
+                if download_source_fingerprint(&latest, latest_track) != source_before =>
+            {
+                source_issue = Some(format!(
+                    "iBroadcast track {} changed while it was downloading",
+                    item.track_id
+                ));
+            }
+            _ => {}
         }
-        state
-            .store
-            .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
-        if let Err(err) = save_merged_map_row(state, &item.track_id, previous.as_ref(), &row) {
-            bail!(
-                "Downloaded {} but its map entry could not be saved: {err}; sync stopped",
-                done.relpath
-            );
+        if source_issue.is_none() {
+            state
+                .store
+                .set_download(&item.track_id, &done.relpath, done.size as i64, done.mtime, &done.quality)?;
+            if let Err(err) = save_merged_map_row(state, &item.track_id, previous.as_ref(), &row) {
+                save_error = Some(err);
+            }
         }
+    }
+    if let Some(msg) = source_issue {
+        let _ = tokio::fs::remove_file(state.cfg.music_dir.join(&done.relpath)).await;
+        state.sync.log(format!(
+            "Removed downloaded file {} because {msg}; the job will be checked again",
+            done.relpath
+        ));
+        return Ok(PrepareOutcome::SourceChanged(msg));
+    }
+    if let Some(err) = save_error {
+        let _ = tokio::fs::remove_file(state.cfg.music_dir.join(&done.relpath)).await;
+        bail!(
+            "Downloaded {} but its map entry could not be saved: {err}; the file was removed and sync stopped",
+            done.relpath
+        );
     }
     state.sync.update(|s| {
         s.processed += 1;
@@ -1400,13 +1459,23 @@ pub(crate) async fn run_download_confirmer(
     state: Arc<AppState>,
     shared: Arc<DownloadSideShared>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<PreparedDownload>,
+    initial_waiting: Vec<PreparedDownload>,
     stop_workers: Arc<AtomicBool>,
     circuit_open: Arc<AtomicBool>,
     failed_msgs: Arc<Mutex<Vec<String>>>,
 ) {
+    let pending_confirms = shared.pending_confirms.clone();
+    let active_tracks = shared.downloading_ids.clone();
     let attempts_limit = settings::downtify_confirm_attempts(&state);
     let delay = Duration::from_millis(settings::downtify_confirm_delay_ms(&state));
-    let mut waiting: Vec<WaitingDownload> = Vec::new();
+    let mut waiting: Vec<WaitingDownload> = initial_waiting
+        .into_iter()
+        .map(|prepared| WaitingDownload {
+            prepared,
+            attempts: 0,
+            last_error: None,
+        })
+        .collect();
     let mut claimed_ids: HashSet<String> = HashSet::new();
     let mut consecutive_unconfirmed = 0usize;
     let mut rx_closed = false;
@@ -1416,15 +1485,45 @@ pub(crate) async fn run_download_confirmer(
     loop {
         if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
             stop_workers.store(true, Ordering::SeqCst);
+            let reason = if dry_run_enabled(&state) {
+                "downloaded; confirmation skipped because What-if mode turned on"
+            } else {
+                "downloaded; confirmation skipped after stop"
+            };
             for w in waiting.drain(..) {
-                state.coordinator.job_completed(
+                if let Err(err) = state.coordinator.job_completed(
                     w.prepared.job_id,
                     &w.prepared.relpath,
-                    "downloaded; confirmation skipped after stop",
-                );
+                    reason,
+                ) {
+                    state.sync.log(format!(
+                        "Could not record skipped confirmation for job {:?}: {err}",
+                        w.prepared.job_id
+                    ));
+                }
+                confirm_finished(&active_tracks, &pending_confirms, &w.prepared.track_id);
                 state.sync.log(format!(
                     "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
                     w.prepared.relpath
+                ));
+            }
+            // Drain messages sent just before Stop/What-if was observed so no
+            // prepared job is dropped while still marked waiting_external.
+            while let Some(prepared) = rx.recv().await {
+                if let Err(err) = state.coordinator.job_completed(
+                    prepared.job_id,
+                    &prepared.relpath,
+                    reason,
+                ) {
+                    state.sync.log(format!(
+                        "Could not record skipped confirmation for job {:?}: {err}",
+                        prepared.job_id
+                    ));
+                }
+                confirm_finished(&active_tracks, &pending_confirms, &prepared.track_id);
+                state.sync.log(format!(
+                    "Downtify confirmation skipped after an earlier stop: {} (the next sync links it)",
+                    prepared.relpath
                 ));
             }
             break;
@@ -1688,22 +1787,56 @@ pub(crate) async fn run_download_confirmer(
                 }
             }
             drop(snap);
+            if state.sync.stop_requested()
+                || dry_run_enabled(&state)
+                || stop_workers.load(Ordering::SeqCst)
+            {
+                for (prepared, _) in confirmed.drain(..) {
+                    waiting.push(WaitingDownload {
+                        prepared,
+                        attempts: 0,
+                        last_error: None,
+                    });
+                }
+                waiting.append(&mut unconfirmed);
+                continue;
+            }
             for (prepared, dwn_id) in &confirmed {
                 match save_confirmed_download(&state, prepared, dwn_id).await {
                     Ok(()) => {
-                        state.coordinator.job_confirmed(prepared.job_id, &prepared.relpath, dwn_id);
-                        if let Ok(mut ids) = shared.known_dwn.write() {
+                        if let Err(err) = state.coordinator.job_confirmed(
+                            prepared.job_id,
+                            &prepared.relpath,
+                            dwn_id,
+                        ) {
+                            let msg = format!(
+                                "Confirmed {} in Downtify but could not update job {:?}: {err:#}",
+                                prepared.relpath, prepared.job_id
+                            );
+                            state.sync.update(|s| s.failed += 1);
+                            state.sync.log(msg.clone());
+                            failed_msgs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(msg);
+                        } else if let Ok(mut ids) = shared.known_dwn.write() {
                             ids.insert(dwn_id.clone());
                         }
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
-                        state.coordinator.job_failed(prepared.job_id, &msg);
+                        if let Err(job_err) = state.coordinator.job_failed(prepared.job_id, &msg) {
+                            state.sync.log(format!(
+                                "Could not update failed download job {:?}: {job_err}",
+                                prepared.job_id
+                            ));
+                        }
                         state.sync.update(|s| s.failed += 1);
                         state.sync.log(msg.clone());
                         failed_msgs.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
                     }
                 }
+                confirm_finished(&active_tracks, &pending_confirms, &prepared.track_id);
             }
         }
         if !confirmed.is_empty() {
@@ -1718,7 +1851,13 @@ pub(crate) async fn run_download_confirmer(
                 "Downtify did not report the downloaded file {} after {attempts_limit} check(s).{detail} The file and its map entry are saved; the next scan or sync will link it when Downtify lists it.",
                 w.prepared.relpath
             );
-            state.coordinator.job_failed(w.prepared.job_id, &msg);
+            if let Err(job_err) = state.coordinator.job_failed(w.prepared.job_id, &msg) {
+                state.sync.log(format!(
+                    "Could not update failed download job {:?}: {job_err}",
+                    w.prepared.job_id
+                ));
+            }
+            confirm_finished(&active_tracks, &pending_confirms, &w.prepared.track_id);
             state.sync.update(|s| s.failed += 1);
             state.sync.log(msg.clone());
             state.trace.record(
@@ -1763,6 +1902,7 @@ async fn sync_one_download(
 ) -> Result<OneSongResult> {
     match prepare_download(state, lib, track, item, quality, None).await? {
         PrepareOutcome::DownloadFailed(msg) => Ok(OneSongResult::DownloadFailed(msg)),
+        PrepareOutcome::SourceChanged(msg) => Ok(OneSongResult::DownloadFailed(msg)),
         PrepareOutcome::Prepared(prepared) => match confirm_prepared(state, &prepared, dwn_snapshot).await? {
             ConfirmOutcome::Confirmed(id) => Ok(OneSongResult::Confirmed(id)),
             ConfirmOutcome::DryRun => Ok(OneSongResult::DryRun),

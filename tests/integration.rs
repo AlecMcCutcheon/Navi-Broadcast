@@ -6873,7 +6873,7 @@ async fn download_coordinator_persists_revalidates_and_completes_jobs() {
         .expect("stale job run");
     assert!(outcome.failed_messages.is_empty(), "{:?}", outcome.failed_messages);
     let job = ctx.state.coordinator.jobs().get(stale[0]).expect("stale job");
-    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.state, JobState::Cancelled);
     assert!(job.message.contains("no longer listed"), "{job:?}");
     assert!(ctx.fake.lock().unwrap().stream_calls.is_empty());
     assert!(!ctx.music_dir.join("Ghost/Ghost - Missing.wav").exists());
@@ -6897,8 +6897,8 @@ async fn download_coordinator_persists_revalidates_and_completes_jobs() {
         "skipped plan items must not create jobs"
     );
     assert!(
-        jobs.iter().all(|j| j.track_id != "99999" || j.state == JobState::Failed),
-        "the stale job stays failed"
+        jobs.iter().all(|j| j.track_id != "99999" || j.state == JobState::Cancelled),
+        "the stale job stays cancelled"
     );
 
     // Jobs are durable in SQLite: a fresh Store and job store see the record.
@@ -6909,6 +6909,370 @@ async fn download_coordinator_persists_revalidates_and_completes_jobs() {
     assert_eq!(stored.state, JobState::Completed);
     assert_eq!(stored.downtify_id, "t2");
     assert_eq!(stored.relpath, rel102);
+}
+
+#[tokio::test]
+async fn download_source_change_during_transfer_removes_file_and_redownloads() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 0;
+        cfg.download_workers = 1;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.stream_delay_ms = 700;
+    }
+    let old_rel = "Low Artist/Low Album/Low Artist - Low Only Song.wav";
+    let new_rel = "Low Artist/Low Album/Low Artist - Edited While Downloading.wav";
+    let ids = ctx
+        .state
+        .coordinator
+        .jobs()
+        .enqueue_downloads(&[(
+            "103".to_string(),
+            old_rel.to_string(),
+            "orig".to_string(),
+        )])
+        .unwrap();
+    let state = ctx.state.clone();
+    let run = tokio::spawn(async move { state.coordinator.run_downloads().await });
+    let mut streaming = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            streaming = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(streaming, "download must start");
+    ctx.fake
+        .lock()
+        .unwrap()
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == 103)
+        .unwrap()
+        .title = "Edited While Downloading".to_string();
+    ctx.state
+        .library
+        .refresh(&ctx.state.ib, true, 0)
+        .await
+        .expect("refresh changed iBroadcast library");
+    let outcome = run.await.unwrap().expect("download run");
+    assert!(outcome.failed_messages.is_empty(), "{:?}", outcome.failed_messages);
+
+    let job = ctx.state.coordinator.jobs().get(ids[0]).expect("job");
+    assert_eq!(job.state, JobState::Done, "{job:?}");
+    assert_eq!(job.relpath, new_rel, "the final job keeps the repaired path: {job:?}");
+    assert!(!ctx.music_dir.join(old_rel).exists(), "stale downloaded file must be removed");
+    assert!(ctx.music_dir.join(new_rel).is_file(), "the changed track must be downloaded again");
+    let streams = ctx
+        .fake
+        .lock()
+        .unwrap()
+        .stream_calls
+        .iter()
+        .filter(|c| c.as_str() == "128/9003")
+        .count();
+    assert_eq!(streams, 2, "first transfer must be rejected and the second saved");
+    let logs = get_status(&ctx, &cookie).await["logs"].as_array().unwrap().clone();
+    assert!(
+        logs.iter().any(|l| l.as_str().unwrap_or("").contains("changed while it was downloading")),
+        "source change must be logged: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn queued_download_uses_ibroadcast_edit_made_before_it_starts() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 1;
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 0;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    ctx.fake.lock().unwrap().stream_delay_ms = 1200;
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut streaming = false;
+    for _ in 0..200 {
+        if ctx.fake.lock().unwrap().active_streams > 0 {
+            streaming = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(streaming, "first download must start");
+    let jobs = ctx.state.coordinator.jobs();
+    let recent = jobs.recent(10);
+    let queued = recent
+        .iter()
+        .find(|j| j.state == JobState::Queued)
+        .expect("one job must still be queued while the first downloads")
+        .clone();
+    let edited_id = queued.track_id.clone();
+    assert!(edited_id == "102" || edited_id == "103", "{queued:?}");
+    let (old_rel, artist, album) = if edited_id == "102" {
+        (
+            "Second Artist/Second Album/Second Artist - Orig Song.wav",
+            "Second Artist",
+            "Second Album",
+        )
+    } else {
+        (
+            "Low Artist/Low Album/Low Artist - Low Only Song.wav",
+            "Low Artist",
+            "Low Album",
+        )
+    };
+    let ib_id = edited_id.parse::<i64>().unwrap();
+    ctx.fake
+        .lock()
+        .unwrap()
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == ib_id)
+        .unwrap()
+        .title = "Queued Edit Title".to_string();
+    ctx.state
+        .library
+        .refresh(&ctx.state.ib, true, 0)
+        .await
+        .expect("refresh edited library");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    let new_rel = format!("{artist}/{album}/{artist} - Queued Edit Title.wav");
+    assert!(ctx.music_dir.join(&new_rel).is_file(), "edited target must be downloaded");
+    assert!(!ctx.music_dir.join(old_rel).exists());
+    let row = ctx.state.store.get_sync_map(&edited_id).expect("map row");
+    assert_eq!(row.relpath, new_rel, "{row:?}");
+    assert_eq!(row.local_meta.title, "Queued Edit Title");
+    let job = jobs.recent(10).into_iter().find(|j| j.track_id == edited_id).unwrap();
+    assert_eq!(job.state, JobState::Done, "{job:?}");
+    assert_eq!(job.relpath, new_rel, "{job:?}");
+}
+
+#[tokio::test]
+async fn restart_during_download_recovers_running_job_without_duplicate() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 0;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let rel102 = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    let ids = ctx
+        .state
+        .coordinator
+        .jobs()
+        .enqueue_downloads(&[(
+            "102".to_string(),
+            rel102.to_string(),
+            "orig".to_string(),
+        )])
+        .unwrap();
+    let running = ctx
+        .state
+        .coordinator
+        .jobs()
+        .claim_next_download()
+        .unwrap()
+        .expect("claimed running job");
+    assert_eq!(running.id, ids[0]);
+    assert_eq!(running.state, JobState::Running);
+
+    // Rebuild the application on the same data and music folders, like a
+    // restart after a crash during the stream.
+    let state2 = AppState::build(ctx.state.cfg.clone()).expect("restart app state");
+    let app2 = web::build_router(state2.clone());
+    sync::start_scheduler(state2.clone());
+    let recovered = state2.coordinator.jobs().get(ids[0]).expect("recovered job");
+    assert_eq!(recovered.state, JobState::Queued, "running job must be queued again: {recovered:?}");
+    assert_eq!(recovered.message, "Recovered after restart");
+
+    let ch = cookie_header(&cookie);
+    let (status, value, _) = json_call(&app2, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "sync now on restarted app: {value}");
+    let mut final_st = Value::Null;
+    for _ in 0..200 {
+        let (status, st, _) = json_call(&app2, "GET", "/api/status", None, &ch).await;
+        if status == StatusCode::OK
+            && st["sync"]["running"].as_bool() == Some(false)
+            && st["sync"]["last_run"].is_string()
+        {
+            final_st = st;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_st["sync"]["last_result"], json!("completed"), "{final_st}");
+    assert_eq!(final_st["sync"]["downloaded"], json!(2), "{final_st}");
+    let job = state2.coordinator.jobs().get(ids[0]).expect("finished job");
+    assert_eq!(job.state, JobState::Done, "{job:?}");
+    assert_eq!(job.relpath, rel102, "{job:?}");
+    assert!(ctx.music_dir.join(rel102).is_file());
+    let duplicate_streams = ctx
+        .fake
+        .lock()
+        .unwrap()
+        .stream_calls
+        .iter()
+        .filter(|c| c.ends_with("/9002"))
+        .count();
+    assert_eq!(duplicate_streams, 1, "recovered track must download once");
+    let matches = list_files(&ctx.music_dir)
+        .into_iter()
+        .filter(|f| f.contains("Orig Song"))
+        .count();
+    assert_eq!(matches, 1, "no duplicate file after restart");
+}
+
+#[tokio::test]
+async fn job_write_failure_never_leaves_running_jobs() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let db = rusqlite::Connection::open(ctx.state.cfg.data_dir.join("navi.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_job_done BEFORE UPDATE OF state ON jobs
+             WHEN NEW.state = 'done'
+             BEGIN SELECT RAISE(ABORT, 'injected job completion failure'); END;",
+        )
+        .unwrap();
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed with errors").await;
+    let jobs = ctx.state.coordinator.jobs();
+    let recent = jobs.recent(20);
+    let download_jobs: Vec<_> = recent.iter().filter(|j| j.track_id == "102" || j.track_id == "103").collect();
+    assert_eq!(download_jobs.len(), 2, "{download_jobs:?}");
+    for job in &download_jobs {
+        assert!(
+            job.state != JobState::Running && job.state != JobState::WaitingExternal,
+            "failed job write must not leave an active job: {job:?}"
+        );
+        assert!(
+            matches!(job.state, JobState::RetryWait | JobState::NeedsAttention),
+            "job should be retried or need attention: {job:?}"
+        );
+    }
+    assert!(st["sync"]["failed"].as_u64().unwrap_or(0) >= 2, "{st}");
+    let logs = st["logs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(logs.contains("could not update job"), "error must be logged: {logs}");
+    assert!(ctx.music_dir.join("Second Artist/Second Album/Second Artist - Orig Song.wav").is_file());
+}
+
+#[tokio::test]
+async fn stop_during_confirmation_drains_waiting_jobs() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 2;
+        cfg.side_sync_interval_seconds = 0;
+        cfg.downtify_confirm_attempts = 8;
+        cfg.downtify_confirm_delay_ms = 200;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.stream_delay_ms = 40;
+    }
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = ctx.state.coordinator.jobs().waiting_download_jobs().unwrap().len();
+        if waiting >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(waiting, 2, "both jobs must wait for confirmation before Stop");
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/stop", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = wait_new_run(&ctx, &cookie, prev_run, "stopped").await;
+    let jobs = ctx.state.coordinator.jobs();
+    let open = jobs.open_download_jobs().unwrap();
+    assert!(open.is_empty(), "Stop must drain confirmation jobs: {open:?}");
+    for job in jobs.recent(10).into_iter().filter(|j| j.track_id == "102" || j.track_id == "103") {
+        assert_eq!(job.state, JobState::Done, "{job:?}");
+        assert!(job.message.contains("confirmation skipped"), "{job:?}");
+    }
+    assert_eq!(st["sync"]["failed"], json!(0), "skipped confirmation after Stop is not a failure: {st}");
+}
+
+#[tokio::test]
+async fn what_if_during_confirmation_drains_waiting_jobs() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.download_workers = 2;
+        cfg.side_sync_interval_seconds = 0;
+        cfg.downtify_confirm_attempts = 8;
+        cfg.downtify_confirm_delay_ms = 200;
+    })
+    .await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_scan = false;
+        f.stream_delay_ms = 40;
+    }
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = ctx.state.coordinator.jobs().waiting_download_jobs().unwrap().len();
+        if waiting >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(waiting, 2, "both jobs must wait for confirmation before What-if");
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let st = wait_new_run(&ctx, &cookie, prev_run, "dry-run").await;
+    let jobs = ctx.state.coordinator.jobs();
+    let open = jobs.open_download_jobs().unwrap();
+    assert!(open.is_empty(), "What-if must drain confirmation jobs: {open:?}");
+    for job in jobs.recent(10).into_iter().filter(|j| j.track_id == "102" || j.track_id == "103") {
+        assert_eq!(job.state, JobState::Done, "{job:?}");
+        assert!(job.message.contains("What-if"), "{job:?}");
+    }
+    assert_eq!(st["sync"]["failed"], json!(0), "skipped confirmation in What-if is not a failure: {st}");
 }
 
 #[tokio::test]
@@ -8590,7 +8954,7 @@ async fn final_background_pass_handles_new_downtify_song_after_short_downloads()
 }
 
 #[tokio::test]
-async fn background_sync_auto_queues_new_ibroadcast_song_for_follow_up() {
+async fn background_sync_auto_downloads_new_ibroadcast_song_in_the_same_run() {
     let ctx = setup_ctx_with(|cfg| {
         cfg.download_workers = 2;
         cfg.sync_workers = 2;
@@ -8645,7 +9009,7 @@ async fn background_sync_auto_queues_new_ibroadcast_song_for_follow_up() {
         let st = get_status(&ctx, &cookie).await;
         queued_log = st["logs"]
             .as_array()
-            .map(|logs| logs.iter().any(|l| l.as_str().unwrap_or("").contains("Found 1 new iBroadcast track(s) during downloads; queued for the next sync")))
+            .map(|logs| logs.iter().any(|l| l.as_str().unwrap_or("").contains("Found 1 new iBroadcast track(s) during downloads; adding to the download queue")))
             .unwrap_or(false);
         if queued_log {
             break;
@@ -8662,9 +9026,15 @@ async fn background_sync_auto_queues_new_ibroadcast_song_for_follow_up() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(downloaded, "the queued follow-up sync must download the new iBroadcast song");
+    assert!(downloaded, "the same sync run must download the new iBroadcast song");
     let calls = ctx.fake.lock().unwrap().stream_calls.clone();
     assert!(calls.iter().any(|c| c.ends_with("/9004")), "new iBroadcast song was not streamed: {calls:?}");
+    let st = get_status(&ctx, &cookie).await;
+    let sync_starts = st["logs"]
+        .as_array()
+        .map(|logs| logs.iter().filter(|l| l.as_str().unwrap_or("").contains("Sync started")).count())
+        .unwrap_or(0);
+    assert_eq!(sync_starts, 1, "new song must join the same run without a follow-up sync: {st}");
 }
 
 #[tokio::test]

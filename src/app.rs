@@ -16,7 +16,7 @@ pub struct AppState {
     pub ib: IBClient,
     pub library: LibraryService,
     pub watch_downtify: crate::watch::downtify::DowntifyWatch,
-    pub coordinator: crate::coordinator::DownloadCoordinator,
+    pub coordinator: crate::jobs::coordinator::DownloadCoordinator,
     pub sync: SyncManager,
     /// Serializes map edits that can happen beside download workers or a
     /// background sync pass during downloads.
@@ -49,7 +49,7 @@ impl AppState {
         let ib = IBClient::new(cfg.clone(), store.clone(), http.clone());
         let library = LibraryService::new(&cfg.data_dir);
         let watch_downtify = crate::watch::downtify::DowntifyWatch::new(&store);
-        let coordinator = crate::coordinator::DownloadCoordinator::new(&store)?;
+        let coordinator = crate::jobs::coordinator::DownloadCoordinator::new(&store)?;
         let sync = SyncManager::new();
         let trace = TraceLog::new();
         let state = Arc::new(Self {
@@ -68,7 +68,7 @@ impl AppState {
         });
         crate::playlists::migrate_legacy_state(&state);
         crate::watch::start(&state);
-        crate::coordinator::start(&state);
+        crate::jobs::coordinator::start(&state)?;
         Ok(state)
     }
 
