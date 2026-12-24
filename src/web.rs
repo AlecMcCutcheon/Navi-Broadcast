@@ -1,6 +1,7 @@
 use crate::app::AppState;
 use crate::jobs::model::{
-    KIND_DEDUPE, KIND_FIX_COVERS, KIND_RECHECK, KIND_SCAN_LINK, KIND_UPLOAD_MISSING,
+    KIND_DEDUPE, KIND_DOWNLOAD, KIND_FIX_COVERS, KIND_RECHECK, KIND_SCAN_LINK, KIND_UPLOAD,
+    KIND_UPLOAD_CLEANUP, KIND_UPLOAD_MISSING,
 };
 use crate::store::Store;
 use crate::subsonic;
@@ -1012,9 +1013,21 @@ async fn api_job_retry(
             _ => ApiError::new(StatusCode::NOT_FOUND, "Job not found"),
         });
     }
-    state.sync.job_notify.notify_waiters();
-    state.sync.notify.notify_one();
     let job = jobs.get_job(id).ok().flatten();
+    if let Some(job) = &job {
+        match job.kind.as_str() {
+            KIND_DOWNLOAD | KIND_UPLOAD | KIND_UPLOAD_CLEANUP => {
+                // Download and upload jobs are claimed by a sync batch, not the
+                // work dispatcher, so start one now. Stop and What-if still
+                // gate the batch through the normal sync path.
+                sync::trigger_sync(&state);
+            }
+            _ => {}
+        }
+    }
+    state.sync.job_notify.notify_waiters();
+    state.sync.background_wake.notify_waiters();
+    state.sync.notify.notify_one();
     Ok(Json(json!({"ok": true, "job_id": id, "job": job})))
 }
 

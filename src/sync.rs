@@ -82,6 +82,8 @@ pub struct SyncManager {
     /// Pauses dispatch of download batches and work jobs while the coordinator
     /// drains for a credential change or disconnect.
     dispatch_paused: AtomicBool,
+    /// Serializes overlapping credential/disconnect change requests.
+    pause_lock: Arc<tokio::sync::Mutex<()>>,
     /// True while the download coordinator batch is running. The background
     /// pass and work-job dispatcher use this instead of an independent loop.
     pub(crate) downloads_active: AtomicBool,
@@ -102,6 +104,7 @@ impl SyncManager {
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             dispatch_paused: AtomicBool::new(false),
+            pause_lock: Arc::new(tokio::sync::Mutex::new(())),
             downloads_active: AtomicBool::new(false),
             last_finish_unix: Mutex::new(None),
         }
@@ -10399,6 +10402,9 @@ async fn finish_upload_job_detached(state: Arc<AppState>, job_id: i64) {
 /// is active, the matched job is finished here; otherwise the active batch's
 /// worker pool picks the queued finish step up.
 pub(crate) async fn match_waiting_uploads(state: &Arc<AppState>) {
+    if state.sync.dispatch_paused() {
+        return;
+    }
     if state.active_upload_batches.load(Ordering::SeqCst) > 0 {
         return;
     }
@@ -10488,6 +10494,12 @@ pub(crate) async fn upload_watch_loop(state: Arc<AppState>) {
     let mut guard: Option<crate::watch::library::LibraryWaitGuard> = None;
     let mut last_gen: Option<u64> = None;
     loop {
+        if state.sync.dispatch_paused() {
+            guard = None;
+            last_gen = None;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
         let waiting = state.coordinator.jobs().waiting_upload_jobs().unwrap_or_default();
         let active = state.active_upload_batches.load(Ordering::SeqCst) > 0;
         if waiting.is_empty() || active {
@@ -12392,6 +12404,7 @@ pub(crate) fn paused_reasons(state: &AppState) -> Vec<String> {
 /// Pause dispatch while the coordinator drains, then resume on drop.
 pub(crate) struct DispatchPause<'a> {
     sync: &'a SyncManager,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl Drop for DispatchPause<'_> {
@@ -12407,10 +12420,11 @@ impl Drop for DispatchPause<'_> {
 /// Pause new dispatch and wait for running downloads, syncs and jobs to finish.
 /// The returned guard resumes dispatch when it is dropped.
 pub(crate) async fn pause_and_drain(state: &Arc<AppState>) -> DispatchPause<'_> {
+    let lock = state.sync.pause_lock.clone().lock_owned().await;
     state.sync.dispatch_paused.store(true, Ordering::SeqCst);
     state.sync.job_notify.notify_waiters();
     state.sync.notify.notify_one();
-    let guard = DispatchPause { sync: &state.sync };
+    let guard = DispatchPause { sync: &state.sync, _lock: lock };
     loop {
         let running_jobs = state.coordinator.jobs().running_jobs_count().unwrap_or(0);
         if !state.sync.sync_busy()

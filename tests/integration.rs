@@ -12345,3 +12345,38 @@ async fn credential_update_pauses_drains_running_sync_and_resumes() {
     let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
     assert_eq!(st["sync"]["last_result"], json!("completed"), "{st}");
 }
+
+#[tokio::test]
+async fn retry_needs_attention_download_job_starts_a_sync_batch() {
+    use navi_broadcast::jobs::JobState;
+
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let jobs = ctx.state.coordinator.jobs();
+    let ids = jobs
+        .enqueue_downloads(&[(
+            "102".to_string(),
+            "Second Artist/Second Album/Second Artist - Orig Song.wav".to_string(),
+            "orig".to_string(),
+        )])
+        .unwrap();
+    let id = ids[0];
+    jobs.mark_needs_attention(id, "temporary download failure").unwrap();
+    let (status, retried, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{id}/retry"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    let mut done = false;
+    for _ in 0..300 {
+        if jobs.get_job(id).unwrap().map(|j| j.state) == Some(JobState::Done) {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(done, "retried download job must run: {:?}", jobs.get_job(id).unwrap());
+    let rel = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    assert!(ctx.music_dir.join(rel).is_file(), "retried download file exists");
+}

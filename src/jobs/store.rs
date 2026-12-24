@@ -838,7 +838,13 @@ impl JobStore {
                     )?;
                 }
                 JobState::Running | JobState::WaitingExternal => {
-                    if old_payload != new_payload {
+                    // Folder and playlist triggers carry no changing values, so a
+                    // repeat trigger marks a running pass dirty. Manual actions
+                    // collapse instead: a duplicate press never reruns a
+                    // destructive action after its saved report changes payload.
+                    let manual = MANUAL_WORK_KINDS.contains(&kind);
+                    let always_dirty = kind == KIND_FOLDERS || kind == KIND_PLAYLIST_PAIR;
+                    if !manual && (always_dirty || old_payload != new_payload) {
                         tx.execute(
                             "UPDATE jobs SET payload = ?2, dirty = 1, updated_at = ?3 WHERE id = ?1",
                             params![id, new_payload, now],
