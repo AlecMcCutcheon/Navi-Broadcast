@@ -973,6 +973,20 @@ impl JobStore {
         self.claim_next_work_job_for(true, true)
     }
 
+    /// Claim one specific queued work job. Used for an immediate What-if
+    /// preview so it does not wait behind active sync work.
+    pub fn claim_queued_work_job(&self, id: i64) -> Result<Option<Job>> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?2
+             WHERE id = ?1 AND state IN ('queued', 'retry_wait')",
+            params![id, now_iso()],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        self.get_job(id)
+    }
+
     /// Finish one running work job. If another trigger changed its payload
     /// while it ran, keep the newer payload and queue it once more.
     pub fn complete_work_job(&self, id: i64, message: &str) -> Result<bool> {
@@ -1088,7 +1102,9 @@ impl JobStore {
     pub fn queue_counts(&self) -> Result<Value> {
         let db = self.store.db();
         let mut stmt = db.prepare(
-            "SELECT kind, state, COUNT(*) FROM jobs GROUP BY kind, state ORDER BY kind, state",
+            "SELECT kind, state, COUNT(*) FROM jobs
+             WHERE state NOT IN ('done', 'cancelled')
+             GROUP BY kind, state ORDER BY kind, state",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))

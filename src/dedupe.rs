@@ -1357,8 +1357,13 @@ pub async fn clean_prefixed_duplicates(state: &Arc<AppState>) -> Result<Prefixed
     if state.store.get_setting(crate::setup::K_LINK).is_none() {
         return Err("Step 3: run Scan & link before cleaning duplicates.".to_string());
     }
-    let _busy = crate::sync::acquire_busy(state).map_err(|err| err.to_string())?;
     let dry = crate::sync::dry_run_enabled(state);
+    let preview = crate::sync::preview_bypasses_busy(state);
+    let _busy = if preview {
+        None
+    } else {
+        Some(crate::sync::acquire_busy(state).map_err(|err| err.to_string())?)
+    };
     state.sync.log(format!(
         "Prefixed duplicate cleanup started{} (the larger lossless originals are not changed)",
         if dry { ", what-if dry run" } else { "" }
@@ -1571,36 +1576,43 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
     if state.store.get_setting(crate::setup::K_LINK).is_none() {
         return Err("Step 3: run Scan & link before cleaning duplicates.".to_string());
     }
-    let _busy = crate::sync::acquire_busy(state).map_err(|err| err.to_string())?;
-    state.sync.clear_stop();
     let dry = crate::sync::dry_run_enabled(state);
-    state.sync.update(|s| {
-        s.running = true;
-        s.queued = false;
-        s.stopping = false;
-        s.phase = "starting".to_string();
-        s.processed = 0;
-        s.total = 0;
-        s.downloaded = 0;
-        s.skipped = 0;
-        s.failed = 0;
-        s.metadata_updated = 0;
-        s.audio_replaced = 0;
-        s.artwork_updated = 0;
-        s.local_updated = 0;
-        s.update_failed = 0;
-        s.uploaded_to_ibroadcast = 0;
-        s.upload_failed = 0;
-        s.last_error = None;
-        s.dry_run = dry;
-    });
-    state.sync.log(format!(
-        "iBroadcast duplicate cleanup started{} (Downtify files and merge state are not changed)",
-        if dry { ", what-if dry run" } else { "" }
-    ));
-    state.trace.begin_run("duplicate cleanup", if dry { "what-if" } else { "manual" });
+    let preview = crate::sync::preview_bypasses_busy(state);
+    let _busy = if preview {
+        None
+    } else {
+        Some(crate::sync::acquire_busy(state).map_err(|err| err.to_string())?)
+    };
+    if !preview {
+        state.sync.clear_stop();
+        state.sync.update(|s| {
+            s.running = true;
+            s.queued = false;
+            s.stopping = false;
+            s.phase = "starting".to_string();
+            s.processed = 0;
+            s.total = 0;
+            s.downloaded = 0;
+            s.skipped = 0;
+            s.failed = 0;
+            s.metadata_updated = 0;
+            s.audio_replaced = 0;
+            s.artwork_updated = 0;
+            s.local_updated = 0;
+            s.update_failed = 0;
+            s.uploaded_to_ibroadcast = 0;
+            s.upload_failed = 0;
+            s.last_error = None;
+            s.dry_run = dry;
+        });
+        state.sync.log(format!(
+            "iBroadcast duplicate cleanup started{} (Downtify files and merge state are not changed)",
+            if dry { ", what-if dry run" } else { "" }
+        ));
+        state.trace.begin_run("duplicate cleanup", if dry { "what-if" } else { "manual" });
+    }
 
-    let outcome = dedupe_inner(state, dry).await;
+    let outcome = dedupe_inner(state, dry, preview).await;
     let (report, last_error) = match outcome {
         Ok(report) => {
             let last = report.errors.last().cloned();
@@ -1621,17 +1633,18 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
             )
         }
     };
-    state.sync.update(|s| {
-        s.running = false;
-        s.stopping = false;
-        s.phase = "idle".to_string();
-        s.last_run = Some(now_iso_ms());
-        s.last_result = Some(report.result.clone());
-        s.last_error = last_error.clone();
-    });
-    state.trace.record(
-        if report.result == "failed" { "error" } else { "run" },
-        format!("Duplicate cleanup finished: {}", report.result),
+    if !preview {
+        state.sync.update(|s| {
+            s.running = false;
+            s.stopping = false;
+            s.phase = "idle".to_string();
+            s.last_run = Some(now_iso_ms());
+            s.last_result = Some(report.result.clone());
+            s.last_error = last_error.clone();
+        });
+        state.trace.record(
+            if report.result == "failed" { "error" } else { "run" },
+            format!("Duplicate cleanup finished: {}", report.result),
         last_error.as_deref(),
         json!({
             "result": report.result,
@@ -1646,8 +1659,11 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
             "stale_duplicates_cleaned": report.stale_duplicates_cleaned,
             "message": report.message,
         }),
-    );
-    state.sync.clear_stop();
+        );
+    }
+    if !preview {
+        state.sync.clear_stop();
+    }
     drop(_busy);
     if state.sync.pending.load(std::sync::atomic::Ordering::SeqCst) {
         state.sync.notify.notify_one();
@@ -1655,14 +1671,18 @@ pub async fn deduplicate_library(state: &Arc<AppState>) -> Result<DedupeReport, 
     Ok(report)
 }
 
-async fn dedupe_inner(state: &Arc<AppState>, dry: bool) -> Result<DedupeReport> {
-    state.sync.update(|s| s.phase = "refreshing library".to_string());
+async fn dedupe_inner(state: &Arc<AppState>, dry: bool, quiet: bool) -> Result<DedupeReport> {
+    if !quiet {
+        state.sync.update(|s| s.phase = "refreshing library".to_string());
+    }
     state
         .library
         .refresh(&state.ib, true, crate::settings::library_ttl_seconds(state))
         .await
         .context("iBroadcast library could not be read")?;
-    state.sync.update(|s| s.phase = "reading Downtify library".to_string());
+    if !quiet {
+        state.sync.update(|s| s.phase = "reading Downtify library".to_string());
+    }
     let snap = state
         .watch_downtify
         .refresh()
