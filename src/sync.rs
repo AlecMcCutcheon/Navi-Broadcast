@@ -1,5 +1,6 @@
 use crate::app::AppState;
 use crate::downtify::{DwnSnapshot, DwnTrack};
+use crate::jobs::model::{JobState, UploadCleanupIntent, UploadIntent};
 use crate::library::Library;
 use crate::settings;
 use crate::setup::{LinkReport, RecheckReport};
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 use walkdir::WalkDir;
 
 const LOG_LIMIT: usize = 300;
@@ -323,7 +324,8 @@ pub fn start_scheduler(state: Arc<AppState>) {
                 // sync interval, so an upload never needs a manual restart.
                 let retry_pending = two_way_enabled(&state)
                     && !dry_run_enabled(&state)
-                    && state.store.get_setting(K_PENDING_UPLOADS).is_some()
+                    && (state.store.get_setting(K_PENDING_UPLOADS).is_some()
+                        || state.coordinator.jobs().has_open_uploads().unwrap_or(false))
                     && match elapsed {
                         Some(e) => e >= settings::pending_upload_retry_seconds(&state) as i64,
                         None => true,
@@ -447,12 +449,59 @@ fn push_sync_error(last_error: &mut Option<String>, err: String) {
     });
 }
 
+#[derive(Default)]
 struct UploadStep {
     uploaded: usize,
     failed: usize,
     stopped_for_dry: bool,
     stopped_by_user: bool,
     last_error: Option<String>,
+}
+
+#[derive(Clone)]
+struct UploadBatchBarrier {
+    settled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl UploadBatchBarrier {
+    fn new() -> Self {
+        Self { settled: Arc::new(AtomicBool::new(false)), notify: Arc::new(Notify::new()) }
+    }
+
+    fn mark(&self) {
+        if !self.settled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            if self.settled.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.settled.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct UploadStepTask {
+    handle: tokio::task::JoinHandle<UploadStep>,
+    barrier: UploadBatchBarrier,
+}
+
+impl UploadStepTask {
+    async fn settle(&self) {
+        self.barrier.wait().await;
+    }
+
+    async fn finish(self) -> std::result::Result<UploadStep, tokio::task::JoinError> {
+        self.handle.await
+    }
 }
 
 /// Ask Downtify to rescan its music folder before the upload step, so files
@@ -476,41 +525,52 @@ async fn rescan_downtify_before_uploads(state: &Arc<AppState>, snap: &mut DwnSna
     }
 }
 
-/// One upload step of a real sync: upload Downtify-only songs and finish
-/// pending uploads. The caller writes the returned counts into the sync status.
-async fn upload_step(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadStep {
-    let mut step = UploadStep {
-        uploaded: 0,
-        failed: 0,
-        stopped_for_dry: false,
-        stopped_by_user: false,
-        last_error: None,
-    };
+/// Start one upload step of a real sync in its own task. The upload sends
+/// eagerly; the caller waits only on the barrier (all uploads sent/finished or
+/// waiting_external after a watcher poll) so downloads can start while an
+/// upload waits for iBroadcast.
+async fn start_upload_step(state: &Arc<AppState>, snap: &DwnSnapshot) -> Option<UploadStepTask> {
     if !two_way_enabled(state) {
-        return step;
+        return None;
     }
     let upload_plan = compute_upload_plan(state, snap);
-    let has_pending_uploads = state.store.get_setting(K_PENDING_UPLOADS).is_some();
+    let has_pending_uploads = state.store.get_setting(K_PENDING_UPLOADS).is_some()
+        || state.coordinator.jobs().has_open_uploads().unwrap_or(false);
     if upload_plan.only_downtify == 0 && !has_pending_uploads {
-        return step;
+        return None;
     }
     if upload_plan.only_downtify > 0 {
         log_upload_summary(state, &upload_plan);
     }
     state.sync.update(|s| s.phase = "uploading new Downtify songs to iBroadcast".to_string());
-    let upload_dry = dry_run_enabled(state);
-    let report = run_upload_phase(state, snap, upload_dry, true).await;
-    if report.result == "dry-run" {
-        step.stopped_for_dry = true;
-        state.sync.update(|s| s.dry_run = true);
-    }
-    if report.stopped || state.sync.stop_requested() {
-        step.stopped_by_user = true;
-    }
-    step.uploaded = report.uploaded;
-    step.failed = report.failed;
-    step.last_error = report.errors.last().cloned();
-    step
+    let barrier = UploadBatchBarrier::new();
+    let barrier_inner = barrier.clone();
+    let task_state = state.clone();
+    let task_snap = snap.clone();
+    let handle = tokio::spawn(async move {
+        let report = run_upload_phase_inner(
+            &task_state,
+            &task_snap,
+            false,
+            true,
+            Some(barrier_inner),
+            false,
+            false,
+        )
+        .await;
+        let step = UploadStep {
+            uploaded: report.uploaded,
+            failed: report.failed,
+            stopped_for_dry: report.result == "dry-run",
+            stopped_by_user: report.stopped || task_state.sync.stop_requested(),
+            last_error: report.errors.last().cloned(),
+        };
+        if step.stopped_for_dry {
+            task_state.sync.update(|s| s.dry_run = true);
+        }
+        step
+    });
+    Some(UploadStepTask { handle, barrier })
 }
 
 async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Option<String>)> {
@@ -710,24 +770,14 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     }
 
     // 2. Upload Downtify-only songs and finish pending uploads. Rescan Downtify
-    // first and link the files it lists, so known local songs upload now.
+    // first and link the files it lists, so known local songs upload now. The
+    // upload batch runs beside playlists and downloads and releases them once
+    // every upload is sent or safely waiting_external.
+    let mut upload_task: Option<UploadStepTask> = None;
     if two_way_enabled(state) && !stopped_for_dry && !stopped_by_user {
         rescan_downtify_before_uploads(state, &mut dwn_snapshot).await;
         apply_downtify_map(state, &dwn_snapshot);
-        let step = upload_step(state, &dwn_snapshot).await;
-        state.sync.update(|s| {
-            s.uploaded_to_ibroadcast = step.uploaded;
-            s.upload_failed = step.failed;
-        });
-        if step.stopped_for_dry {
-            stopped_for_dry = true;
-        }
-        if step.stopped_by_user {
-            stopped_by_user = true;
-        }
-        if let Some(err) = step.last_error {
-            push_sync_error(&mut last_error, err);
-        }
+        upload_task = start_upload_step(state, &dwn_snapshot).await;
     }
 
     // 3. File Downtify's mirrored playlists in iBroadcast playlist folders, one
@@ -768,6 +818,13 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         }
     }
 
+    // Wait for the upload sends to finish or to be safely waiting_external
+    // before bulk downloads begin, so immediate uploads still map before the
+    // first download while a hidden upload never holds downloads back.
+    if let Some(task) = upload_task.as_ref() {
+        task.settle().await;
+    }
+
     // 4. Bulk downloads last. The planner creates durable jobs and the
     // coordinator owns worker scheduling, confirmation and job lifecycle.
     // Each job keeps only its intent and resource IDs and is revalidated
@@ -801,6 +858,33 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     let after = apply_downtify_map(state, &dwn_snapshot);
     if after.moved > 0 {
         state.sync.log(format!("Followed {} moved or renamed Downtify file(s)", after.moved));
+    }
+    if let Some(task) = upload_task.take() {
+        match task.finish().await {
+            Ok(step) => {
+                state.sync.update(|s| {
+                    s.uploaded_to_ibroadcast += step.uploaded;
+                    s.upload_failed += step.failed;
+                    if s.phase.starts_with("waiting for iBroadcast") {
+                        s.phase = "downloading".to_string();
+                    }
+                });
+                if step.stopped_for_dry {
+                    stopped_for_dry = true;
+                    state.sync.update(|s| s.dry_run = true);
+                }
+                if step.stopped_by_user {
+                    stopped_by_user = true;
+                }
+                if let Some(err) = step.last_error {
+                    push_sync_error(&mut last_error, err);
+                }
+            }
+            Err(err) => {
+                state.sync.log(format!("Upload task failed: {err}"));
+                push_sync_error(&mut last_error, format!("upload task stopped: {err}"));
+            }
+        }
     }
     let status = state.sync.status();
     let label = if stopped_by_user {
@@ -1141,13 +1225,15 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
     // the next pass or the end of the sync applies the latest snapshot.
     if two_way_enabled(state) {
         let upload_plan = compute_upload_plan(state, &snap);
-        let has_pending = state.store.get_setting(K_PENDING_UPLOADS).is_some();
-        if !upload_plan.items.is_empty() || has_pending {
+        let has_pending = state.store.get_setting(K_PENDING_UPLOADS).is_some()
+            || state.coordinator.jobs().has_open_uploads().unwrap_or(false);
+        let upload_batch_active = state.active_upload_batches.load(Ordering::SeqCst) > 0;
+        if (!upload_plan.items.is_empty() || has_pending) && !upload_batch_active {
             if !upload_plan.items.is_empty() {
                 log_upload_summary(state, &upload_plan);
             }
             let phase_before = state.sync.status().phase;
-            let report = run_upload_phase(state, &snap, false, false).await;
+            let report = run_upload_phase_inner(state, &snap, false, false, None, false, true).await;
             state.sync.update(|s| {
                 if s.phase.starts_with("waiting for iBroadcast") {
                     s.phase = phase_before;
@@ -4127,7 +4213,8 @@ pub struct UpdatePlan {
     pub items: Vec<UpdateItem>,
 }
 
-struct LocalSnapshot {
+#[derive(Clone)]
+pub(crate) struct LocalSnapshot {
     meta: TrackMeta,
     props: AudioProps,
     md5: String,
@@ -7666,7 +7753,7 @@ struct UploadDuplicate {
 /// with iBroadcast's upload checksum list and its library tag/path index, then
 /// reserves each upload's MD5, tags and path before sending it. A second worker
 /// with any same key is skipped, so two copies in one batch cannot both upload.
-struct UploadClaims {
+pub(crate) struct UploadClaims {
     md5s: HashSet<String>,
     tags: HashMap<String, String>,
     songs: Vec<(String, f64, String)>,
@@ -8216,27 +8303,8 @@ async fn check_upload_duplicate(
     title: &str,
     file: &str,
     local: &LocalSnapshot,
-    claims: Option<&Arc<Mutex<UploadClaims>>>,
     pending_retry: bool,
 ) -> Result<bool, String> {
-    let Some(claims) = claims else {
-        let msg = format!(
-            "Could not check iBroadcast upload checksums before uploading {name} - {title}; the file was not uploaded. Check the iBroadcast connection and try again."
-        );
-        state.sync.log(msg.clone());
-        state.trace.record(
-            "error",
-            format!("Not uploading \"{name} - {title}\" because the iBroadcast upload checksum list is unavailable"),
-            Some(&msg),
-            json!({
-                "downtify_id": d.id,
-                "file": file,
-                "md5": &local.md5,
-                "pending_retry": pending_retry,
-            }),
-        );
-        return Err(msg);
-    };
     let desired = desired_upload_meta(local, d);
     let md5 = local.md5.trim().to_lowercase();
     let tag_keys = duplicate_tag_keys(
@@ -8251,8 +8319,26 @@ async fn check_upload_duplicate(
     let local_duration = local.props.duration_ms as f64 / 1000.0;
     let song_duration = if local_duration > 0.0 { local_duration } else { d.duration };
     let duplicate = {
-        let mut guard = claims.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reserve(&md5, &tag_keys, &song, song_duration, path_key.as_deref())
+        let mut guard = state.upload_claims.lock().await;
+        let Some(claims) = guard.as_mut() else {
+            let msg = format!(
+                "Could not check iBroadcast upload checksums before uploading {name} - {title}; the file was not uploaded. Check the iBroadcast connection and try again."
+            );
+            state.sync.log(msg.clone());
+            state.trace.record(
+                "error",
+                format!("Not uploading \"{name} - {title}\" because the iBroadcast upload checksum list is unavailable"),
+                Some(&msg),
+                json!({
+                    "downtify_id": d.id,
+                    "file": file,
+                    "md5": &local.md5,
+                    "pending_retry": pending_retry,
+                }),
+            );
+            return Err(msg);
+        };
+        claims.reserve(&md5, &tag_keys, &song, song_duration, path_key.as_deref())
     };
     let Some(dup) = duplicate else {
         return Ok(false);
@@ -8562,6 +8648,47 @@ fn find_uploaded_track_detailed(
     }
 }
 
+/// Signal used by the sync upload barrier to tell whether a waiting job has
+/// already had its first library check or saw a fresh watcher generation.
+#[derive(Clone)]
+pub(crate) struct UploadWaitObserver {
+    pre_existing: bool,
+    first_pass_done: Arc<AtomicBool>,
+    new_generation_seen: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl UploadWaitObserver {
+    pub(crate) fn new(pre_existing: bool) -> Self {
+        Self {
+            pre_existing,
+            first_pass_done: Arc::new(AtomicBool::new(false)),
+            new_generation_seen: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn mark_first_pass(&self) {
+        if !self.first_pass_done.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn mark_new_generation(&self) {
+        if !self.new_generation_seen.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn barrier_ready(&self) -> bool {
+        if self.pre_existing {
+            self.first_pass_done.load(Ordering::SeqCst)
+        } else {
+            self.new_generation_seen.load(Ordering::SeqCst)
+        }
+    }
+}
+
 /// Wait for the iBroadcast library watcher to publish a library that lists the
 /// uploaded song: first by a track ID from an upload reply, then by a single
 /// clear title, artist and length match. All waiting uploads inspect the same
@@ -8573,6 +8700,7 @@ async fn wait_for_uploaded_track(
     local: &LocalSnapshot,
     pending: &PendingUpload,
     timeout_ms: u64,
+    observer: Option<UploadWaitObserver>,
 ) -> Result<UploadWait, String> {
     let timeout = Duration::from_millis(timeout_ms.max(1));
     let deadline = tokio::time::Instant::now() + timeout;
@@ -8628,6 +8756,7 @@ async fn wait_for_uploaded_track(
             }
         }
         if first_pass || is_new_generation {
+            let was_first_pass = first_pass;
             first_pass = false;
             let lib = published.library.clone();
             let library_track_count = lib.playable_tracks().len();
@@ -8696,6 +8825,14 @@ async fn wait_for_uploaded_track(
                     last_search_sig = Some(sig);
                     first_search = false;
                 }
+            if let Some(observer) = &observer {
+                if was_first_pass {
+                    observer.mark_first_pass();
+                }
+                if is_new_generation {
+                    observer.mark_new_generation();
+                }
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             return Ok(UploadWait::TimedOut { library_read });
@@ -8720,22 +8857,46 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
     if dry_run_enabled(state) {
         return;
     }
-    let list = load_upload_leftovers(state);
+    let jobs = state.coordinator.jobs();
+    let had_setting = state.store.get_setting(K_UPLOAD_LEFTOVERS).is_some();
+    let mut list = load_upload_leftovers(state);
+    let mut cleanup_jobs: HashMap<i64, i64> = HashMap::new();
+    let mut cleanup_payloads: HashMap<i64, Value> = HashMap::new();
+    for job in jobs.open_upload_cleanup_jobs().unwrap_or_default() {
+        if let Some(intent) = job.upload_cleanup_intent() {
+            cleanup_jobs.insert(intent.id, job.id);
+            cleanup_payloads.insert(intent.id, job.payload.clone());
+            if !list.iter().any(|l| l.id == intent.id) {
+                list.push(UploadLeftover {
+                    id: intent.id,
+                    file: intent.file,
+                    titles: intent.titles,
+                    artist: intent.artist,
+                    album_artist: intent.album_artist,
+                    duration: intent.duration,
+                });
+            }
+        }
+    }
     if list.is_empty() {
         return;
     }
     let mut keep: Vec<UploadLeftover> = Vec::new();
     let mut trash: Vec<UploadLeftover> = Vec::new();
+    let mut resolved: Vec<i64> = Vec::new();
     for item in list {
         let key = item.id.to_string();
         let mapped = state.store.get_sync_map(&key).map(|r| !r.downtify_id.is_empty()).unwrap_or(false);
         match lib.track(&key) {
             None => keep.push(item),
-            Some(t) if mapped || val_truthy(t, "trashed") || ib_track_is_incomplete(t) => {}
+            Some(t) if mapped || val_truthy(t, "trashed") || ib_track_is_incomplete(t) => resolved.push(item.id),
             Some(t) => {
                 let titles: HashSet<String> = item.titles.iter().cloned().collect();
                 if track_matches_upload(lib, t, &titles, &item.artist, &item.album_artist, item.duration) {
                     trash.push(item);
+                } else {
+                    // The ID now points at another song: drop it without touching it.
+                    resolved.push(item.id);
                 }
             }
         }
@@ -8743,7 +8904,10 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
     if !trash.is_empty() {
         let ids: Vec<i64> = trash.iter().map(|i| i.id).collect();
         match state.ib.trash_tracks(&ids).await {
-            Ok(()) => state.sync.log(format!("Moved {} late extra upload copy(ies) to the trash: {ids:?}", ids.len())),
+            Ok(()) => {
+                state.sync.log(format!("Moved {} late extra upload copy(ies) to the trash: {ids:?}", ids.len()));
+                resolved.extend(ids);
+            }
             Err(err) => {
                 state.sync.log(format!("Could not move late extra upload copy(ies) to the trash: {err}"));
                 keep.extend(trash);
@@ -8754,7 +8918,15 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
         let skip = keep.len() - MAX_UPLOAD_LEFTOVERS;
         keep.drain(..skip);
     }
-    save_upload_leftovers(state, &keep);
+    for id in resolved {
+        if let Some(job_id) = cleanup_jobs.remove(&id) {
+            let payload = cleanup_payloads.get(&id).cloned().unwrap_or_else(|| json!({ "id": id }));
+            let _ = jobs.mark_done_payload(job_id, &payload, "late extra upload copy handled");
+        }
+    }
+    if had_setting || !keep.is_empty() {
+        save_upload_leftovers(state, &keep);
+    }
 }
 
 /// Save the confirmed track ID in the map, then move any extra copy created by
@@ -8837,14 +9009,28 @@ async fn finish_confirmed_upload(
             }
         }
         if !late.is_empty() {
-            let _edit = sync_state_lock().lock().await;
-            let mut list = load_upload_leftovers(state);
-            for item in late {
-                if !list.iter().any(|l| l.id == item.id) {
-                    list.push(item);
+            {
+                let _edit = sync_state_lock().lock().await;
+                let mut list = load_upload_leftovers(state);
+                for item in &late {
+                    if !list.iter().any(|l| l.id == item.id) {
+                        list.push(item.clone());
+                    }
                 }
+                save_upload_leftovers(state, &list);
             }
-            save_upload_leftovers(state, &list);
+            let jobs = state.coordinator.jobs();
+            for item in &late {
+                let intent = UploadCleanupIntent {
+                    id: item.id,
+                    file: item.file.clone(),
+                    titles: item.titles.clone(),
+                    artist: item.artist.clone(),
+                    album_artist: item.album_artist.clone(),
+                    duration: item.duration,
+                };
+                let _ = jobs.enqueue_upload_cleanup(&intent);
+            }
         }
     }
     Ok(UploadOne::Uploaded)
@@ -8855,11 +9041,12 @@ async fn finish_confirmed_upload(
 /// first for the track ID from the upload reply, then by searching for the
 /// song by title, artist and length. If the song never shows, upload it again
 /// once. The pending entry is kept for the next run if it still does not show.
+#[allow(dead_code)]
 async fn upload_one_downtify(
     state: &Arc<AppState>,
     d: &DwnTrack,
     item: &UploadItem,
-    claims: Option<&Arc<Mutex<UploadClaims>>>,
+    _claims: Option<&Arc<Mutex<UploadClaims>>>,
     resolver: &ArtistResolver,
     artwork_cache: &ArtworkCache,
 ) -> Result<UploadOne, String> {
@@ -8894,7 +9081,7 @@ async fn upload_one_downtify(
                     "local_file": { "md5": &local.md5, "size_bytes": local.size, "tags": &local.meta, "audio": &local.props },
                 }),
             );
-            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms).await? {
+            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None).await? {
                 UploadWait::Found(id) => {
                     return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
                 }
@@ -8908,7 +9095,7 @@ async fn upload_one_downtify(
             // The earlier upload is not listed in iBroadcast. Before trying
             // again, apply the same duplicate rules iBroadcast uses after an
             // upload, so a copy that iBroadcast removed is not sent again.
-            if check_upload_duplicate(state, d, &name, &title, &file, &local, claims, true).await? {
+            if check_upload_duplicate(state, d, &name, &title, &file, &local, true).await? {
                 return Ok(UploadOne::AlreadyInIbroadcast);
             }
             state
@@ -8923,7 +9110,7 @@ async fn upload_one_downtify(
             entry
         }
         None => {
-            if check_upload_duplicate(state, d, &name, &title, &file, &local, claims, false).await? {
+            if check_upload_duplicate(state, d, &name, &title, &file, &local, false).await? {
                 return Ok(UploadOne::AlreadyInIbroadcast);
             }
             PendingUpload { new_id: 0, old_ids: Vec::new(), file: file.clone() }
@@ -9009,7 +9196,7 @@ async fn upload_one_downtify(
             save_pending_uploads(state, &all);
         }
         waits += 1;
-        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms).await? {
+        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None).await? {
             UploadWait::Found(id) => {
                 return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
             }
@@ -9102,6 +9289,7 @@ async fn load_remote_md5s(state: &Arc<AppState>) -> Option<Arc<HashSet<String>>>
     }
 }
 
+#[allow(dead_code)]
 async fn ensure_upload_claims(
     state: &Arc<AppState>,
     remote_md5s: &mut Option<Arc<HashSet<String>>>,
@@ -9122,6 +9310,7 @@ async fn ensure_upload_claims(
 /// read the audio, upload it, wait for iBroadcast to list it, then set its tags,
 /// cover and map. Shared state (pending list, artist IDs, cover uploads) is
 /// locked so workers cannot lose each other's changes.
+#[allow(dead_code)]
 async fn run_upload_tasks(
     state: &Arc<AppState>,
     tasks: Vec<(bool, UploadItem, DwnTrack)>,
@@ -9166,7 +9355,8 @@ async fn run_upload_tasks(
 /// only computes the plan (no files fetched, no uploads). Does not require the
 /// Repair & tag sync switch; callers use `plan.enabled` to decide for automatic
 /// sync runs. Pending uploads finish first (never upload the same file twice).
-pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool, link_map: bool) -> UploadReport {
+#[allow(dead_code)]
+async fn run_upload_phase_legacy(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool, link_map: bool) -> UploadReport {
     let mut report = UploadReport { dry_run: dry, ..Default::default() };
     let mut attempted: HashSet<String> = HashSet::new();
     let workers = settings::sync_workers(state);
@@ -9438,6 +9628,1559 @@ pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bo
     };
     report.message = upload_summary_message(&report, false);
     report
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+enum UploadOutcome {
+    Pending,
+    Wake,
+    Uploaded { resumed: bool },
+    Already { resumed: bool },
+    Failed {
+        err: String,
+        resumed: bool,
+        file: String,
+        artist: String,
+        title: String,
+        cancelled: bool,
+    },
+    Stopped {
+        err: Option<String>,
+        resumed: bool,
+        file: String,
+        artist: String,
+        title: String,
+    },
+    StoppedForDry,
+    WaitingStopped,
+}
+
+struct UploadEvent {
+    outcome: UploadOutcome,
+}
+
+struct ActiveUploadBatchGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveUploadBatchGuard<'a> {
+    fn new(state: &'a AppState) -> Self {
+        state.active_upload_batches.fetch_add(1, Ordering::SeqCst);
+        Self(&state.active_upload_batches)
+    }
+}
+
+impl Drop for ActiveUploadBatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct UploadBarrierGuard(Option<UploadBatchBarrier>);
+
+impl Drop for UploadBarrierGuard {
+    fn drop(&mut self) {
+        if let Some(barrier) = self.0.take() {
+            barrier.mark();
+        }
+    }
+}
+
+fn set_upload_report_fields(report: &mut UploadReport, plan: &UploadPlan) {
+    report.only_downtify = plan.only_downtify;
+    report.uploadable = plan.items.len();
+    report.duplicates_skipped = plan.duplicates_skipped;
+    report.incomplete_skipped = plan.incomplete_skipped;
+    report.pending_merge_skipped = plan.pending_merge_skipped;
+    report.in_shared_folder = plan.in_shared_folder;
+    report.from_downtify = plan.from_downtify;
+    report.unavailable = plan.unavailable;
+}
+
+fn trace_upload_plan(state: &Arc<AppState>, plan: &UploadPlan) {
+    state.trace.record(
+        "run",
+        format!(
+            "Upload plan: {} only in Downtify, {} ready to upload ({} shared folder, {} Downtify folder), {} without a readable file, {} in an incomplete folder skipped",
+            plan.only_downtify, plan.items.len(), plan.in_shared_folder, plan.from_downtify, plan.unavailable, plan.incomplete_skipped
+        ),
+        None,
+        json!({
+            "only_downtify": plan.only_downtify,
+            "uploadable": plan.items.len(),
+            "in_shared_folder": plan.in_shared_folder,
+            "from_downtify": plan.from_downtify,
+            "unavailable": plan.unavailable,
+            "incomplete_skipped": plan.incomplete_skipped,
+            "pending_merge_skipped": plan.pending_merge_skipped,
+            "items": plan.items.iter().map(|i| json!({
+                "downtify_id": i.downtify_id,
+                "title": i.title,
+                "artist": i.artist,
+                "album": i.album,
+                "file": i.file,
+                "source": i.source,
+                "reason": "Downtify track has no iBroadcast match in the map",
+            })).take(25).collect::<Vec<_>>(),
+        }),
+    );
+}
+
+fn pending_from_intent(intent: &UploadIntent) -> PendingUpload {
+    PendingUpload {
+        new_id: intent.new_id,
+        old_ids: intent.old_ids.clone(),
+        file: intent.file.clone(),
+    }
+}
+
+async fn cached_upload_local(state: &Arc<AppState>, d: &DwnTrack, file: &str) -> Result<LocalSnapshot, String> {
+    if let Some(local) = state.upload_local_cache.lock().await.get(file).cloned() {
+        return Ok(local);
+    }
+    let (path, _tmp) = upload_source_path(state, file, &d.id).await.map_err(|e| format!("{e:#}"))?;
+    let local = read_upload_file(path, file.to_string())
+        .await
+        .ok_or_else(|| format!("file is not valid audio: {file}"))?;
+    state.upload_local_cache.lock().await.insert(file.to_string(), local.clone());
+    Ok(local)
+}
+
+async fn ensure_shared_upload_claims(state: &Arc<AppState>) -> bool {
+    let mut guard = state.upload_claims.lock().await;
+    if guard.is_some() {
+        return true;
+    }
+    if let Some(md5s) = load_remote_md5s(state).await {
+        let lib = state.library.snapshot();
+        *guard = Some(UploadClaims::from_library(&lib, &md5s));
+        true
+    } else {
+        false
+    }
+}
+
+fn upload_job_d(state: &Arc<AppState>, snap: &DwnSnapshot, intent: &UploadIntent) -> Option<DwnTrack> {
+    snap.tracks
+        .iter()
+        .find(|t| t.id == intent.downtify_id)
+        .cloned()
+        .or_else(|| {
+            state
+                .watch_downtify
+                .current()
+                .snapshot
+                .tracks
+                .iter()
+                .find(|t| t.id == intent.downtify_id)
+                .cloned()
+        })
+}
+
+fn pending_retry_delay(state: &AppState) -> i64 {
+    now_unix() + settings::pending_upload_retry_seconds(state) as i64
+}
+
+async fn process_upload_job(
+    state: &Arc<AppState>,
+    job: crate::jobs::model::Job,
+    snap: &DwnSnapshot,
+    resolver: &ArtistResolver,
+    artwork_cache: &ArtworkCache,
+) -> UploadOutcome {
+    let jobs = state.coordinator.jobs();
+    let intent = job.upload_intent().unwrap_or_default();
+    let timeout_ms = settings::upload_confirm_timeout_ms(state);
+    let limit = wait_limit_text(timeout_ms);
+    let d = upload_job_d(state, snap, &intent);
+    let Some(d) = d else {
+        let err = "Downtify track is no longer listed".to_string();
+        let mut retry = intent.clone();
+        retry.stage = "wait".to_string();
+        retry.deadline_ms = 0;
+        retry.check_duplicate_on_send = true;
+        retry.resumed = true;
+        let _ = jobs.mark_upload_retry_wait(job.id, &retry, pending_retry_delay(state), &err);
+        return UploadOutcome::Failed {
+            err,
+            resumed: intent.resumed,
+            file: intent.file.clone(),
+            artist: intent.artist.clone(),
+            title: intent.title.clone(),
+            cancelled: false,
+        };
+    };
+    let file = if !intent.file.is_empty() {
+        intent.file.clone()
+    } else {
+        load_pending_uploads(state)
+            .get(&d.id)
+            .map(|p| p.file.clone())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| d.file.clone())
+    };
+    let name = if !d.artist.is_empty() {
+        d.artist.clone()
+    } else if !intent.artist.is_empty() {
+        intent.artist.clone()
+    } else {
+        "unknown artist".to_string()
+    };
+    let title = if !d.title.is_empty() {
+        d.title.clone()
+    } else if !intent.title.is_empty() {
+        intent.title.clone()
+    } else {
+        file.clone()
+    };
+    let finish_stage = intent.ready_id > 0 || intent.stage == "finish";
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        let err = if dry_run_enabled(state) {
+            "What-if mode turned on while upload was running; upload stopped".to_string()
+        } else {
+            "stopped by user while starting the upload job".to_string()
+        };
+        if intent.resumed || finish_stage || intent.effective_id() > 0 {
+            let mut retry = intent.clone();
+            retry.stage = if finish_stage { "finish".to_string() } else { "wait".to_string() };
+            retry.deadline_ms = 0;
+            retry.check_duplicate_on_send = true;
+            retry.resumed = true;
+            let _ = jobs.mark_upload_retry_wait(job.id, &retry, pending_retry_delay(state), &err);
+        } else {
+            let _ = jobs.mark_cancelled(job.id, &err);
+        }
+        return if dry_run_enabled(state) {
+            UploadOutcome::StoppedForDry
+        } else {
+            UploadOutcome::Stopped {
+                err: Some(err),
+                resumed: intent.resumed,
+                file,
+                artist: name,
+                title,
+            }
+        };
+    }
+    if intent.stage == "wait" && intent.ready_id <= 0 {
+        let mut retry = intent.clone();
+        retry.deadline_ms = 0;
+        retry.check_duplicate_on_send = true;
+        retry.resumed = true;
+        let _ = jobs.mark_upload_waiting_external(job.id, &retry, "waiting for iBroadcast");
+        return UploadOutcome::Wake;
+    }
+    if crate::downtify::is_incomplete_path(&file) {
+        let err = format!("file is in an incomplete folder and is never uploaded: {file}");
+        let _ = jobs.mark_upload_retry_wait(job.id, &intent, pending_retry_delay(state), &err);
+        return UploadOutcome::Failed {
+            err,
+            resumed: intent.resumed,
+            file,
+            artist: name,
+            title,
+            cancelled: false,
+        };
+    }
+    let cached = if finish_stage {
+        state.upload_local_cache.lock().await.get(&file).cloned()
+    } else {
+        None
+    };
+    let (path, _tmp, local) = if let Some(local) = cached {
+        (PathBuf::new(), None, local)
+    } else {
+        let (path, tmp) = match upload_source_path(state, &file, &d.id).await {
+            Ok(value) => value,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = jobs.mark_upload_retry_wait(job.id, &intent, pending_retry_delay(state), &msg);
+                return UploadOutcome::Failed {
+                    err: msg,
+                    resumed: intent.resumed,
+                    file,
+                    artist: name,
+                    title,
+                    cancelled: false,
+                };
+            }
+        };
+        let Some(local) = read_upload_file(path.clone(), file.clone()).await else {
+            let msg = format!("file is not valid audio: {file}");
+            let _ = jobs.mark_upload_retry_wait(job.id, &intent, pending_retry_delay(state), &msg);
+            return UploadOutcome::Failed {
+                err: msg,
+                resumed: intent.resumed,
+                file,
+                artist: name,
+                title,
+                cancelled: false,
+            };
+        };
+        state.upload_local_cache.lock().await.insert(file.clone(), local.clone());
+        (path, Some(tmp), local)
+    };
+    if finish_stage {
+        let found_id = if intent.ready_id > 0 { intent.ready_id } else { intent.new_id };
+        if found_id <= 0 {
+            let err = "upload job has no matched iBroadcast track ID".to_string();
+            let _ = jobs.mark_upload_retry_wait(job.id, &intent, pending_retry_delay(state), &err);
+            return UploadOutcome::Failed {
+                err,
+                resumed: intent.resumed,
+                file,
+                artist: name,
+                title,
+                cancelled: false,
+            };
+        }
+        let mut entry = PendingUpload {
+            new_id: found_id,
+            old_ids: intent.old_ids.clone(),
+            file: file.clone(),
+        };
+        entry.old_ids.retain(|id| *id != found_id);
+        match finish_confirmed_upload(state, &d, found_id, &entry, &local, resolver, artwork_cache).await {
+            Ok(_) => {
+                let mut done_intent = intent.clone();
+                done_intent.file = file.clone();
+                done_intent.artist = name.clone();
+                done_intent.title = title.clone();
+                done_intent.new_id = found_id;
+                done_intent.ready_id = found_id;
+                done_intent.stage = "done".to_string();
+                done_intent.deadline_ms = 0;
+                let payload = serde_json::to_value(&done_intent).unwrap_or(Value::Null);
+                if let Err(err) = jobs.mark_done_payload(job.id, &payload, "uploaded and mapped") {
+                    let msg = format!("could not update job: {err:#}");
+                    state.sync.log(format!("Upload job finished, but {msg}"));
+                    let _ = jobs.mark_upload_retry_wait(job.id, &done_intent, pending_retry_delay(state), &msg);
+                    return UploadOutcome::Failed {
+                        err: msg,
+                        resumed: intent.resumed,
+                        file,
+                        artist: name,
+                        title,
+                        cancelled: false,
+                    };
+                }
+                state.upload_local_cache.lock().await.remove(&file);
+                UploadOutcome::Uploaded { resumed: intent.resumed }
+            }
+            Err(err) => {
+                let mut retry = intent.clone();
+                retry.file = file.clone();
+                retry.artist = name.clone();
+                retry.title = title.clone();
+                retry.new_id = found_id;
+                retry.ready_id = found_id;
+                retry.stage = "finish".to_string();
+                retry.deadline_ms = 0;
+                retry.check_duplicate_on_send = true;
+                let _ = jobs.mark_upload_retry_wait(job.id, &retry, pending_retry_delay(state), &err);
+                UploadOutcome::Failed {
+                    err,
+                    resumed: intent.resumed,
+                    file,
+                    artist: name,
+                    title,
+                    cancelled: false,
+                }
+            }
+        }
+    } else {
+        process_upload_send(UploadSendCtx {
+            state,
+            jobs: &jobs,
+            job: &job,
+            intent: &intent,
+            d: &d,
+            path: &path,
+            file: &file,
+            local: &local,
+            name: &name,
+            title: &title,
+            limit: &limit,
+            timeout_ms,
+        })
+        .await
+    }
+}
+
+struct UploadSendCtx<'a> {
+    state: &'a Arc<AppState>,
+    jobs: &'a crate::jobs::store::JobStore,
+    job: &'a crate::jobs::model::Job,
+    intent: &'a UploadIntent,
+    d: &'a DwnTrack,
+    path: &'a Path,
+    file: &'a str,
+    local: &'a LocalSnapshot,
+    name: &'a str,
+    title: &'a str,
+    limit: &'a str,
+    timeout_ms: u64,
+}
+
+async fn process_upload_send(ctx: UploadSendCtx<'_>) -> UploadOutcome {
+    let UploadSendCtx {
+        state, jobs, job, intent, d, path, file, local, name, title, limit, timeout_ms,
+    } = ctx;
+    let source = if !intent.source.is_empty() {
+        intent.source.clone()
+    } else if state.cfg.music_dir.join(file).is_file() {
+        "shared".to_string()
+    } else {
+        "downtify".to_string()
+    };
+    let had_prior = intent.new_id > 0
+        || !intent.old_ids.is_empty()
+        || load_pending_uploads(state).contains_key(&d.id);
+    if intent.check_duplicate_on_send {
+        let _ = ensure_shared_upload_claims(state).await;
+        match check_upload_duplicate(state, d, name, title, file, local, had_prior).await {
+            Ok(true) => {
+                let payload = serde_json::to_value(intent).unwrap_or(Value::Null);
+                if let Err(err) = jobs.mark_done_payload(job.id, &payload, "already in iBroadcast") {
+                    let msg = format!("could not update job: {err:#}");
+                    state.sync.log(format!("Upload job found the song in iBroadcast, but {msg}"));
+                    let _ = jobs.mark_upload_retry_wait(job.id, intent, pending_retry_delay(state), &msg);
+                    return UploadOutcome::Failed {
+                        err: msg,
+                        resumed: intent.resumed,
+                        file: file.to_string(),
+                        artist: name.to_string(),
+                        title: title.to_string(),
+                        cancelled: false,
+                    };
+                }
+                state.upload_local_cache.lock().await.remove(file);
+                return UploadOutcome::Already { resumed: intent.resumed };
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let _ = jobs.mark_upload_retry_wait(job.id, intent, pending_retry_delay(state), &err);
+                return UploadOutcome::Failed {
+                    err,
+                    resumed: intent.resumed,
+                    file: file.to_string(),
+                    artist: name.to_string(),
+                    title: title.to_string(),
+                    cancelled: false,
+                };
+            }
+        }
+        if had_prior && intent.resumed {
+            state.sync.log(format!(
+                "iBroadcast did not show the earlier upload of {name} - {title} after {limit}; uploading it again"
+            ));
+            state.trace.record(
+                "upload",
+                format!("Earlier upload of \"{name} - {title}\" is still not listed after {limit}; uploading it again"),
+                Some("The pending upload was searched for in iBroadcast and was not found. Duplicate checks passed, so a new upload is tried."),
+                json!({ "downtify_id": d.id, "file": file, "waits": intent.rounds }),
+            );
+        }
+    }
+    state.trace.record(
+        "upload",
+        format!("Uploading \"{name} - {title}\" to iBroadcast from {file}"),
+        Some("No iBroadcast match exists for this Downtify song. Local tags win; empty local tags fall back to Downtify metadata."),
+        json!({
+            "downtify": dwn_track_trace(d),
+            "file": file,
+            "source": source,
+            "local_file": { "md5": &local.md5, "size_bytes": local.size, "tags": &local.meta, "audio": &local.props },
+            "desired_tags": desired_upload_meta(local, d),
+            "attempt": intent.rounds + 1,
+        }),
+    );
+    let mut entry = pending_from_intent(intent);
+    entry.file = file.to_string();
+    if entry.new_id <= 0 && entry.old_ids.is_empty() {
+        if let Some(mirror) = load_pending_uploads(state).get(&d.id) {
+            entry = mirror.clone();
+        }
+    }
+    let filename = Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or("track").to_string();
+    match state.ib.upload_audio(path, &filename, file).await {
+        Ok(crate::ibclient::UploadAudioResult::Accepted(reply)) => {
+            if entry.new_id > 0 && reply != Some(entry.new_id) && !entry.old_ids.contains(&entry.new_id) {
+                entry.old_ids.push(entry.new_id);
+            }
+            entry.new_id = reply.unwrap_or(0);
+            match reply {
+                Some(id) => {
+                    state.sync.log(format!(
+                        "Uploaded {name} - {title} to iBroadcast as track {id}; checking for up to {limit} that iBroadcast lists it"
+                    ));
+                    state.trace.record(
+                        "upload",
+                        format!("iBroadcast accepted upload of \"{name} - {title}\" as track {id}"),
+                        Some("Navi-Broadcast now waits for the iBroadcast library to list the new track, or finds it by title, artist and length."),
+                        json!({ "downtify_id": d.id, "file": file, "reply_track_id": id, "attempt": intent.rounds + 1 }),
+                    );
+                }
+                None => {
+                    state.sync.log(format!(
+                        "iBroadcast accepted the upload of {name} - {title} but did not name the track; searching iBroadcast for it for up to {limit}"
+                    ));
+                    state.trace.record(
+                        "upload",
+                        format!("iBroadcast accepted upload of \"{name} - {title}\" but named no track ID"),
+                        Some("Navi-Broadcast searches the iBroadcast library by title, artist and length."),
+                        json!({ "downtify_id": d.id, "file": file, "reply_track_id": null, "attempt": intent.rounds + 1 }),
+                    );
+                }
+            }
+        }
+        Ok(crate::ibclient::UploadAudioResult::MaybeArrived(message)) => {
+            if entry.new_id > 0 && !entry.old_ids.contains(&entry.new_id) {
+                entry.old_ids.push(entry.new_id);
+            }
+            entry.new_id = 0;
+            state.sync.log(format!(
+                "{message} for {name} - {title}; checking iBroadcast for up to {limit} before uploading again"
+            ));
+            state.trace.record(
+                "upload",
+                format!("Upload reply unclear for \"{name} - {title}\"; checking iBroadcast before uploading again"),
+                Some(&message),
+                json!({ "downtify_id": d.id, "file": file, "message": message, "attempt": intent.rounds + 1 }),
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            state.trace.record(
+                "error",
+                format!("Upload request failed for \"{name} - {title}\""),
+                Some(&msg),
+                json!({ "downtify_id": d.id, "file": file, "error": msg }),
+            );
+            let mut retry = intent.clone();
+            retry.file = file.to_string();
+            retry.artist = name.to_string();
+            retry.title = title.to_string();
+            retry.stage = "send".to_string();
+            retry.check_duplicate_on_send = true;
+            let _ = jobs.mark_upload_retry_wait(job.id, &retry, pending_retry_delay(state), &msg);
+            return UploadOutcome::Failed {
+                err: msg,
+                resumed: intent.resumed,
+                file: file.to_string(),
+                artist: name.to_string(),
+                title: title.to_string(),
+                cancelled: false,
+            };
+        }
+    }
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut all = load_pending_uploads(state);
+        all.insert(d.id.clone(), entry.clone());
+        save_pending_uploads(state, &all);
+    }
+    let mut wait_intent = intent.clone();
+    wait_intent.file = file.to_string();
+    wait_intent.artist = name.to_string();
+    wait_intent.title = title.to_string();
+    wait_intent.source = source;
+    wait_intent.new_id = entry.new_id;
+    wait_intent.old_ids = entry.old_ids.clone();
+    wait_intent.stage = "wait".to_string();
+    wait_intent.ready_id = 0;
+    wait_intent.rounds = intent.rounds.saturating_add(1);
+    wait_intent.deadline_ms = now_ms() + timeout_ms;
+    wait_intent.check_duplicate_on_send = false;
+    wait_intent.resumed = intent.resumed;
+    if let Err(err) = jobs.mark_upload_waiting_external(job.id, &wait_intent, "uploaded; waiting for iBroadcast to list it") {
+        let msg = format!("could not save waiting upload job: {err:#}");
+        return UploadOutcome::Failed {
+            err: msg,
+            resumed: intent.resumed,
+            file: file.to_string(),
+            artist: name.to_string(),
+            title: title.to_string(),
+            cancelled: false,
+        };
+    }
+    UploadOutcome::Pending
+}
+
+struct UploadWaiterCtx {
+    state: Arc<AppState>,
+    job_id: i64,
+    intent: UploadIntent,
+    snap: DwnSnapshot,
+    events: mpsc::UnboundedSender<UploadEvent>,
+    observer: UploadWaitObserver,
+    side_pass: bool,
+}
+
+fn spawn_upload_waiter(ctx: UploadWaiterCtx) {
+    let UploadWaiterCtx { state, job_id, intent, snap, events, observer, side_pass } = ctx;
+    tokio::spawn(async move {
+        let jobs = state.coordinator.jobs();
+        let Some(d) = upload_job_d(&state, &snap, &intent) else {
+            let err = "Downtify track is no longer listed".to_string();
+            let mut retry = intent.clone();
+            retry.stage = "wait".to_string();
+            retry.deadline_ms = 0;
+            retry.check_duplicate_on_send = true;
+            retry.resumed = true;
+            let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+            let _ = events.send(UploadEvent {
+                outcome: UploadOutcome::Failed {
+                    err,
+                    resumed: intent.resumed,
+                    file: intent.file.clone(),
+                    artist: intent.artist.clone(),
+                    title: intent.title.clone(),
+                    cancelled: false,
+                },
+            });
+            return;
+        };
+        let file = if !intent.file.is_empty() {
+            intent.file.clone()
+        } else {
+            load_pending_uploads(&state)
+                .get(&d.id)
+                .map(|p| p.file.clone())
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| d.file.clone())
+        };
+        let name = if !d.artist.is_empty() {
+            d.artist.clone()
+        } else if !intent.artist.is_empty() {
+            intent.artist.clone()
+        } else {
+            "unknown artist".to_string()
+        };
+        let title = if !d.title.is_empty() {
+            d.title.clone()
+        } else if !intent.title.is_empty() {
+            intent.title.clone()
+        } else {
+            file.clone()
+        };
+        let local = async {
+            if crate::downtify::is_incomplete_path(&file) {
+                return None;
+            }
+            cached_upload_local(&state, &d, &file).await.ok()
+        }
+        .await;
+        let Some(local) = local else {
+            let err = format!("file is not valid audio: {file}");
+            let mut retry = intent.clone();
+            retry.stage = "wait".to_string();
+            retry.deadline_ms = 0;
+            retry.check_duplicate_on_send = true;
+            retry.resumed = true;
+            let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+            let _ = events.send(UploadEvent {
+                outcome: UploadOutcome::Failed {
+                    err,
+                    resumed: intent.resumed,
+                    file,
+                    artist: name,
+                    title,
+                    cancelled: false,
+                },
+            });
+            return;
+        };
+        let pending = pending_from_intent(&intent);
+        if intent.resumed {
+            state.trace.record(
+                "upload",
+                format!("Resuming upload: checking iBroadcast for \"{name} - {title}\" before uploading again"),
+                Some("An earlier upload for this Downtify song is still pending; it is checked first so the audio is not uploaded twice."),
+                json!({
+                    "downtify": dwn_track_trace(&d),
+                    "file": &file,
+                    "pending_new_id": pending.new_id,
+                    "pending_old_ids": pending.old_ids,
+                    "local_file": { "md5": &local.md5, "size_bytes": local.size, "tags": &local.meta, "audio": &local.props },
+                }),
+            );
+        }
+        let timeout_ms = settings::upload_confirm_timeout_ms(&state);
+        let limit = wait_limit_text(timeout_ms);
+        let result = wait_for_uploaded_track(&state, &d, &local, &pending, timeout_ms, Some(observer.clone())).await;
+        let outcome = match result {
+            Ok(UploadWait::Found(id)) => {
+                let mut updated = pending.clone();
+                updated.new_id = id;
+                updated.old_ids.retain(|old| *old != id);
+                updated.file = file.clone();
+                {
+                    let _edit = sync_state_lock().lock().await;
+                    let mut all = load_pending_uploads(&state);
+                    all.insert(d.id.clone(), updated);
+                    save_pending_uploads(&state, &all);
+                }
+                let mut finish = intent.clone();
+                finish.file = file;
+                finish.artist = name;
+                finish.title = title;
+                finish.new_id = id;
+                finish.ready_id = id;
+                finish.stage = "finish".to_string();
+                finish.deadline_ms = 0;
+                finish.old_ids.retain(|old| *old != id);
+                finish.check_duplicate_on_send = true;
+                if !jobs
+                    .requeue_upload_for_finish(job_id, &finish, "found in iBroadcast; finishing tags and map")
+                    .unwrap_or(false)
+                {
+                    // Keep the batch barrier from waiting forever if the job vanished.
+                    observer.mark_first_pass();
+                    observer.mark_new_generation();
+                }
+                UploadOutcome::Wake
+            }
+            Ok(UploadWait::TimedOut { library_read: false }) => {
+                let err = format!(
+                    "Could not read the iBroadcast library during the {limit} wait for {name} - {title}. The song stays pending; the next upload run checks and tries again."
+                );
+                let mut retry = intent.clone();
+                retry.file = file;
+                retry.artist = name;
+                retry.title = title;
+                retry.stage = "wait".to_string();
+                retry.deadline_ms = 0;
+                retry.check_duplicate_on_send = true;
+                retry.resumed = true;
+                let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                UploadOutcome::Failed {
+                    err,
+                    resumed: intent.resumed,
+                    file: retry.file,
+                    artist: retry.artist,
+                    title: retry.title,
+                    cancelled: false,
+                }
+            }
+            Ok(UploadWait::TimedOut { library_read: true }) => {
+                if intent.rounds < MAX_UPLOAD_WAIT_ROUNDS as u32 {
+                    let mut next = intent.clone();
+                    next.file = file;
+                    next.artist = name;
+                    next.title = title;
+                    next.stage = "send".to_string();
+                    next.deadline_ms = 0;
+                    next.check_duplicate_on_send = intent.resumed;
+                    state.sync.log(format!(
+                        "iBroadcast did not show {} - {} after {limit}; uploading it again",
+                        next.artist, next.title
+                    ));
+                    let _ = jobs.requeue_upload_for_send(job_id, &next, "did not show after wait; uploading again");
+                    UploadOutcome::Wake
+                } else {
+                    let err = format!(
+                        "iBroadcast did not show {name} - {title} after {limit} of waiting following its upload. The song stays pending; the next upload run checks and tries again."
+                    );
+                    let mut retry = intent.clone();
+                    retry.file = file;
+                    retry.artist = name;
+                    retry.title = title;
+                    retry.stage = "wait".to_string();
+                    retry.deadline_ms = 0;
+                    retry.check_duplicate_on_send = true;
+                    retry.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                    UploadOutcome::Failed {
+                        err,
+                        resumed: intent.resumed,
+                        file: retry.file,
+                        artist: retry.artist,
+                        title: retry.title,
+                        cancelled: false,
+                    }
+                }
+            }
+            Err(err) => {
+                if state.sync.stop_requested() {
+                    let mut retry = intent.clone();
+                    retry.file = file.clone();
+                    retry.stage = "wait".to_string();
+                    retry.deadline_ms = 0;
+                    retry.check_duplicate_on_send = true;
+                    retry.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                    UploadOutcome::Stopped {
+                        err: Some(err),
+                        resumed: intent.resumed,
+                        file,
+                        artist: name,
+                        title,
+                    }
+                } else if dry_run_enabled(&state) {
+                    let mut retry = intent.clone();
+                    retry.file = file.clone();
+                    retry.stage = "wait".to_string();
+                    retry.deadline_ms = 0;
+                    retry.check_duplicate_on_send = true;
+                    retry.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                    UploadOutcome::StoppedForDry
+                } else if state.sync.background_stop() {
+                    if side_pass {
+                        let mut retry = intent.clone();
+                        retry.file = file.clone();
+                        retry.stage = "wait".to_string();
+                        retry.deadline_ms = 0;
+                        retry.check_duplicate_on_send = true;
+                        retry.resumed = true;
+                        let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                        UploadOutcome::Failed {
+                            err,
+                            resumed: intent.resumed,
+                            file,
+                            artist: name,
+                            title,
+                            cancelled: true,
+                        }
+                    } else {
+                        UploadOutcome::WaitingStopped
+                    }
+                } else {
+                    let mut retry = intent.clone();
+                    retry.file = file.clone();
+                    retry.stage = "wait".to_string();
+                    retry.deadline_ms = 0;
+                    retry.check_duplicate_on_send = true;
+                    retry.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                    UploadOutcome::Failed {
+                        err,
+                        resumed: intent.resumed,
+                        file: retry.file,
+                        artist: name,
+                        title,
+                        cancelled: false,
+                    }
+                }
+            }
+        };
+        let _ = events.send(UploadEvent { outcome });
+    });
+}
+
+async fn finish_upload_job_detached(state: Arc<AppState>, job_id: i64) {
+    let jobs = state.coordinator.jobs();
+    let Ok(Some(job)) = jobs.claim_upload_job(job_id) else {
+        return;
+    };
+    let snap = (*state.watch_downtify.current().snapshot).clone();
+    let resolver = ArtistResolver::new(&state.library.snapshot());
+    let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    if let UploadOutcome::Failed { err, resumed, file, .. } =
+        process_upload_job(&state, job, &snap, &resolver, &artwork_cache).await
+    {
+        if resumed {
+            state
+                .sync
+                .log(format!("Could not finish earlier upload to iBroadcast for {file}: {err}"));
+        } else {
+            state.sync.log(format!("Failed to upload to iBroadcast: {file}: {err}"));
+        }
+    }
+}
+
+/// Match waiting_external upload jobs against the current library snapshot
+/// with the same rules as `find_uploaded_track_detailed`. When no upload batch
+/// is active, the matched job is finished here; otherwise the active batch's
+/// worker pool picks the queued finish step up.
+pub(crate) async fn match_waiting_uploads(state: &Arc<AppState>) {
+    if state.active_upload_batches.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let jobs = state.coordinator.jobs();
+    let waiting = jobs.waiting_upload_jobs().unwrap_or_default();
+    if waiting.is_empty() {
+        return;
+    }
+    let lib = state.library.snapshot();
+    let snap = (*state.watch_downtify.current().snapshot).clone();
+    for job in waiting {
+        let intent = job.upload_intent().unwrap_or_default();
+        let Some(d) = upload_job_d(state, &snap, &intent) else {
+            continue;
+        };
+        let file = if !intent.file.is_empty() {
+            intent.file.clone()
+        } else {
+            load_pending_uploads(state)
+                .get(&d.id)
+                .map(|p| p.file.clone())
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| d.file.clone())
+        };
+        if crate::downtify::is_incomplete_path(&file) {
+            continue;
+        }
+        let local = cached_upload_local(state, &d, &file).await.ok();
+        let Some(local) = local else {
+            continue;
+        };
+        let pending = PendingUpload {
+            new_id: intent.new_id,
+            old_ids: intent.old_ids.clone(),
+            file: file.clone(),
+        };
+        let mut found = None;
+        for id in pending.candidate_ids() {
+            if library_has_track(&lib, id) {
+                found = Some(id);
+                break;
+            }
+        }
+        if found.is_none() {
+            let search = find_uploaded_track_detailed(state, &lib, &d, &local);
+            found = search.found.and_then(|value| value.parse::<i64>().ok());
+        }
+        let Some(id) = found else {
+            continue;
+        };
+        let mut updated = pending.clone();
+        updated.new_id = id;
+        updated.old_ids.retain(|old| *old != id);
+        updated.file = file.clone();
+        {
+            let _edit = sync_state_lock().lock().await;
+            let mut all = load_pending_uploads(state);
+            all.insert(d.id.clone(), updated);
+            save_pending_uploads(state, &all);
+        }
+        let mut finish = intent.clone();
+        finish.file = file;
+        finish.new_id = id;
+        finish.ready_id = id;
+        finish.stage = "finish".to_string();
+        finish.deadline_ms = 0;
+        finish.old_ids.retain(|old| *old != id);
+        finish.check_duplicate_on_send = true;
+        if jobs
+            .requeue_upload_for_finish(job.id, &finish, "found in iBroadcast; finishing tags and map")
+            .unwrap_or(false)
+            && state.active_upload_batches.load(Ordering::SeqCst) == 0
+        {
+            let det_state = state.clone();
+            tokio::spawn(async move {
+                finish_upload_job_detached(det_state, job.id).await;
+            });
+        }
+    }
+}
+
+/// Keep the library watcher polling fast while a waiting upload exists outside
+/// an upload batch, match new generations, and expire waits into retry_wait.
+pub(crate) async fn upload_watch_loop(state: Arc<AppState>) {
+    let mut rx = state.library.subscribe();
+    let mut guard: Option<crate::watch::library::LibraryWaitGuard> = None;
+    let mut last_gen: Option<u64> = None;
+    loop {
+        let waiting = state.coordinator.jobs().waiting_upload_jobs().unwrap_or_default();
+        let active = state.active_upload_batches.load(Ordering::SeqCst) > 0;
+        if waiting.is_empty() || active {
+            guard = None;
+            last_gen = None;
+            tokio::select! {
+                _ = rx.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+            continue;
+        }
+        if guard.is_none() {
+            guard = Some(state.library.begin_wait());
+        }
+        let got_gen = rx.borrow_and_update().generation;
+        if last_gen != Some(got_gen) {
+            last_gen = Some(got_gen);
+            match_waiting_uploads(&state).await;
+        }
+        let jobs = state.coordinator.jobs();
+        let timeout_ms = settings::upload_confirm_timeout_ms(&state);
+        let limit = wait_limit_text(timeout_ms);
+        let now = now_ms();
+        let snap = (*state.watch_downtify.current().snapshot).clone();
+        for job in jobs.waiting_upload_jobs().unwrap_or_default() {
+            let mut intent = job.upload_intent().unwrap_or_default();
+            if intent.deadline_ms == 0 {
+                intent.deadline_ms = now + timeout_ms;
+                let _ = jobs.update_waiting_upload(job.id, &intent, "waiting for iBroadcast to list the upload");
+                continue;
+            }
+            if now >= intent.deadline_ms {
+                let d = upload_job_d(&state, &snap, &intent);
+                let file = if !intent.file.is_empty() {
+                    intent.file.clone()
+                } else {
+                    d.as_ref().map(|t| t.file.clone()).unwrap_or_default()
+                };
+                let name = d
+                    .as_ref()
+                    .map(|t| t.artist.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown artist".to_string());
+                let title = d
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| file.clone());
+                let err = format!(
+                    "iBroadcast did not show {name} - {title} after {limit} of waiting following its upload. The song stays pending; the next upload run checks and tries again."
+                );
+                let mut retry = intent.clone();
+                retry.stage = "wait".to_string();
+                retry.deadline_ms = 0;
+                retry.rounds = intent.rounds.max(1);
+                retry.check_duplicate_on_send = true;
+                retry.resumed = true;
+                let _ = jobs.mark_upload_retry_wait(job.id, &retry, pending_retry_delay(&state), &err);
+                state.sync.log(err);
+            }
+        }
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+    }
+}
+
+fn handle_upload_event(
+    state: &Arc<AppState>,
+    report: &mut UploadReport,
+    resumed_count: &mut usize,
+    stopped_for_dry: &mut bool,
+    event: UploadEvent,
+) {
+    match event.outcome {
+        UploadOutcome::Pending | UploadOutcome::Wake | UploadOutcome::WaitingStopped => {}
+        UploadOutcome::Uploaded { resumed } => {
+            report.uploaded += 1;
+            if resumed {
+                *resumed_count += 1;
+            }
+        }
+        UploadOutcome::Already { resumed } => {
+            report.already_in_ibroadcast += 1;
+            if resumed {
+                *resumed_count += 1;
+            }
+        }
+        UploadOutcome::Failed { err, resumed, file, artist, title, cancelled } => {
+            let _ = cancelled;
+            report.failed += 1;
+            if resumed {
+                state.sync.log(format!(
+                    "Could not finish earlier upload to iBroadcast for {file}: {err}"
+                ));
+            } else {
+                state.sync.log(format!(
+                    "Failed to upload to iBroadcast: {artist} - {title}: {err}"
+                ));
+                state.trace.record(
+                    "error",
+                    format!("Failed to upload \"{artist} - {title}\" to iBroadcast"),
+                    Some(&err),
+                    json!({
+                        "file": file,
+                        "title": title,
+                        "artist": artist,
+                    }),
+                );
+            }
+            if report.errors.len() < 20 {
+                report.errors.push(err);
+            }
+        }
+        UploadOutcome::Stopped { err, resumed, file, artist, title } => {
+            if !report.stopped {
+                report.stopped = true;
+                match err {
+                    Some(err) if resumed => state
+                        .sync
+                        .log(format!("Upload stopped by user while working on {file}: {err}")),
+                    Some(err) => state
+                        .sync
+                        .log(format!("Upload stopped by user while working on {artist} - {title}: {err}")),
+                    None => state.sync.log("Upload stopped by user: no more songs will be uploaded"),
+                }
+            }
+        }
+        UploadOutcome::StoppedForDry => {
+            if !*stopped_for_dry {
+                *stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while upload was running: stopped uploading");
+            }
+        }
+    }
+}
+
+pub async fn run_upload_phase(state: &Arc<AppState>, snap: &DwnSnapshot, dry: bool, link_map: bool) -> UploadReport {
+    run_upload_phase_inner(state, snap, dry, link_map, None, true, false).await
+}
+
+async fn finish_upload_report(
+    state: &Arc<AppState>,
+    snap: &DwnSnapshot,
+    link_map: bool,
+    mut report: UploadReport,
+    resumed_count: usize,
+    stopped_for_dry: bool,
+) -> UploadReport {
+    if resumed_count > 0 {
+        state.sync.log(format!(
+            "Finished {resumed_count} earlier upload(s) to iBroadcast without uploading again"
+        ));
+        let _ = state.library.refresh(&state.ib, true, 0).await;
+        let lib = state.library.snapshot();
+        let mut guard = state.upload_claims.lock().await;
+        if let Some(claims) = guard.as_mut() {
+            claims.add_library(&lib);
+        }
+        drop(guard);
+        if link_map {
+            let _map = state.sync_map_lock.lock().await;
+            apply_downtify_map(state, snap);
+        }
+    }
+    if report.uploaded > 0 {
+        if let Err(err) = state.library.refresh(&state.ib, true, 0).await {
+            state.sync.log(format!("Could not refresh the iBroadcast library after uploads: {err}"));
+        }
+        if link_map {
+            let _map = state.sync_map_lock.lock().await;
+            apply_downtify_map(state, snap);
+        }
+    }
+    let plan2 = compute_upload_plan(state, snap);
+    set_upload_report_fields(&mut report, &plan2);
+    report.remaining = plan2.items.len();
+    report.result = if stopped_for_dry {
+        "dry-run".to_string()
+    } else if report.stopped {
+        "stopped".to_string()
+    } else if report.failed > 0 {
+        "completed with errors".to_string()
+    } else if plan2.items.is_empty() && report.uploaded == 0 && report.already_in_ibroadcast == 0 {
+        "nothing to upload".to_string()
+    } else {
+        "completed".to_string()
+    };
+    report.message = upload_summary_message(&report, false);
+    report
+}
+
+async fn run_upload_phase_inner(
+    state: &Arc<AppState>,
+    snap: &DwnSnapshot,
+    dry: bool,
+    link_map: bool,
+    barrier: Option<UploadBatchBarrier>,
+    manual: bool,
+    side_pass: bool,
+) -> UploadReport {
+    let _active_batch = ActiveUploadBatchGuard::new(state);
+    let check_barrier = barrier.clone();
+    let _barrier_guard = UploadBarrierGuard(barrier);
+    let mut report = UploadReport { dry_run: dry, ..Default::default() };
+    let plan_start = compute_upload_plan(state, snap);
+    if dry {
+        set_upload_report_fields(&mut report, &plan_start);
+        trace_upload_plan(state, &plan_start);
+        report.result = "dry-run".to_string();
+        report.remaining = plan_start.items.len();
+        report.message = upload_summary_message(&report, true);
+        return report;
+    }
+    let jobs = state.coordinator.jobs();
+    let pending_map = load_pending_uploads(state);
+    let mut dropped: Vec<String> = Vec::new();
+    for (dwn_id, p) in &pending_map {
+        let Some(d) = snap.tracks.iter().find(|t| t.id == *dwn_id).cloned() else {
+            state.sync.log(format!(
+                "Pending upload track {} for Downtify {dwn_id} is no longer in Downtify; dropping the pending entry",
+                p.new_id
+            ));
+            dropped.push(dwn_id.clone());
+            continue;
+        };
+        if crate::downtify::is_incomplete_path(&p.file) {
+            state.sync.log(format!(
+                "Pending upload track {} for Downtify {dwn_id} is in an incomplete folder; dropping the pending entry",
+                p.new_id
+            ));
+            dropped.push(dwn_id.clone());
+            continue;
+        }
+        let source = if state.cfg.music_dir.join(&p.file).is_file()
+            || !crate::downtify::is_outside_shared_folder(&p.file)
+        {
+            "shared"
+        } else {
+            "downtify"
+        };
+        let intent = UploadIntent {
+            downtify_id: dwn_id.clone(),
+            file: p.file.clone(),
+            title: d.title.clone(),
+            artist: d.artist.clone(),
+            album: d.album.clone(),
+            source: source.to_string(),
+            new_id: p.new_id,
+            old_ids: p.old_ids.clone(),
+            stage: "wait".to_string(),
+            rounds: 1,
+            deadline_ms: 0,
+            check_duplicate_on_send: true,
+            resumed: true,
+            ..Default::default()
+        };
+        let _ = jobs.insert_upload_waiting(&intent, "resuming pending upload; checking iBroadcast before uploading again");
+    }
+    if !dropped.is_empty() {
+        {
+            let _edit = sync_state_lock().lock().await;
+            let mut current = load_pending_uploads(state);
+            for id in &dropped {
+                current.remove(id);
+            }
+            save_pending_uploads(state, &current);
+        }
+        for job in jobs.open_upload_jobs().unwrap_or_default() {
+            if let Some(intent) = job.upload_intent() {
+                if dropped.contains(&intent.downtify_id) {
+                    let _ = jobs.mark_cancelled(job.id, "pending upload dropped");
+                }
+            }
+        }
+    }
+    let mut pre_existing_waiting: HashSet<i64> = HashSet::new();
+    let now = now_unix();
+    for job in jobs.open_upload_jobs().unwrap_or_default() {
+        let mut intent = job.upload_intent().unwrap_or_default();
+        match job.state {
+            JobState::WaitingExternal => {
+                pre_existing_waiting.insert(job.id);
+            }
+            JobState::RetryWait => {
+                if !manual && job.not_before > now {
+                    continue;
+                }
+                if intent.stage == "finish" || intent.ready_id > 0 {
+                    intent.stage = "finish".to_string();
+                    let _ = jobs.promote_upload_retry_to_queued(job.id, &intent, "retrying upload finish");
+                } else if intent.candidate_ids().is_empty() {
+                    intent.stage = "send".to_string();
+                    intent.deadline_ms = 0;
+                    intent.check_duplicate_on_send = true;
+                    let _ = jobs.promote_upload_retry_to_queued(job.id, &intent, "retrying upload");
+                } else {
+                    intent.stage = "wait".to_string();
+                    intent.rounds = 1;
+                    intent.deadline_ms = 0;
+                    intent.check_duplicate_on_send = true;
+                    intent.resumed = true;
+                    if jobs
+                        .promote_upload_retry_to_waiting(job.id, &intent, "retrying pending upload check")
+                        .unwrap_or(false)
+                    {
+                        pre_existing_waiting.insert(job.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for job in jobs.open_upload_jobs().unwrap_or_default() {
+        if job.state == JobState::WaitingExternal {
+            pre_existing_waiting.insert(job.id);
+        }
+    }
+    trace_upload_plan(state, &plan_start);
+    for item in &plan_start.items {
+        let intent = UploadIntent {
+            downtify_id: item.downtify_id.clone(),
+            file: item.file.clone(),
+            title: item.title.clone(),
+            artist: item.artist.clone(),
+            album: item.album.clone(),
+            source: item.source.clone(),
+            stage: "send".to_string(),
+            rounds: 0,
+            deadline_ms: 0,
+            check_duplicate_on_send: true,
+            ..Default::default()
+        };
+        let _ = jobs.enqueue_upload_new(&intent);
+    }
+    let owned_ids: Vec<i64> = jobs
+        .open_upload_jobs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+    if owned_ids.is_empty() {
+        return finish_upload_report(state, snap, link_map, report, 0, false).await;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<UploadEvent>();
+    let resolver = ArtistResolver::new(&state.library.snapshot());
+    let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let batch_done = Arc::new(AtomicBool::new(false));
+    let work_notify = Arc::new(Notify::new());
+    let worker_count = settings::sync_workers(state).clamp(1, 8);
+    let mut handles = Vec::new();
+    for _ in 0..worker_count {
+        let worker_state = state.clone();
+        let worker_snap = snap.clone();
+        let worker_tx = tx.clone();
+        let worker_resolver = resolver.clone();
+        let worker_cache = artwork_cache.clone();
+        let worker_done = batch_done.clone();
+        let worker_notify = work_notify.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if worker_done.load(Ordering::SeqCst)
+                    || worker_state.sync.stop_requested()
+                    || dry_run_enabled(&worker_state)
+                    || worker_state.sync.background_stop()
+                {
+                    break;
+                }
+                let jobs = worker_state.coordinator.jobs();
+                match jobs.claim_next_upload() {
+                    Ok(Some(job)) => {
+                        let outcome = process_upload_job(
+                            &worker_state,
+                            job,
+                            &worker_snap,
+                            &worker_resolver,
+                            &worker_cache,
+                        )
+                        .await;
+                        let _ = worker_tx.send(UploadEvent { outcome });
+                        worker_notify.notify_waiters();
+                    }
+                    Ok(None) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(15),
+                            worker_notify.notified(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = worker_tx.send(UploadEvent {
+                            outcome: UploadOutcome::Failed {
+                                err: format!("{err:#}"),
+                                resumed: false,
+                                file: String::new(),
+                                artist: String::new(),
+                                title: String::new(),
+                                cancelled: false,
+                            },
+                        });
+                        worker_done.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    let mut resumed_count = 0usize;
+    let mut stopped_for_dry = false;
+    let mut waiters: HashMap<i64, UploadWaitObserver> = HashMap::new();
+    loop {
+        while let Ok(ev) = rx.try_recv() {
+            handle_upload_event(state, &mut report, &mut resumed_count, &mut stopped_for_dry, ev);
+        }
+        let open_jobs = jobs.open_upload_jobs().unwrap_or_default();
+        let owned_open = open_jobs.iter().any(|job| {
+            owned_ids.contains(&job.id)
+                && matches!(
+                    job.state,
+                    JobState::Queued | JobState::Running | JobState::WaitingExternal
+                )
+        });
+        let stopping = state.sync.stop_requested();
+        let dry_now = dry_run_enabled(state);
+        let background_stop = state.sync.background_stop();
+        if stopping || dry_now || background_stop {
+            if background_stop && !stopping && !dry_now {
+                break;
+            }
+            if dry_now && !stopped_for_dry {
+                stopped_for_dry = true;
+                state.sync.update(|s| s.dry_run = true);
+                state.sync.log("What-if mode turned on while upload was running: stopped uploading");
+            }
+            for job in jobs.open_upload_jobs().unwrap_or_default() {
+                if !owned_ids.contains(&job.id) {
+                    continue;
+                }
+                match job.state {
+                    JobState::Queued => {
+                        let reason = if dry_now {
+                            "What-if mode turned on"
+                        } else {
+                            "stopped by user"
+                        };
+                        let _ = jobs.mark_cancelled(job.id, reason);
+                    }
+                    JobState::WaitingExternal => {
+                        let mut intent = job.upload_intent().unwrap_or_default();
+                        intent.stage = "wait".to_string();
+                        intent.deadline_ms = 0;
+                        intent.check_duplicate_on_send = true;
+                        intent.resumed = true;
+                        let _ = jobs.mark_upload_retry_wait(
+                            job.id,
+                            &intent,
+                            pending_retry_delay(state),
+                            "stopped while waiting for iBroadcast",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if stopping && !report.stopped {
+                report.stopped = true;
+                state
+                    .sync
+                    .log("Upload stopped by user: no more songs will be uploaded");
+            }
+            break;
+        }
+        if let Some(barrier) = &check_barrier {
+            if !barrier.settled.load(Ordering::SeqCst) {
+                let mut all_ready = true;
+                for id in &owned_ids {
+                    let job_state = open_jobs.iter().find(|j| j.id == *id).map(|j| j.state);
+                    match job_state {
+                        None
+                        | Some(JobState::Done)
+                        | Some(JobState::Cancelled)
+                        | Some(JobState::RetryWait)
+                        | Some(JobState::NeedsAttention) => {}
+                        Some(JobState::WaitingExternal) => {
+                            let ready = waiters
+                                .get(id)
+                                .map(|observer| observer.barrier_ready())
+                                .unwrap_or(false);
+                            if !ready {
+                                all_ready = false;
+                                break;
+                            }
+                        }
+                        Some(JobState::Queued) | Some(JobState::Running) => {
+                            all_ready = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ready {
+                    barrier.mark();
+                }
+            }
+        }
+        waiters.retain(|id, _| {
+            open_jobs
+                .iter()
+                .any(|job| job.id == *id && job.state == JobState::WaitingExternal)
+        });
+        for job in &open_jobs {
+            if !owned_ids.contains(&job.id) || job.state != JobState::WaitingExternal {
+                continue;
+            }
+            if waiters.contains_key(&job.id) {
+                continue;
+            }
+            let intent = job.upload_intent().unwrap_or_default();
+            let pre_existing = pre_existing_waiting.contains(&job.id) || intent.resumed;
+            let observer = UploadWaitObserver::new(pre_existing);
+            waiters.insert(job.id, observer.clone());
+            spawn_upload_waiter(UploadWaiterCtx {
+                state: state.clone(),
+                job_id: job.id,
+                intent,
+                snap: snap.clone(),
+                events: tx.clone(),
+                observer,
+                side_pass,
+            });
+        }
+        if !owned_open {
+            break;
+        }
+        tokio::select! {
+            ev = rx.recv() => {
+                if let Some(ev) = ev {
+                    handle_upload_event(state, &mut report, &mut resumed_count, &mut stopped_for_dry, ev);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+        }
+    }
+    while let Ok(ev) = rx.try_recv() {
+        handle_upload_event(state, &mut report, &mut resumed_count, &mut stopped_for_dry, ev);
+    }
+    batch_done.store(true, Ordering::SeqCst);
+    work_notify.notify_waiters();
+    for handle in handles {
+        if let Err(err) = handle.await {
+            state.sync.log(format!("Upload worker stopped: {err}"));
+        }
+    }
+    while let Ok(ev) = rx.try_recv() {
+        handle_upload_event(state, &mut report, &mut resumed_count, &mut stopped_for_dry, ev);
+    }
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        let dry_now = dry_run_enabled(state);
+        for job in jobs.open_upload_jobs().unwrap_or_default() {
+            if !owned_ids.contains(&job.id) {
+                continue;
+            }
+            match job.state {
+                JobState::WaitingExternal => {
+                    let mut intent = job.upload_intent().unwrap_or_default();
+                    intent.stage = "wait".to_string();
+                    intent.deadline_ms = 0;
+                    intent.check_duplicate_on_send = true;
+                    intent.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(
+                        job.id,
+                        &intent,
+                        pending_retry_delay(state),
+                        if dry_now {
+                            "What-if mode turned on while waiting for iBroadcast"
+                        } else {
+                            "stopped by user while waiting for iBroadcast"
+                        },
+                    );
+                }
+                JobState::Queued => {
+                    let _ = jobs.mark_cancelled(
+                        job.id,
+                        if dry_now { "What-if mode turned on" } else { "stopped by user" },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(barrier) = &check_barrier {
+        barrier.mark();
+    }
+    finish_upload_report(state, snap, link_map, report, resumed_count, stopped_for_dry).await
 }
 
 /// Upload Downtify songs that have no iBroadcast match yet. Needs checklist

@@ -120,6 +120,16 @@ pub(crate) fn start(state: &Arc<AppState>) -> Result<()> {
             .sync
             .log(format!("Recovered {recovered} interrupted download job(s) after restart"));
     }
+    let recovered_uploads = reconcile_startup_upload_jobs(state)?;
+    if recovered_uploads > 0 {
+        state
+            .sync
+            .log(format!("Recovered {recovered_uploads} interrupted upload job(s) after restart"));
+    }
+    let watch_state = state.clone();
+    tokio::spawn(async move {
+        crate::sync::upload_watch_loop(watch_state).await;
+    });
     let state = state.clone();
     tokio::spawn(async move {
         while let Some(request) = rx.recv().await {
@@ -165,6 +175,91 @@ fn reconcile_startup_jobs(state: &Arc<AppState>) -> Result<usize> {
                 intent.relpath = intent.target.clone();
             }
             jobs.mark_recovered_queued(job.id, &intent, "Recovered after restart")?;
+        }
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+/// Recover upload jobs that were `running` when the process stopped. Never
+/// repeats an upload blindly: a saved reply or pending entry becomes a wait,
+/// and a finish-only job is queued again.
+fn reconcile_startup_upload_jobs(state: &Arc<AppState>) -> Result<usize> {
+    let jobs = state.coordinator.jobs();
+    let pending: std::collections::HashMap<String, serde_json::Value> = state
+        .store
+        .get_json("pending_uploads")
+        .unwrap_or_default();
+    let mut recovered = 0usize;
+    for job in jobs.running_upload_jobs()? {
+        let mut intent = job.upload_intent().unwrap_or_default();
+        let pending_entry = pending.get(&intent.downtify_id).and_then(|v| v.as_object());
+        if intent.stage == "finish" || intent.ready_id > 0 || intent.effective_id() > 0 {
+            if intent.stage != "finish" && intent.ready_id <= 0 {
+                intent.ready_id = intent.effective_id();
+            }
+            if intent.ready_id > 0 {
+                intent.stage = "finish".to_string();
+                intent.new_id = intent.ready_id;
+                intent.old_ids.retain(|id| *id != intent.ready_id);
+                jobs.mark_upload_recovered_queued(
+                    job.id,
+                    &intent,
+                    "Recovered after restart; finishing the matched upload",
+                )?;
+            } else {
+                intent.stage = "wait".to_string();
+                intent.deadline_ms = 0;
+                intent.rounds = intent.rounds.max(1);
+                intent.check_duplicate_on_send = true;
+                intent.resumed = true;
+                jobs.mark_upload_waiting_external(
+                    job.id,
+                    &intent,
+                    "Recovered after restart; waiting for iBroadcast",
+                )?;
+            }
+        } else if !intent.candidate_ids().is_empty() || pending_entry.is_some() {
+            if let Some(entry) = pending_entry {
+                if intent.file.is_empty() {
+                    intent.file = entry
+                        .get("file")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                }
+                if intent.new_id <= 0 {
+                    intent.new_id = entry.get("new_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                }
+                if intent.old_ids.is_empty() {
+                    intent.old_ids = entry
+                        .get("old_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                        .unwrap_or_default();
+                }
+            }
+            intent.stage = "wait".to_string();
+            intent.deadline_ms = 0;
+            intent.rounds = intent.rounds.max(1);
+            intent.check_duplicate_on_send = true;
+            intent.resumed = true;
+            jobs.mark_upload_waiting_external(
+                job.id,
+                &intent,
+                "Recovered after restart; checking iBroadcast before uploading again",
+            )?;
+        } else {
+            intent.stage = "send".to_string();
+            intent.check_duplicate_on_send = true;
+            if intent.file.is_empty() {
+                intent.file = pending_entry
+                    .and_then(|entry| entry.get("file"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            jobs.mark_upload_recovered_queued(job.id, &intent, "Recovered after restart")?;
         }
         recovered += 1;
     }

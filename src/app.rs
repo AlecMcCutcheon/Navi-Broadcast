@@ -5,6 +5,8 @@ use crate::store::Store;
 use crate::sync::SyncManager;
 use crate::trace::TraceLog;
 use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,15 @@ pub struct AppState {
     pub library: LibraryService,
     pub watch_downtify: crate::watch::downtify::DowntifyWatch,
     pub coordinator: crate::jobs::coordinator::DownloadCoordinator,
+    /// Shared upload duplicate claims. The coordinator owns this lock so two
+    /// upload jobs cannot both claim the same song, tags or path.
+    pub(crate) upload_claims: tokio::sync::Mutex<Option<crate::sync::UploadClaims>>,
+    /// Local snapshot reused by the wait/finish stages of one upload job so
+    /// external Downtify files are fetched once per upload, not once per step.
+    pub(crate) upload_local_cache: tokio::sync::Mutex<HashMap<String, crate::sync::LocalSnapshot>>,
+    /// Number of upload batches currently dispatching or waiting. The library
+    /// watcher only finishes waiting uploads itself when this is zero.
+    pub(crate) active_upload_batches: AtomicUsize,
     pub sync: SyncManager,
     /// Serializes map edits that can happen beside download workers or a
     /// background sync pass during downloads.
@@ -61,6 +72,9 @@ impl AppState {
             library,
             watch_downtify,
             coordinator,
+            upload_claims: tokio::sync::Mutex::new(None),
+            upload_local_cache: tokio::sync::Mutex::new(HashMap::new()),
+            active_upload_batches: AtomicUsize::new(0),
             sync,
             sync_map_lock: tokio::sync::Mutex::new(()),
             trace,

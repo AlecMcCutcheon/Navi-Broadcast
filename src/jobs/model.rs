@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const KIND_DOWNLOAD: &str = "download";
+pub const KIND_UPLOAD: &str = "upload";
+pub const KIND_UPLOAD_CLEANUP: &str = "upload_cleanup";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,12 +105,107 @@ pub struct Job {
     pub updated_at: String,
 }
 
+/// Durable intent for one Downtify -> iBroadcast upload job. Only IDs and
+/// intent are stored here; file metadata, tags and library matches are read
+/// again when the job runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct UploadIntent {
+    #[serde(default)]
+    pub downtify_id: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub new_id: i64,
+    #[serde(default)]
+    pub old_ids: Vec<i64>,
+    #[serde(default)]
+    pub ready_id: i64,
+    /// "send", "wait" or "finish".
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub rounds: u32,
+    #[serde(default)]
+    pub deadline_ms: u64,
+    /// Check the shared duplicate claims before this send. Immediate retry
+    /// rounds keep the reservation from the first send and skip this check.
+    #[serde(default)]
+    pub check_duplicate_on_send: bool,
+    /// True when this job resumed an earlier pending upload.
+    #[serde(default)]
+    pub resumed: bool,
+}
+
+impl UploadIntent {
+    pub fn candidate_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for id in [self.new_id, self.ready_id] {
+            if id > 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for id in &self.old_ids {
+            if *id > 0 && !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
+    pub fn effective_id(&self) -> i64 {
+        if self.ready_id > 0 {
+            self.ready_id
+        } else {
+            self.new_id
+        }
+    }
+}
+
+/// One late extra upload copy that should be trashed when iBroadcast lists it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct UploadCleanupIntent {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub titles: Vec<String>,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album_artist: String,
+    #[serde(default)]
+    pub duration: f64,
+}
+
 impl Job {
     pub fn download_intent(&self) -> Option<DownloadIntent> {
         if self.kind != KIND_DOWNLOAD {
             return None;
         }
         serde_json::from_value::<DownloadIntent>(self.payload.clone()).ok()
+    }
+
+    pub fn upload_intent(&self) -> Option<UploadIntent> {
+        if self.kind != KIND_UPLOAD {
+            return None;
+        }
+        serde_json::from_value::<UploadIntent>(self.payload.clone()).ok()
+    }
+
+    pub fn upload_cleanup_intent(&self) -> Option<UploadCleanupIntent> {
+        if self.kind != KIND_UPLOAD_CLEANUP {
+            return None;
+        }
+        serde_json::from_value::<UploadCleanupIntent>(self.payload.clone()).ok()
     }
 }
 
