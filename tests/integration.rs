@@ -2515,10 +2515,11 @@ async fn what_if_mode_stops_a_running_sync() {
     for _ in 0..150 {
         let st = get_status(&ctx, &cookie).await;
         if st["sync"]["downloaded"].as_u64().unwrap_or(0) >= 1 {
-            // Scan & link must be refused while the sync is running.
-            let (status, err, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "scan-link during a sync must be refused: {err}");
-            assert!(err["error"].as_str().unwrap().contains("sync is running"), "{err}");
+            // Scan & link queues a job while the sync is running.
+            let (status, queued, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+            assert_eq!(status, StatusCode::OK, "scan-link during a sync must queue: {queued}");
+            assert_eq!(queued["queued"], json!(true), "{queued}");
+            assert!(queued["job_id"].as_i64().unwrap_or(0) > 0, "{queued}");
             // Sync next song must also be refused while a sync is running.
             let (status, err, _) = json_call(&ctx.app, "POST", "/api/sync/next", None, &ch).await;
             assert_eq!(status, StatusCode::CONFLICT, "next song during a sync must be refused: {err}");
@@ -7300,10 +7301,15 @@ async fn scan_link_during_stopping_sync_leaves_stop_set() {
     assert_eq!(status, StatusCode::OK, "stop failed: {stop}");
     assert!(ctx.state.sync.stop_requested(), "stop request must be pending");
     let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "scan during a sync must be refused: {scan}");
+    assert_eq!(status, StatusCode::OK, "scan during a sync must queue: {scan}");
+    assert_eq!(scan["queued"], json!(true), "{scan}");
+    assert!(scan["job_id"].as_i64().unwrap_or(0) > 0, "{scan}");
+    let queued = ctx.state.coordinator.jobs().get_job(scan["job_id"].as_i64().unwrap()).unwrap().unwrap();
+    assert_eq!(queued.kind, navi_broadcast::jobs::KIND_SCAN_LINK);
+    assert_eq!(queued.state, navi_broadcast::jobs::JobState::Queued);
     assert!(
         ctx.state.sync.stop_requested(),
-        "the refused scan must not clear the pending stop request"
+        "queueing a scan must not clear the pending stop request"
     );
     assert_eq!(
         get_status(&ctx, &cookie).await["sync"]["running"],
@@ -12183,4 +12189,159 @@ async fn full_sync_and_subsonic_writes_use_work_jobs() {
             && j.dedupe_key == format!("playlist_pair:subsonic:{pid}")),
         "Subsonic write must enqueue a playlist_pair job: {work:?}"
     );
+}
+
+#[tokio::test]
+async fn manual_actions_enqueue_work_jobs() {
+    use navi_broadcast::jobs::{
+        JobState, KIND_DEDUPE, KIND_FIX_COVERS, KIND_RECHECK, KIND_SCAN_LINK, KIND_UPLOAD_MISSING,
+    };
+
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.playlist_sync_interval_seconds = 0;
+        cfg.side_sync_interval_seconds = 0;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    connect_downtify(&ctx, &cookie).await;
+    let jobs = ctx.state.coordinator.jobs();
+
+    for (path, kind) in [
+        ("/api/library/scan-link", KIND_SCAN_LINK),
+        ("/api/library/recheck", KIND_RECHECK),
+        ("/api/library/fix-covers", KIND_FIX_COVERS),
+        ("/api/library/dedupe", KIND_DEDUPE),
+        ("/api/library/upload-missing", KIND_UPLOAD_MISSING),
+    ] {
+        let (status, value, _) = json_call(&ctx.app, "POST", path, None, &ch).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        assert_eq!(value["queued"], json!(false), "{path}: {value}");
+        let job_id = value["job_id"].as_i64().expect("job id");
+        let job = jobs.get_job(job_id).unwrap().expect("job row");
+        assert_eq!(job.kind, kind, "{path}");
+        assert_eq!(job.state, JobState::Done, "{path}: {job:?}");
+        let report = job.manual_intent().expect("manual intent").report;
+        assert!(!report.is_null(), "{path}: saved report");
+        assert!(value["report"].is_object(), "{path}: report shape kept: {value}");
+    }
+}
+
+#[tokio::test]
+async fn jobs_status_lists_needs_attention_and_retry_dismiss_work() {
+    use navi_broadcast::jobs::{JobState, KIND_PUSH};
+
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/settings", Some(json!({"dry_run": true})), &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = ctx.state.coordinator.jobs();
+    let id = jobs
+        .enqueue_work(
+            KIND_PUSH,
+            "push:999",
+            json!({"track_id": "999", "relpath": "A/B/File.wav", "action": "metadata"}),
+            false,
+        )
+        .unwrap();
+    jobs.mark_needs_attention(id, "disk full").unwrap();
+
+    let st = get_status(&ctx, &cookie).await;
+    let jobs_status = &st["jobs"];
+    assert_eq!(jobs_status["paused"], json!(true), "{st}");
+    assert!(
+        jobs_status["paused_reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap_or("").contains("What-if")),
+        "What-if pause reason shown: {jobs_status}"
+    );
+    assert_eq!(jobs_status["by_kind"][KIND_PUSH]["needs_attention"], json!(1), "{jobs_status}");
+    let needs = st["needs_attention"].as_array().unwrap();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0]["id"], json!(id));
+    assert_eq!(needs[0]["item"], json!("A/B/File.wav"));
+    assert_eq!(needs[0]["reason"], json!("disk full"));
+    assert!(needs[0].get("attempts").is_some());
+
+    let (status, api_jobs, _) = json_call(&ctx.app, "GET", "/api/jobs", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api_jobs["needs_attention"].as_array().unwrap().len(), 1, "{api_jobs}");
+    assert!(api_jobs["jobs"].as_array().unwrap().iter().any(|j| j["id"] == json!(id)));
+
+    let (status, retried, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{id}/retry"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["job"]["state"], json!("queued"), "{retried}");
+    assert_eq!(jobs.get_job(id).unwrap().unwrap().state, JobState::Queued);
+    let st = get_status(&ctx, &cookie).await;
+    assert!(st["needs_attention"].as_array().unwrap().is_empty(), "retry removes it from needs attention: {st}");
+    assert_eq!(st["jobs"]["by_kind"][KIND_PUSH]["queued"], json!(1), "{st}");
+
+    let (status, dismissed, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{id}/dismiss"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["job"]["state"], json!("cancelled"), "{dismissed}");
+    assert_eq!(jobs.get_job(id).unwrap().unwrap().state, JobState::Cancelled);
+}
+
+#[tokio::test]
+async fn credential_update_pauses_drains_running_sync_and_resumes() {
+    let ctx = setup_ctx().await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let prev_run = get_status(&ctx, &cookie).await["sync"]["last_run"].clone();
+    ctx.fake.lock().unwrap().library_delay_ms = 700;
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut running = false;
+    for _ in 0..100 {
+        if get_status(&ctx, &cookie).await["sync"]["running"].as_bool() == Some(true) {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(running, "sync must be running before the credential update");
+    let update_cookie = cookie.clone();
+    let update_ctx = ctx.app.clone();
+    let update_url = format!("{}/downtify", ctx.fake_base);
+    let mut update_task = tokio::spawn(async move {
+        let headers = cookie_header(&update_cookie);
+        json_call(
+            &update_ctx,
+            "POST",
+            "/api/downtify/update",
+            Some(json!({"url": update_url, "username": "admin", "password": "dwn-pass"})),
+            &headers,
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), &mut update_task).await.is_err(),
+        "credential update must wait for the running sync to drain"
+    );
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed with errors").await;
+    assert_eq!(st["sync"]["last_result"], json!("completed with errors"), "{st}");
+    ctx.fake.lock().unwrap().library_delay_ms = 0;
+    let (status, value, _) = tokio::time::timeout(Duration::from_secs(5), update_task)
+        .await
+        .expect("credential update finishes after drain")
+        .expect("update task joins");
+    assert_eq!(status, StatusCode::OK, "credential update: {value}");
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["jobs"]["paused"], json!(false), "dispatch resumes: {st}");
+    assert!(
+        !st["jobs"]["paused_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("credentials change")),
+        "no credential pause reason remains: {st}"
+    );
+    let prev_run = st["sync"]["last_run"].clone();
+    let (status, _, _) = json_call(&ctx.app, "POST", "/api/sync/now", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = wait_new_run(&ctx, &cookie, prev_run, "completed").await;
+    assert_eq!(st["sync"]["last_result"], json!("completed"), "{st}");
 }

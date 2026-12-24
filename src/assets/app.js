@@ -155,6 +155,7 @@
     state.statusLoadedOnce = false;
     state.scheduleDirty = false;
     state.engineDirty = false;
+    bindNeedsAttention();
     await refreshStatus();
     await refreshPreview();
     await refreshLibrary();
@@ -382,6 +383,7 @@
       refreshLibrary().catch(() => {});
     }
     renderParallel(data);
+    renderJobs(data);
     renderPlaylists(data);
     state.lastSyncRun = sync.last_run || "";
   }
@@ -517,6 +519,69 @@
       note = "Playlist sync is running. Download workers are idle.";
     }
     $("parallel-note").textContent = note;
+  }
+
+  function renderJobs(data) {
+    const jobs = data.jobs || {};
+    const needs = jobs.needs_attention || [];
+    const reasons = jobs.paused_reasons || [];
+    const badge = $("jobs-badge");
+    if (badge) {
+      badge.textContent = needs.length ? `${needs.length} need attention` : "all clear";
+      badge.className = "badge " + (needs.length ? "bad" : "ok");
+    }
+    const paused = $("jobs-paused");
+    if (paused) {
+      paused.textContent = reasons.length ? `Paused: ${reasons.join(" · ")}` : "Nothing is paused.";
+    }
+    const counts = $("jobs-counts");
+    if (counts) {
+      const byKind = jobs.by_kind || {};
+      const chips = [];
+      for (const [kind, states] of Object.entries(byKind)) {
+        const parts = Object.entries(states || {}).map(([state, count]) => `${state} ${count}`);
+        const total = parts.reduce((sum, part) => sum + Number(part.split(" ").pop() || 0), 0);
+        if (total > 0) chips.push([kind, parts.join(", ")]);
+      }
+      counts.innerHTML = chips.length
+        ? chips.map(([label, value]) => `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("")
+        : `<div class="plan-chip"><strong>0</strong><span>queued jobs</span></div>`;
+    }
+    const list = $("needs-attention-list");
+    if (!list) return;
+    if (!needs.length) {
+      list.innerHTML = `<p class="muted small">Nothing needs attention. Failed work stays here after retries end.</p>`;
+    } else {
+      list.innerHTML = needs.map((item) => `
+        <div class="row wrap gap" data-job-id="${esc(item.id)}">
+          <div class="grow">
+            <strong>${esc(item.item || item.dedupe_key || `Job ${item.id}`)}</strong>
+            <span class="muted small">${esc(item.kind || "")} · attempts ${esc(item.attempts ?? 0)}</span>
+            <div class="error small">${esc(item.reason || "Needs attention")}</div>
+          </div>
+          <button type="button" class="btn tiny" data-job-action="retry" data-job-id="${esc(item.id)}">Retry</button>
+          <button type="button" class="btn tiny danger" data-job-action="dismiss" data-job-id="${esc(item.id)}">Dismiss</button>
+        </div>`).join("");
+    }
+  }
+
+  function bindNeedsAttention() {
+    const list = $("needs-attention-list");
+    if (!list || list.dataset.bound) return;
+    list.dataset.bound = "1";
+    list.addEventListener("click", async (event) => {
+      const button = event.target.closest("button[data-job-action]");
+      if (!button) return;
+      const id = button.dataset.jobId;
+      const action = button.dataset.jobAction;
+      button.disabled = true;
+      try {
+        await api(`/api/jobs/${id}/${action}`, { method: "POST" });
+      } catch (err) {
+        alert(err.message);
+      }
+      await refreshStatus().catch(() => {});
+    });
   }
 
   function renderPlaylists(data) {
@@ -1407,7 +1472,9 @@
     try {
       const data = await api("/api/library/scan-link", { method: "POST" });
       const r = data.report || {};
-      $("scan-link-msg").textContent = `Linked ${r.linked} of ${r.downtify_tracks} Downtify track(s) (${r.new_links} new). ${r.only_downtify} only in Downtify. ${r.moved} moved file(s).`;
+      $("scan-link-msg").textContent = data.queued
+        ? `Scan & link queued as job #${data.job_id}. It runs when the coordinator is idle.`
+        : `Linked ${r.linked} of ${r.downtify_tracks} Downtify track(s) (${r.new_links} new). ${r.only_downtify} only in Downtify. ${r.moved} moved file(s).`;
       $("recheck-msg").textContent = "Now run the sync check (step 4).";
       state.scanBusy = false;
       await refreshStatus();
@@ -1427,7 +1494,9 @@
     try {
       const data = await api("/api/library/recheck", { method: "POST" });
       const r = data.report || {};
-      $("recheck-msg").textContent = `Checked: ${r.downtify_tracks} in Downtify, ${r.ibroadcast_tracks} in iBroadcast, ${r.linked} linked, ${r.synced} synced, ${r.downtify_storage} in Downtify's slskd/ext folder (not shared), ${r.only_downtify} only in Downtify.`;
+      $("recheck-msg").textContent = data.queued
+        ? `Recheck queued as job #${data.job_id}. It runs when the coordinator is idle.`
+        : `Checked: ${r.downtify_tracks} in Downtify, ${r.ibroadcast_tracks} in iBroadcast, ${r.linked} linked, ${r.synced} synced, ${r.downtify_storage} in Downtify's slskd/ext folder (not shared), ${r.only_downtify} only in Downtify.`;
       state.recheckBusy = false;
       await refreshStatus();
       await refreshLibrary();
@@ -1514,6 +1583,7 @@
       const data = await api("/api/library/upload-missing", { method: "POST" });
       const r = data.report || {};
       let msg = r.message || r.result || "Done.";
+      if (data.queued) msg = `Queued as job #${data.job_id}. ${msg}`;
       if (r.errors && r.errors.length) msg += ` First error: ${r.errors[0]}`;
       $("upload-missing-msg").textContent = msg;
     } catch (err) {
@@ -1535,6 +1605,7 @@
       const data = await api("/api/library/fix-covers", { method: "POST" });
       const r = data.report || {};
       let msg = r.message || r.result || "Done.";
+      if (data.queued) msg = `Queued as job #${data.job_id}. ${msg}`;
       if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
       $("fix-covers-msg").textContent = msg;
     } catch (err) {
@@ -1610,6 +1681,7 @@
       const data = await api("/api/library/dedupe", { method: "POST" });
       const r = data.report || {};
       let msg = r.message || r.result || "Done.";
+      if (data.queued) msg = `Queued as job #${data.job_id}. ${msg}`;
       if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
       $("dedupe-msg").textContent = msg;
     } catch (err) {
@@ -1639,6 +1711,7 @@
       const data = await api("/api/library/prefixed-duplicates", { method: "POST" });
       const r = data.report || {};
       let msg = r.message || r.result || "Done.";
+      if (data.queued) msg = `Queued as job #${data.job_id}. ${msg}`;
       if (r.errors && r.errors.length && !msg.includes(r.errors[0])) msg += ` First error: ${r.errors[0]}`;
       $("dedupe-msg").textContent = msg;
       $("dedupe-details").innerHTML = items.slice(0, 20).map((item) => esc(`${item.file} → backup; keep ${item.keep_file}`)).join("<br>");

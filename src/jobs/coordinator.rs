@@ -147,6 +147,9 @@ pub(crate) fn start(state: &Arc<AppState>) -> Result<()> {
         while let Some(request) = rx.recv().await {
             match request {
                 Request::RunDownloads { reply } => {
+                    while state.sync.dispatch_paused() && !state.sync.sync_busy() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
                     let result = run_download_batch(&state).await;
                     let _ = reply.send(result);
                 }
@@ -161,21 +164,28 @@ pub(crate) fn start(state: &Arc<AppState>) -> Result<()> {
 /// writing the same track or playlist at once.
 async fn work_job_dispatcher(state: Arc<AppState>) {
     loop {
-        if state.sync.stop_requested() || crate::sync::dry_run_enabled(&state) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            continue;
-        }
+        let stopped = state.sync.stop_requested();
+        let paused = state.sync.dispatch_paused();
+        let dry = crate::sync::dry_run_enabled(&state);
+        let busy = state.sync.sync_busy() || state.sync.downloads_active.load(Ordering::SeqCst);
+        // An active full sync still needs its own work jobs and download batch
+        // to finish while a credential change drains; no new top-level work
+        // starts until the pause guard is dropped.
+        let allow_sync = !stopped && !dry && (!paused || state.sync.sync_busy());
+        let allow_manual = !stopped && !paused && !busy;
         let workers = settings::sync_workers(&state).clamp(1, 8);
         let mut handles = Vec::new();
-        for _ in 0..workers {
-            match state.coordinator.jobs().claim_next_work_job() {
-                Ok(Some(job)) => {
-                    handles.push(tokio::spawn(execute_work_job(state.clone(), job)));
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    state.sync.log(format!("Could not claim a sync job: {err:#}"));
-                    break;
+        if allow_sync || allow_manual {
+            for _ in 0..workers {
+                match state.coordinator.jobs().claim_next_work_job_for(allow_sync, allow_manual) {
+                    Ok(Some(job)) => {
+                        handles.push(tokio::spawn(execute_work_job(state.clone(), job)));
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        state.sync.log(format!("Could not claim a sync job: {err:#}"));
+                        break;
+                    }
                 }
             }
         }

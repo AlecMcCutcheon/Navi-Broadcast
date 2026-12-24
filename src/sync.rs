@@ -1,9 +1,10 @@
 use crate::app::AppState;
 use crate::downtify::{DwnSnapshot, DwnTrack};
 use crate::jobs::model::{
-    FoldersIntent, Job, JobState, PlaylistPairIntent, ReplaceAudioIntent, SyncIntent,
-    UploadCleanupIntent, UploadIntent, KIND_FOLDERS, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH,
-    KIND_REPLACE_AUDIO,
+    FoldersIntent, Job, JobState, ManualActionIntent, PlaylistPairIntent, ReplaceAudioIntent, SyncIntent,
+    UploadCleanupIntent, UploadIntent, KIND_DEDUPE, KIND_FIX_COVERS, KIND_FOLDERS, KIND_PLAYLIST_PAIR,
+    KIND_PULL, KIND_PUSH, KIND_RECHECK, KIND_REPLACE_AUDIO, KIND_SCAN_LINK, KIND_UPLOAD_MISSING,
+    MANUAL_WORK_KINDS,
 };
 use crate::library::Library;
 use crate::settings;
@@ -78,6 +79,9 @@ pub struct SyncManager {
     pub(crate) pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
+    /// Pauses dispatch of download batches and work jobs while the coordinator
+    /// drains for a credential change or disconnect.
+    dispatch_paused: AtomicBool,
     /// True while the download coordinator batch is running. The background
     /// pass and work-job dispatcher use this instead of an independent loop.
     pub(crate) downloads_active: AtomicBool,
@@ -97,6 +101,7 @@ impl SyncManager {
             pending: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            dispatch_paused: AtomicBool::new(false),
             downloads_active: AtomicBool::new(false),
             last_finish_unix: Mutex::new(None),
         }
@@ -122,6 +127,14 @@ impl SyncManager {
 
     pub fn stop_requested(&self) -> bool {
         self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn dispatch_paused(&self) -> bool {
+        self.dispatch_paused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn sync_busy(&self) -> bool {
+        self.running_flag.load(Ordering::SeqCst)
     }
 
     /// Drop a queued sync request that has not started yet (used by Stop).
@@ -338,6 +351,11 @@ pub fn start_scheduler(state: Arc<AppState>) {
 }
 
 pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
+    if state.sync.dispatch_paused() {
+        state.sync.update(|s| s.queued = true);
+        state.sync.pending.store(true, Ordering::SeqCst);
+        return false;
+    }
     if state.sync.running_flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         state.sync.update(|s| s.queued = true);
         state.sync.pending.store(true, Ordering::SeqCst);
@@ -12180,12 +12198,231 @@ pub(crate) async fn execute_work_job(state: Arc<AppState>, job: Job) {
                 state.coordinator.jobs().complete_work_job(job.id, &result).map(|_| ())
             }
         }
+        kind if MANUAL_WORK_KINDS.contains(&kind) => execute_manual_job(&state, &job).await,
         other => Err(anyhow!("unknown work job kind {other}")),
     };
     if let Err(err) = result {
         state.sync.log(format!("Could not finish job {}: {err:#}", job.id));
         let _ = state.coordinator.jobs().mark_work_retry(job.id, &job.payload, &format!("{err:#}"));
     }
+}
+
+/// Run one manual action through the coordinator. The public action function
+/// acquires the busy guard itself, so manual work never overlaps a sync.
+async fn execute_manual_job(state: &Arc<AppState>, job: &Job) -> Result<()> {
+    let jobs = state.coordinator.jobs();
+    if state.sync.dispatch_paused() {
+        jobs.requeue_work_job(job.id, "dispatch paused before manual action")?;
+        return Ok(());
+    }
+    let action = job.manual_intent().map(|i| i.action).unwrap_or_default();
+    let result: Result<Value, String> = match job.kind.as_str() {
+        KIND_SCAN_LINK => scan_and_link(state)
+            .await
+            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+            .map_err(|e| format!("{e:#}")),
+        KIND_RECHECK => recheck_libraries(state)
+            .await
+            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+            .map_err(|e| format!("{e:#}")),
+        KIND_UPLOAD_MISSING => upload_missing_to_ibroadcast(state)
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| format!("{e:#}"))),
+        KIND_FIX_COVERS => fix_missing_covers(state)
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| format!("{e:#}"))),
+        KIND_DEDUPE if action == "prefixed" => crate::dedupe::clean_prefixed_duplicates(state)
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| format!("{e:#}"))),
+        KIND_DEDUPE => crate::dedupe::deduplicate_library(state)
+            .await
+            .and_then(|r| serde_json::to_value(r).map_err(|e| format!("{e:#}"))),
+        other => Err(format!("unknown manual action {other}")),
+    };
+    match result {
+        Ok(report) => {
+            let mut payload = job.payload.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("report".to_string(), report.clone());
+                obj.insert("dry_run".to_string(), json!(dry_run_enabled(state)));
+            }
+            jobs.update_running_job_payload(job.id, &payload)?;
+            let msg = report
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| report.get("result").and_then(|v| v.as_str()))
+                .unwrap_or("manual action finished")
+                .to_string();
+            jobs.complete_work_job(job.id, &msg)?;
+        }
+        Err(err) => {
+            if err.contains("A sync is running") {
+                jobs.requeue_work_job(job.id, &err)?;
+            } else {
+                jobs.mark_work_retry(job.id, &job.payload, &err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add a manual action to the work queue. When the coordinator is idle the
+/// caller waits for the old report shape; while a sync or downloads run the
+/// call returns at once with the job ID instead of refusing with 409.
+pub(crate) enum ManualActionOutcome {
+    Completed { job_id: i64, report: Value },
+    Queued { job_id: i64 },
+}
+
+pub(crate) async fn enqueue_manual_action(
+    state: &Arc<AppState>,
+    kind: &str,
+    action: &str,
+) -> Result<ManualActionOutcome, String> {
+    let jobs = state.coordinator.jobs();
+    let key = format!("{kind}:{action}");
+    let intent = ManualActionIntent {
+        action: action.to_string(),
+        dry_run: dry_run_enabled(state),
+        report: Value::Null,
+    };
+    let id = jobs
+        .enqueue_work(kind, &key, json!(intent), true)
+        .map_err(|err| format!("{err:#}"))?;
+    state.sync.job_notify.notify_waiters();
+    let busy = state.sync.sync_busy()
+        || state.sync.downloads_active.load(Ordering::SeqCst)
+        || state.sync.dispatch_paused()
+        || state.sync.status().running;
+    if busy {
+        return Ok(ManualActionOutcome::Queued { job_id: id });
+    }
+    loop {
+        let Some(job) = jobs.get_job(id).map_err(|err| format!("{err:#}"))? else {
+            return Err("manual action job disappeared".to_string());
+        };
+        match job.state {
+            JobState::Queued | JobState::Running | JobState::WaitingExternal => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            JobState::Done => {
+                let report = job.manual_intent().map(|i| i.report).unwrap_or(Value::Null);
+                return Ok(ManualActionOutcome::Completed { job_id: id, report });
+            }
+            JobState::RetryWait | JobState::NeedsAttention => {
+                return Err(if job.last_error.trim().is_empty() {
+                    "manual action failed".to_string()
+                } else {
+                    job.last_error
+                });
+            }
+            JobState::Cancelled => return Err("manual action cancelled".to_string()),
+        }
+    }
+}
+
+/// Queue counts, the needs-attention list and pause reasons for `/api/status`
+/// and `/api/jobs`.
+pub(crate) fn jobs_status_json(state: &AppState) -> Value {
+    let jobs = state.coordinator.jobs();
+    let counts = jobs.queue_counts().unwrap_or_else(|_| {
+        json!({ "by_kind": {}, "counts": {}, "by_state": {} })
+    });
+    let by_kind = counts.get("by_kind").cloned().unwrap_or_else(|| json!({}));
+    let by_state = counts.get("by_state").cloned().unwrap_or_else(|| json!({}));
+    let mut needs = Vec::new();
+    for job in jobs.needs_attention_jobs(100).unwrap_or_default() {
+        let reason = if job.last_error.trim().is_empty() {
+            "Job needs attention".to_string()
+        } else {
+            job.last_error.clone()
+        };
+        needs.push(json!({
+            "id": job.id,
+            "kind": job.kind,
+            "dedupe_key": job.dedupe_key,
+            "state": job.state.as_str(),
+            "item": job.item_label(),
+            "reason": reason,
+            "attempts": job.attempts,
+            "not_before": job.not_before,
+            "created_at": job.created_at,
+            "updated_at": job.updated_at,
+            "payload": job.payload,
+        }));
+    }
+    let reasons = paused_reasons(state);
+    json!({
+        "by_kind": by_kind.clone(),
+        "counts": by_kind,
+        "by_state": by_state,
+        "needs_attention": needs,
+        "paused": !reasons.is_empty(),
+        "paused_reasons": reasons,
+    })
+}
+
+/// Explain why automatic or queued work is not moving.
+pub(crate) fn paused_reasons(state: &AppState) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if state.sync.dispatch_paused() {
+        reasons.push("Dispatch is paused while the coordinator drains for a credentials change".to_string());
+    }
+    if state.sync.stop_requested() {
+        reasons.push("Stop requested: dispatch pauses after the current step".to_string());
+    }
+    if dry_run_enabled(state) {
+        reasons.push("What-if mode is on: edit, replacement, folder and playlist jobs are not dispatched".to_string());
+    }
+    if auto_sync_paused(state) {
+        reasons.push("Automatic sync is paused by the user".to_string());
+    }
+    if !state.ib.connected() {
+        reasons.push("iBroadcast is not connected".to_string());
+    }
+    if !crate::downtify::is_connected(state) {
+        reasons.push("Downtify is not connected".to_string());
+    }
+    if let Err(msg) = crate::setup::download_sync_ready(state) {
+        reasons.push(msg);
+    }
+    reasons
+}
+
+/// Pause dispatch while the coordinator drains, then resume on drop.
+pub(crate) struct DispatchPause<'a> {
+    sync: &'a SyncManager,
+}
+
+impl Drop for DispatchPause<'_> {
+    fn drop(&mut self) {
+        self.sync.dispatch_paused.store(false, Ordering::SeqCst);
+        self.sync.job_notify.notify_waiters();
+        self.sync.notify.notify_one();
+        self.sync.settings_notify.notify_waiters();
+        self.sync.background_wake.notify_waiters();
+    }
+}
+
+/// Pause new dispatch and wait for running downloads, syncs and jobs to finish.
+/// The returned guard resumes dispatch when it is dropped.
+pub(crate) async fn pause_and_drain(state: &Arc<AppState>) -> DispatchPause<'_> {
+    state.sync.dispatch_paused.store(true, Ordering::SeqCst);
+    state.sync.job_notify.notify_waiters();
+    state.sync.notify.notify_one();
+    let guard = DispatchPause { sync: &state.sync };
+    loop {
+        let running_jobs = state.coordinator.jobs().running_jobs_count().unwrap_or(0);
+        if !state.sync.sync_busy()
+            && !state.sync.downloads_active.load(Ordering::SeqCst)
+            && !state.sync.status().running
+            && running_jobs == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    guard
 }
 
 /// Turn the old pending-replacement setting into finish-only jobs. Runtime

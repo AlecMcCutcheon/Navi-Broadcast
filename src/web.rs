@@ -1,4 +1,7 @@
 use crate::app::AppState;
+use crate::jobs::model::{
+    KIND_DEDUPE, KIND_FIX_COVERS, KIND_RECHECK, KIND_SCAN_LINK, KIND_UPLOAD_MISSING,
+};
 use crate::store::Store;
 use crate::subsonic;
 use crate::sync::{
@@ -85,6 +88,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sync/next", post(api_sync_next))
         .route("/api/sync/start", post(api_sync_start))
         .route("/api/sync/stop", post(api_sync_stop))
+        .route("/api/jobs", get(api_jobs))
+        .route("/api/jobs/{id}/retry", post(api_job_retry))
+        .route("/api/jobs/{id}/dismiss", post(api_job_dismiss))
         .route("/api/trace", get(api_trace))
         .route("/api/trace/clear", post(api_trace_clear))
         .route("/api/settings", post(api_settings))
@@ -396,6 +402,11 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         sync_status.sync_workers = crate::settings::sync_workers(&state);
     }
     let mirror_events = state.store.recent_mirror_events(25);
+    let jobs_visibility = sync::jobs_status_json(&state);
+    let needs_attention = jobs_visibility
+        .get("needs_attention")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let preview_playlists: Vec<Value> = state
         .store
         .get_json::<HashMap<String, Value>>("preview_playlists")
@@ -476,6 +487,8 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "preview_playlists": preview_playlists
         },
         "playlists": crate::playlists::status_json(&state),
+        "jobs": jobs_visibility,
+        "needs_attention": needs_attention,
         "logs": state.sync.logs(80),
         "server": {
             "version": state.cfg.version,
@@ -551,6 +564,7 @@ async fn api_device_status(State(state): State<Arc<AppState>>, headers: HeaderMa
 
 async fn api_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
+    let _pause = sync::pause_and_drain(&state).await;
     state.ib.disconnect();
     state.library.clear();
     state.store.clear_track_aliases();
@@ -589,6 +603,7 @@ async fn api_downtify_connect(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
+    let _pause = sync::pause_and_drain(&state).await;
     let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let url = if raw_url.is_empty() { crate::downtify::saved_url(&state) } else { raw_url };
     let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
@@ -612,9 +627,8 @@ async fn api_downtify_update(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    // A running sync must not see its Downtify URL or login change under it.
-    let _busy = sync::acquire_busy(&state)
-        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e}")))?;
+    // Pause dispatch, let running work drain, then change the Downtify login.
+    let _pause = sync::pause_and_drain(&state).await;
     let raw_url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let url = if raw_url.is_empty() { crate::downtify::saved_url(&state) } else { raw_url };
     let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
@@ -632,24 +646,57 @@ async fn api_downtify_update(
 
 async fn api_downtify_disconnect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
+    let _pause = sync::pause_and_drain(&state).await;
     crate::downtify::disconnect(&state).await;
     Ok(Json(json!({"ok": true, "setup": crate::setup::setup_info(&state)})))
 }
 
 async fn api_library_scan_link(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    let report = sync::scan_and_link(&state)
-        .await
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({"ok": true, "report": report, "setup": crate::setup::setup_info(&state)})))
+    match sync::enqueue_manual_action(&state, KIND_SCAN_LINK, "scan_link").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": false,
+            "report": report,
+            "setup": crate::setup::setup_info(&state)
+        }))),
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Scan & link queued. It runs when the coordinator is idle."
+            },
+            "setup": crate::setup::setup_info(&state)
+        }))),
+        Err(msg) => Err(ApiError::bad_request(msg)),
+    }
 }
 
 async fn api_library_recheck(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    let report = sync::recheck_libraries(&state)
-        .await
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({"ok": true, "report": report, "setup": crate::setup::setup_info(&state)})))
+    match sync::enqueue_manual_action(&state, KIND_RECHECK, "recheck").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": false,
+            "report": report,
+            "setup": crate::setup::setup_info(&state)
+        }))),
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Recheck queued. It runs when the coordinator is idle."
+            },
+            "setup": crate::setup::setup_info(&state)
+        }))),
+        Err(msg) => Err(ApiError::bad_request(msg)),
+    }
 }
 
 async fn api_library_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -664,35 +711,76 @@ async fn api_library_status(State(state): State<Arc<AppState>>, headers: HeaderM
 /// steps 1 to 3; works with What-if as a preview; refused while a sync runs.
 async fn api_library_upload_missing(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    match sync::upload_missing_to_ibroadcast(&state).await {
-        Ok(report) => {
-            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+    if !crate::downtify::is_connected(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 1: add the Downtify API details first."));
+    }
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 2: connect your iBroadcast account first."));
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 3: run Scan & link before uploading missing songs."));
+    }
+    match sync::enqueue_manual_action(&state, KIND_UPLOAD_MISSING, "upload_missing").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => {
+            let ok = !matches!(report.get("result").and_then(|v| v.as_str()), Some("failed" | "completed with errors"));
             Ok(Json(json!({
                 "ok": ok,
+                "job_id": job_id,
+                "queued": false,
                 "report": report,
                 "status": crate::setup::library_status(&state),
                 "setup": crate::setup::setup_info(&state)
             })))
         }
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Upload missing songs queued. It runs when the coordinator is idle."
+            },
+            "status": crate::setup::library_status(&state),
+            "setup": crate::setup::setup_info(&state)
+        }))),
         Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
     }
 }
 
 /// Add the iBroadcast cover to Downtify songs in the shared folder that have
 /// no cover art. Works on Downtify songs that are already linked; with What-if
-/// on it only counts them. Refused while another sync-like job runs.
+/// on it only counts them. Queued while another sync-like job runs.
 async fn api_library_fix_covers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    match sync::fix_missing_covers(&state).await {
-        Ok(report) => {
-            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 2: connect your iBroadcast account first."));
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() && crate::downtify::stored_snapshot(&state).is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 3: run Scan & link before fixing cover art."));
+    }
+    match sync::enqueue_manual_action(&state, KIND_FIX_COVERS, "fix_covers").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => {
+            let ok = !matches!(report.get("result").and_then(|v| v.as_str()), Some("failed" | "completed with errors"));
             Ok(Json(json!({
                 "ok": ok,
+                "job_id": job_id,
+                "queued": false,
                 "report": report,
                 "status": crate::setup::library_status(&state),
                 "setup": crate::setup::setup_info(&state)
             })))
         }
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Fix missing cover art queued. It runs when the coordinator is idle."
+            },
+            "status": crate::setup::library_status(&state),
+            "setup": crate::setup::setup_info(&state)
+        }))),
         Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
     }
 }
@@ -717,16 +805,38 @@ async fn api_library_duplicates(State(state): State<Arc<AppState>>, headers: Hea
 /// Respects What-if and refuses to run while another sync-like job is running.
 async fn api_library_dedupe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    match crate::dedupe::deduplicate_library(&state).await {
-        Ok(report) => {
-            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+    if !crate::downtify::is_connected(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 1: add the Downtify API details first."));
+    }
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 2: connect your iBroadcast account first."));
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 3: run Scan & link before cleaning duplicates."));
+    }
+    match sync::enqueue_manual_action(&state, KIND_DEDUPE, "dedupe").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => {
+            let ok = !matches!(report.get("result").and_then(|v| v.as_str()), Some("failed" | "completed with errors"));
             Ok(Json(json!({
                 "ok": ok,
+                "job_id": job_id,
+                "queued": false,
                 "report": report,
                 "status": crate::setup::library_status(&state),
                 "setup": crate::setup::setup_info(&state)
             })))
         }
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Duplicate cleanup queued. It runs when the coordinator is idle."
+            },
+            "status": crate::setup::library_status(&state),
+            "setup": crate::setup::setup_info(&state)
+        }))),
         Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
     }
 }
@@ -745,16 +855,38 @@ async fn api_prefixed_duplicates(State(state): State<Arc<AppState>>, headers: He
 /// What-if on it only previews.
 async fn api_clean_prefixed_duplicates(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers)?;
-    match crate::dedupe::clean_prefixed_duplicates(&state).await {
-        Ok(report) => {
-            let ok = !matches!(report.result.as_str(), "failed" | "completed with errors");
+    if !crate::downtify::is_connected(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 1: add the Downtify API details first."));
+    }
+    if !state.ib.connected() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Connect your iBroadcast account first"));
+    }
+    if state.store.get_setting(crate::setup::K_LINK).is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Step 3: run Scan & link before cleaning duplicates."));
+    }
+    match sync::enqueue_manual_action(&state, KIND_DEDUPE, "prefixed").await {
+        Ok(sync::ManualActionOutcome::Completed { job_id, report }) => {
+            let ok = !matches!(report.get("result").and_then(|v| v.as_str()), Some("failed" | "completed with errors"));
             Ok(Json(json!({
                 "ok": ok,
+                "job_id": job_id,
+                "queued": false,
                 "report": report,
                 "status": crate::setup::library_status(&state),
                 "setup": crate::setup::setup_info(&state)
             })))
         }
+        Ok(sync::ManualActionOutcome::Queued { job_id }) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "queued": true,
+            "report": {
+                "result": "queued",
+                "message": "Prefixed duplicate cleanup queued. It runs when the coordinator is idle."
+            },
+            "status": crate::setup::library_status(&state),
+            "setup": crate::setup::setup_info(&state)
+        }))),
         Err(msg) => Err(ApiError::new(StatusCode::CONFLICT, msg)),
     }
 }
@@ -853,6 +985,54 @@ async fn api_sync_stop(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         "stopping": stopping,
         "message": message,
     })))
+}
+
+/// Queue counts by kind and state, pause reasons and the needs-attention list.
+async fn api_jobs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let mut body = sync::jobs_status_json(&state);
+    let jobs = state.coordinator.jobs().all_jobs(200).unwrap_or_default();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("ok".to_string(), json!(true));
+        obj.insert("jobs".to_string(), json!(jobs));
+    }
+    Ok(Json(body))
+}
+
+async fn api_job_retry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let jobs = state.coordinator.jobs();
+    if !jobs.retry_job(id).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))? {
+        return Err(match jobs.get_job(id) {
+            Ok(Some(_)) => ApiError::new(StatusCode::CONFLICT, "Job is not waiting for attention"),
+            _ => ApiError::new(StatusCode::NOT_FOUND, "Job not found"),
+        });
+    }
+    state.sync.job_notify.notify_waiters();
+    state.sync.notify.notify_one();
+    let job = jobs.get_job(id).ok().flatten();
+    Ok(Json(json!({"ok": true, "job_id": id, "job": job})))
+}
+
+async fn api_job_dismiss(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    require_auth(&state, &headers)?;
+    let jobs = state.coordinator.jobs();
+    if !jobs.dismiss_job(id).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))? {
+        return Err(match jobs.get_job(id) {
+            Ok(Some(_)) => ApiError::new(StatusCode::CONFLICT, "Job is already finished or cancelled"),
+            _ => ApiError::new(StatusCode::NOT_FOUND, "Job not found"),
+        });
+    }
+    let job = jobs.get_job(id).ok().flatten();
+    Ok(Json(json!({"ok": true, "job_id": id, "job": job})))
 }
 
 /// Live reasoning feed: matching searches, candidate checks, metadata decisions,

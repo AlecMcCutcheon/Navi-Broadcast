@@ -12,6 +12,43 @@ pub const KIND_PUSH: &str = "push";
 pub const KIND_REPLACE_AUDIO: &str = "replace_audio";
 pub const KIND_FOLDERS: &str = "folders";
 pub const KIND_PLAYLIST_PAIR: &str = "playlist_pair";
+pub const KIND_SCAN_LINK: &str = "scan_link";
+pub const KIND_RECHECK: &str = "recheck";
+pub const KIND_FIX_COVERS: &str = "fix_covers";
+pub const KIND_DEDUPE: &str = "dedupe";
+pub const KIND_UPLOAD_MISSING: &str = "upload_missing";
+
+/// Jobs that reconcile edits, replacements, folders and playlists.
+pub const SYNC_WORK_KINDS: [&str; 5] = [
+    KIND_PULL,
+    KIND_PUSH,
+    KIND_REPLACE_AUDIO,
+    KIND_FOLDERS,
+    KIND_PLAYLIST_PAIR,
+];
+
+/// Manual actions that run one at a time through the coordinator.
+pub const MANUAL_WORK_KINDS: [&str; 5] = [
+    KIND_SCAN_LINK,
+    KIND_RECHECK,
+    KIND_FIX_COVERS,
+    KIND_DEDUPE,
+    KIND_UPLOAD_MISSING,
+];
+
+/// Every work kind claimed by the work dispatcher.
+pub const WORK_KINDS: [&str; 10] = [
+    KIND_PULL,
+    KIND_PUSH,
+    KIND_REPLACE_AUDIO,
+    KIND_FOLDERS,
+    KIND_PLAYLIST_PAIR,
+    KIND_SCAN_LINK,
+    KIND_RECHECK,
+    KIND_FIX_COVERS,
+    KIND_DEDUPE,
+    KIND_UPLOAD_MISSING,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,7 +289,27 @@ pub struct PlaylistPairIntent {
     pub deleted_playlist_id: Option<i64>,
 }
 
+/// Durable intent for a manual action job. `action` separates the two dedupe
+/// variants of `dedupe` (cleanup and prefixed cleanup). `report` is saved when
+/// the job finishes so HTTP callers that waited can return the old report shape.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ManualActionIntent {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub report: Value,
+}
+
 impl Job {
+    pub fn manual_intent(&self) -> Option<ManualActionIntent> {
+        if !MANUAL_WORK_KINDS.contains(&self.kind.as_str()) && self.kind != KIND_DEDUPE {
+            return None;
+        }
+        serde_json::from_value::<ManualActionIntent>(self.payload.clone()).ok()
+    }
+
     pub fn sync_intent(&self) -> Option<SyncIntent> {
         if self.kind != KIND_PULL && self.kind != KIND_PUSH {
             return None;
@@ -300,6 +357,28 @@ impl Job {
             return None;
         }
         serde_json::from_value::<UploadCleanupIntent>(self.payload.clone()).ok()
+    }
+
+    /// Short human-readable label for the needs-attention list.
+    pub fn item_label(&self) -> String {
+        for key in ["file", "relpath", "target", "title", "only_playlist_name"] {
+            if let Some(value) = self.payload.get(key).and_then(|v| v.as_str()) {
+                if !value.trim().is_empty() {
+                    return value.trim().to_string();
+                }
+            }
+        }
+        if let Some(track) = self.payload.get("track_id").and_then(|v| v.as_str()) {
+            if !track.trim().is_empty() {
+                return format!("track {track}");
+            }
+        }
+        if let Some(action) = self.payload.get("action").and_then(|v| v.as_str()) {
+            if !action.trim().is_empty() {
+                return format!("{} ({action})", self.kind);
+            }
+        }
+        self.dedupe_key.clone()
     }
 }
 
