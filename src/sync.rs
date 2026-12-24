@@ -3174,7 +3174,10 @@ async fn execute_manual_job(state: &Arc<AppState>, job: &Job) -> Result<()> {
             if err.contains("A sync is running") {
                 jobs.requeue_work_job(job.id, &err)?;
             } else {
-                jobs.mark_work_retry(job.id, &job.payload, &err)?;
+                // Manual actions do not retry silently. A failed press goes
+                // straight to Needs attention so the user sees the error and
+                // chooses Retry or Dismiss.
+                jobs.mark_needs_attention(job.id, &err)?;
             }
         }
     }
@@ -3266,12 +3269,38 @@ pub(crate) fn jobs_status_json(state: &AppState) -> Value {
             "payload": job.payload,
         }));
     }
+    let recent: Vec<Value> = jobs
+        .all_jobs(25)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|job| {
+            let report = job.payload.get("report").cloned().unwrap_or(Value::Null);
+            let message = report
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| (!job.last_error.trim().is_empty()).then(|| job.last_error.clone()))
+                .unwrap_or_default();
+            json!({
+                "id": job.id,
+                "kind": job.kind,
+                "state": job.state.as_str(),
+                "item": job.item_label(),
+                "attempts": job.attempts,
+                "reason": job.last_error,
+                "message": message,
+                "report": report,
+                "updated_at": job.updated_at,
+            })
+        })
+        .collect();
     let reasons = paused_reasons(state);
     json!({
         "by_kind": by_kind.clone(),
         "counts": by_kind,
         "by_state": by_state,
         "needs_attention": needs,
+        "recent": recent,
         "paused": !reasons.is_empty(),
         "paused_reasons": reasons,
     })
@@ -3287,19 +3316,19 @@ pub(crate) fn paused_reasons(state: &AppState) -> Vec<String> {
         reasons.push("Stop requested: dispatch pauses after the current step".to_string());
     }
     if dry_run_enabled(state) {
-        reasons.push("What-if mode is on: edit, replacement, folder and playlist jobs are not dispatched".to_string());
+        reasons.push("What-if mode is on: sync edits, replacement, folder and playlist jobs wait; manual previews still run".to_string());
     }
     if auto_sync_paused(state) {
-        reasons.push("Automatic sync is paused by the user".to_string());
+        reasons.push("Automatic sync is paused by the user (Sync now and manual actions still run)".to_string());
     }
     if !state.ib.connected() {
-        reasons.push("iBroadcast is not connected".to_string());
+        reasons.push("iBroadcast is not connected: downloads, uploads and iBroadcast sync wait".to_string());
     }
     if !crate::downtify::is_connected(state) {
-        reasons.push("Downtify is not connected".to_string());
+        reasons.push("Downtify is not connected: link, upload and folder work wait".to_string());
     }
     if let Err(msg) = crate::setup::download_sync_ready(state) {
-        reasons.push(msg);
+        reasons.push(format!("Full sync waits: {msg}"));
     }
     reasons
 }

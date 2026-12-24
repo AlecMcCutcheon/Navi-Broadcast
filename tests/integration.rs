@@ -12289,6 +12289,75 @@ async fn jobs_status_lists_needs_attention_and_retry_dismiss_work() {
     assert_eq!(status, StatusCode::OK, "{dismissed}");
     assert_eq!(dismissed["job"]["state"], json!("cancelled"), "{dismissed}");
     assert_eq!(jobs.get_job(id).unwrap().unwrap().state, JobState::Cancelled);
+    let st = get_status(&ctx, &cookie).await;
+    assert!(
+        st["jobs"]["by_kind"].get(KIND_PUSH).and_then(|k| k.get("cancelled")).is_none(),
+        "queue counts show active jobs, not old cancelled history: {}", st["jobs"]
+    );
+
+    // A failed retrying job is listed for a person too, with the failure reason.
+    let retry_id = jobs
+        .enqueue_work(
+            KIND_PUSH,
+            "push:1000",
+            json!({"track_id": "1000", "relpath": "A/B/Retry.wav", "action": "metadata"}),
+            false,
+        )
+        .unwrap();
+    jobs.mark_work_retry(
+        retry_id,
+        &json!({"track_id": "1000", "relpath": "A/B/Retry.wav", "action": "metadata"}),
+        "waiting to retry",
+    )
+    .unwrap();
+    let st = get_status(&ctx, &cookie).await;
+    let needs = st["jobs"]["needs_attention"].as_array().unwrap();
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0]["id"], json!(retry_id));
+    assert_eq!(needs[0]["state"], json!("retry_wait"));
+    assert_eq!(needs[0]["reason"], json!("waiting to retry"));
+    assert_eq!(st["jobs"]["by_kind"][KIND_PUSH]["retry_wait"], json!(1), "{st}");
+    let (status, _, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{retry_id}/retry"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{retry_id}/dismiss"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = get_status(&ctx, &cookie).await;
+    assert_eq!(st["jobs"]["by_kind"].get(KIND_PUSH), None, "dismissed retry job leaves active counts: {}", st["jobs"]);
+    assert!(
+        st["jobs"]["recent"].as_array().unwrap().iter().any(|j| j["id"] == json!(retry_id)),
+        "recent jobs include finished jobs: {}", st["jobs"]
+    );
+}
+
+#[tokio::test]
+async fn failed_manual_action_goes_to_needs_attention_with_reason() {
+    use navi_broadcast::jobs::{JobState, KIND_SCAN_LINK};
+
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    let (status, failed, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "scan without Downtify must fail: {failed}");
+    assert!(failed["error"].as_str().unwrap_or("").contains("Step 1"), "{failed}");
+    let jobs = ctx.state.coordinator.jobs();
+    let id = jobs
+        .all_jobs(10)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.kind == KIND_SCAN_LINK)
+        .expect("failed scan job")
+        .id;
+    assert_eq!(jobs.get_job(id).unwrap().unwrap().state, JobState::NeedsAttention);
+    let st = get_status(&ctx, &cookie).await;
+    let needs = st["jobs"]["needs_attention"].as_array().unwrap();
+    let row = needs.iter().find(|r| r["id"] == json!(id)).expect("failed manual job in needs attention");
+    assert!(row["reason"].as_str().unwrap_or("").contains("Step 1"), "{row}");
+    let recent = st["jobs"]["recent"].as_array().unwrap();
+    let recent_row = recent.iter().find(|r| r["id"] == json!(id)).expect("failed manual job in recent list");
+    assert_eq!(recent_row["state"], json!("needs_attention"));
+    assert!(recent_row["reason"].as_str().unwrap_or("").contains("Step 1"), "{recent_row}");
+    let (status, _, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{id}/dismiss"), None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

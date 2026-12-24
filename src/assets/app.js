@@ -547,16 +547,33 @@
         ? chips.map(([label, value]) => `<div class="plan-chip"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`).join("")
         : `<div class="plan-chip"><strong>0</strong><span>queued jobs</span></div>`;
     }
+    const recent = $("jobs-recent");
+    if (recent) {
+      const rows = (jobs.recent || []).slice(0, 8);
+      recent.innerHTML = rows.length
+        ? rows.map((item) => {
+          const bad = ["needs_attention", "retry_wait"].includes(item.state);
+          const note = item.message || item.reason || "";
+          return `<div class="row wrap gap" data-job-id="${esc(item.id)}">
+            <div class="grow">
+              <strong>${esc(item.item || `Job ${item.id}`)}</strong>
+              <span class="muted small">${esc(item.kind || "")} · ${esc(item.state || "")} · attempts ${esc(item.attempts ?? 0)}</span>
+              ${note ? `<div class="${bad ? "error" : "muted"} small">${esc(note)}</div>` : ""}
+            </div>
+          </div>`;
+        }).join("")
+        : `<p class="muted small">No jobs yet.</p>`;
+    }
     const list = $("needs-attention-list");
     if (!list) return;
     if (!needs.length) {
-      list.innerHTML = `<p class="muted small">Nothing needs attention. Failed work stays here after retries end.</p>`;
+      list.innerHTML = `<p class="muted small">Nothing needs attention. Failed work stays here until you retry or dismiss it.</p>`;
     } else {
       list.innerHTML = needs.map((item) => `
         <div class="row wrap gap" data-job-id="${esc(item.id)}">
           <div class="grow">
             <strong>${esc(item.item || item.dedupe_key || `Job ${item.id}`)}</strong>
-            <span class="muted small">${esc(item.kind || "")} · attempts ${esc(item.attempts ?? 0)}</span>
+            <span class="muted small">${esc(item.kind || "")} · ${esc(item.state || "")} · attempts ${esc(item.attempts ?? 0)}</span>
             <div class="error small">${esc(item.reason || "Needs attention")}</div>
           </div>
           <button type="button" class="btn tiny" data-job-action="retry" data-job-id="${esc(item.id)}">Retry</button>

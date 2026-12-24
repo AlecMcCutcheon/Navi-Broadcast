@@ -1062,11 +1062,12 @@ impl JobStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Jobs in `needs_attention`, newest first, for the UI action list.
+    /// Failed jobs waiting for a person (`needs_attention` or an automatic
+    /// `retry_wait`), newest first, for the UI action list.
     pub fn needs_attention_jobs(&self, limit: usize) -> Result<Vec<Job>> {
         let db = self.store.db();
         let mut stmt = db.prepare(&format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'needs_attention'
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('needs_attention', 'retry_wait')
              ORDER BY updated_at DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], job_from_row)?;
@@ -1088,7 +1089,9 @@ impl JobStore {
     pub fn queue_counts(&self) -> Result<Value> {
         let db = self.store.db();
         let mut stmt = db.prepare(
-            "SELECT kind, state, COUNT(*) FROM jobs GROUP BY kind, state ORDER BY kind, state",
+            "SELECT kind, state, COUNT(*) FROM jobs
+             WHERE state NOT IN ('done', 'cancelled')
+             GROUP BY kind, state ORDER BY kind, state",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
