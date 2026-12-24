@@ -4,12 +4,13 @@
 use crate::jobs::model::{
     DownloadIntent, DownloadJob, Job, JobState, ReplaceAudioIntent, UploadCleanupIntent,
     UploadIntent, KIND_DOWNLOAD, KIND_FOLDERS, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH,
-    KIND_REPLACE_AUDIO, KIND_UPLOAD, KIND_UPLOAD_CLEANUP,
+    KIND_REPLACE_AUDIO, KIND_UPLOAD, KIND_UPLOAD_CLEANUP, MANUAL_WORK_KINDS, SYNC_WORK_KINDS,
+    WORK_KINDS,
 };
 use crate::store::Store;
 use crate::util::{now_iso, now_unix};
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -25,8 +26,17 @@ fn work_resource_key(kind: &str, track_id: &str) -> Option<String> {
         }
         KIND_REPLACE_AUDIO => Some("replace_audio".to_string()),
         KIND_FOLDERS | KIND_PLAYLIST_PAIR => Some("sync_locks".to_string()),
+        kind if MANUAL_WORK_KINDS.contains(&kind) => Some("manual".to_string()),
         _ => None,
     }
+}
+
+fn sql_placeholders(count: usize) -> String {
+    (0..count).map(|_| "?").collect::<Vec<_>>().join(", ")
+}
+
+fn is_work_kind(kind: &str) -> bool {
+    WORK_KINDS.contains(&kind)
 }
 
 const JOB_COLUMNS: &str = "id, kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at";
@@ -828,7 +838,13 @@ impl JobStore {
                     )?;
                 }
                 JobState::Running | JobState::WaitingExternal => {
-                    if old_payload != new_payload {
+                    // Folder and playlist triggers carry no changing values, so a
+                    // repeat trigger marks a running pass dirty. Manual actions
+                    // collapse instead: a duplicate press never reruns a
+                    // destructive action after its saved report changes payload.
+                    let manual = MANUAL_WORK_KINDS.contains(&kind);
+                    let always_dirty = kind == KIND_FOLDERS || kind == KIND_PLAYLIST_PAIR;
+                    if !manual && (always_dirty || old_payload != new_payload) {
                         tx.execute(
                             "UPDATE jobs SET payload = ?2, dirty = 1, updated_at = ?3 WHERE id = ?1",
                             params![id, new_payload, now],
@@ -850,23 +866,30 @@ impl JobStore {
         Ok(id)
     }
 
-    /// Claim the next runnable pull, push, replacement, folder or playlist job.
-    /// Jobs with the same resource key never run together, and a push waits
-    /// while the same track still has an open pull job.
-    pub fn claim_next_work_job(&self) -> Result<Option<Job>> {
+    /// Claim the next runnable work job. Jobs with the same resource key never
+    /// run together, and a push waits while the same track still has an open
+    /// pull job. `allow_sync` gates edit/folder/playlist jobs (not during
+    /// What-if); `allow_manual` gates manual actions (only while no full sync
+    /// or download batch is active).
+    pub fn claim_next_work_job_for(&self, allow_sync: bool, allow_manual: bool) -> Result<Option<Job>> {
+        if !allow_sync && !allow_manual {
+            return Ok(None);
+        }
         let mut db = self.store.db();
         let tx = db.transaction()?;
         let now_secs = now_unix();
         let all: Vec<Job> = {
+            let placeholders = sql_placeholders(WORK_KINDS.len());
             let mut stmt = tx.prepare(&format!(
                 "SELECT {JOB_COLUMNS} FROM jobs
-                 WHERE kind IN (?1, ?2, ?3, ?4, ?5) OR state IN ('running', 'waiting_external')
-                 ORDER BY CASE kind WHEN ?1 THEN 0 WHEN ?2 THEN 1 WHEN ?3 THEN 2 WHEN ?4 THEN 3 ELSE 4 END, id"
+                 WHERE kind IN ({placeholders}) OR state IN ('running', 'waiting_external')
+                 ORDER BY CASE kind
+                    WHEN 'pull' THEN 0 WHEN 'push' THEN 1 WHEN 'replace_audio' THEN 2
+                    WHEN 'folders' THEN 3 WHEN 'playlist_pair' THEN 4
+                    WHEN 'scan_link' THEN 5 WHEN 'recheck' THEN 6 WHEN 'fix_covers' THEN 7
+                    WHEN 'dedupe' THEN 8 WHEN 'upload_missing' THEN 9 ELSE 10 END, id"
             ))?;
-            let rows = stmt.query_map(
-                params![KIND_PULL, KIND_PUSH, KIND_REPLACE_AUDIO, KIND_FOLDERS, KIND_PLAYLIST_PAIR],
-                job_from_row,
-            )?;
+            let rows = stmt.query_map(params_from_iter(WORK_KINDS.iter()), job_from_row)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut running_resources: HashSet<String> = HashSet::new();
@@ -878,19 +901,17 @@ impl JobStore {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            if job.state == JobState::Running || job.state == JobState::WaitingExternal {
-                if job.kind == KIND_DOWNLOAD {
-                    if !track_id.is_empty() {
-                        running_resources.insert(format!("track:{track_id}"));
-                    }
-                } else if let Some(resource) = work_resource_key(&job.kind, &track_id) {
-                    running_resources.insert(resource);
-                }
+            if job.state != JobState::Running && job.state != JobState::WaitingExternal {
+                continue;
             }
-            if job.kind == KIND_PULL
-                && !matches!(job.state, JobState::Done | JobState::Cancelled)
-                && !track_id.is_empty()
-            {
+            if job.kind == KIND_DOWNLOAD {
+                if !track_id.is_empty() {
+                    running_resources.insert(format!("track:{track_id}"));
+                }
+            } else if let Some(resource) = work_resource_key(&job.kind, &track_id) {
+                running_resources.insert(resource);
+            }
+            if job.kind == KIND_PULL && !track_id.is_empty() {
                 open_pull_tracks.insert(track_id);
             }
         }
@@ -901,12 +922,15 @@ impl JobStore {
                 JobState::RetryWait => job.not_before <= now_secs,
                 _ => false,
             };
-            if !runnable
-                || !matches!(
-                    job.kind.as_str(),
-                    KIND_PULL | KIND_PUSH | KIND_REPLACE_AUDIO | KIND_FOLDERS | KIND_PLAYLIST_PAIR
-                )
-            {
+            if !runnable || !is_work_kind(&job.kind) {
+                continue;
+            }
+            let allowed = if SYNC_WORK_KINDS.contains(&job.kind.as_str()) {
+                allow_sync
+            } else {
+                allow_manual
+            };
+            if !allowed {
                 continue;
             }
             let track_id = job
@@ -943,6 +967,10 @@ impl JobStore {
         job.attempts += 1;
         job.updated_at = now;
         Ok(Some(job))
+    }
+
+    pub fn claim_next_work_job(&self) -> Result<Option<Job>> {
+        self.claim_next_work_job_for(true, true)
     }
 
     /// Finish one running work job. If another trigger changed its payload
@@ -1023,23 +1051,105 @@ impl JobStore {
 
     pub fn open_work_jobs(&self) -> Result<Vec<Job>> {
         let db = self.store.db();
+        let placeholders = sql_placeholders(WORK_KINDS.len());
         let mut stmt = db.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM jobs
-             WHERE kind IN (?1, ?2, ?3, ?4, ?5)
+             WHERE kind IN ({placeholders})
                AND state IN ('queued', 'running', 'waiting_external', 'retry_wait', 'needs_attention')
              ORDER BY id"
         ))?;
-        let rows = stmt.query_map(
-            params![KIND_PULL, KIND_PUSH, KIND_REPLACE_AUDIO, KIND_FOLDERS, KIND_PLAYLIST_PAIR],
-            job_from_row,
-        )?;
+        let rows = stmt.query_map(params_from_iter(WORK_KINDS.iter()), job_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Jobs in `needs_attention`, newest first, for the UI action list.
+    pub fn needs_attention_jobs(&self, limit: usize) -> Result<Vec<Job>> {
+        let db = self.store.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'needs_attention'
+             ORDER BY updated_at DESC, id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], job_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Recent jobs of every kind for `/api/jobs` and queue visibility.
+    pub fn all_jobs(&self, limit: usize) -> Result<Vec<Job>> {
+        let db = self.store.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], job_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Queue counts as JSON: `by_kind` maps kind -> state -> count and
+    /// `by_state` maps state -> count.
+    pub fn queue_counts(&self) -> Result<Value> {
+        let db = self.store.db();
+        let mut stmt = db.prepare(
+            "SELECT kind, state, COUNT(*) FROM jobs GROUP BY kind, state ORDER BY kind, state",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut by_kind = serde_json::Map::new();
+        let mut by_state = serde_json::Map::new();
+        for row in rows {
+            let (kind, state, count) = row?;
+            let entry = by_kind
+                .entry(kind)
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(state.clone(), Value::from(count));
+            }
+            let state_count = by_state.get(&state).and_then(|v| v.as_i64()).unwrap_or(0) + count;
+            by_state.insert(state, Value::from(state_count));
+        }
+        Ok(serde_json::json!({
+            "by_kind": Value::Object(by_kind.clone()),
+            "counts": Value::Object(by_kind),
+            "by_state": Value::Object(by_state),
+        }))
+    }
+
+    /// Number of jobs in `running` state across every kind; used when draining
+    /// the coordinator before credentials change.
+    pub fn running_jobs_count(&self) -> Result<usize> {
+        let count: i64 = self.store.db().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE state = 'running'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    /// Put a failed job back in the queue for a manual Retry.
+    pub fn retry_job(&self, id: i64) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', attempts = 0, not_before = 0, last_error = '', dirty = 0, updated_at = ?2
+             WHERE id = ?1 AND state IN ('needs_attention', 'retry_wait')",
+            params![id, now_iso()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Cancel an open job from the Dismiss button.
+    pub fn dismiss_job(&self, id: i64) -> Result<bool> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'cancelled',
+             last_error = CASE WHEN last_error = '' THEN 'dismissed by user' ELSE last_error END,
+             updated_at = ?2
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
+            params![id, now_iso()],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn recover_running_work_jobs(&self, message: &str) -> Result<usize> {
         let changed = self.store.db().execute(
             "UPDATE jobs SET state = 'queued', last_error = ?1, updated_at = ?2
-             WHERE kind IN (?3, ?4, ?5, ?6, ?7) AND state = 'running'",
+             WHERE kind IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) AND state = 'running'",
             params![
                 message,
                 now_iso(),
@@ -1047,32 +1157,34 @@ impl JobStore {
                 KIND_PUSH,
                 KIND_REPLACE_AUDIO,
                 KIND_FOLDERS,
-                KIND_PLAYLIST_PAIR
+                KIND_PLAYLIST_PAIR,
+                MANUAL_WORK_KINDS[0],
+                MANUAL_WORK_KINDS[1],
+                MANUAL_WORK_KINDS[2],
+                MANUAL_WORK_KINDS[3],
+                MANUAL_WORK_KINDS[4]
             ],
         )?;
         Ok(changed)
     }
 
-    /// Most recent edit, replacement, folder and playlist jobs.
+    /// Most recent edit, replacement, folder, playlist and manual jobs.
     pub fn recent_work(&self, limit: usize) -> Vec<Job> {
         let db = self.store.db();
         let mut out = Vec::new();
-        if let Ok(mut stmt) = db.prepare(&format!(
+        let placeholders = sql_placeholders(WORK_KINDS.len());
+        let sql = format!(
             "SELECT {JOB_COLUMNS} FROM jobs
-             WHERE kind IN (?1, ?2, ?3, ?4, ?5)
-             ORDER BY id DESC LIMIT ?6"
-        )) {
-            if let Ok(rows) = stmt.query_map(
-                params![
-                    KIND_PULL,
-                    KIND_PUSH,
-                    KIND_REPLACE_AUDIO,
-                    KIND_FOLDERS,
-                    KIND_PLAYLIST_PAIR,
-                    limit as i64
-                ],
-                job_from_row,
-            ) {
+             WHERE kind IN ({placeholders})
+             ORDER BY id DESC LIMIT ?{}",
+            WORK_KINDS.len() + 1
+        );
+        if let Ok(mut stmt) = db.prepare(&sql) {
+            let params_iter = WORK_KINDS
+                .iter()
+                .map(|kind| kind.to_string())
+                .chain(std::iter::once(limit.to_string()));
+            if let Ok(rows) = stmt.query_map(params_from_iter(params_iter), job_from_row) {
                 out.extend(rows.flatten());
             }
         }
