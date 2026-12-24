@@ -158,7 +158,7 @@ impl Store {
     pub fn open(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir).with_context(|| format!("create data dir {}", data_dir.display()))?;
         let db_path = data_dir.join("navi.db");
-        let conn = Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
+        let mut conn = Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
@@ -258,6 +258,7 @@ impl Store {
         if !has_file_ctime {
             conn.execute_batch("ALTER TABLE sync_map ADD COLUMN file_ctime REAL NOT NULL DEFAULT 0")?;
         }
+        crate::jobs::store::ensure_schema(&mut conn)?;
         drop(conn);
         #[cfg(unix)]
         {
@@ -267,7 +268,7 @@ impl Store {
         Ok(Self { conn: Arc::new(Mutex::new(Connection::open(&db_path)?)), data_dir: data_dir.to_path_buf() })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
