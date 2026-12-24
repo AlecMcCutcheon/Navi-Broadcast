@@ -403,7 +403,9 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
     report.dry_run = dry;
     state.library.force(&state.ib).await;
     let mut lib = state.library.snapshot();
-    let snap = crate::downtify::refresh_snapshot(state)
+    let snap = state
+        .watch_downtify
+        .refresh()
         .await
         .context("could not read the Downtify library")?;
     let dwn_ids: HashSet<String> = snap

@@ -296,10 +296,6 @@ pub fn stored_snapshot(state: &AppState) -> Option<DwnSnapshot> {
     state.store.get_json::<DwnSnapshot>(K_SNAPSHOT)
 }
 
-pub fn save_snapshot(state: &AppState, snap: &DwnSnapshot) -> Result<()> {
-    state.store.set_json(K_SNAPSHOT, snap)
-}
-
 fn auth_token(state: &AppState) -> Option<String> {
     state.store.get_setting(K_TOKEN).filter(|t| !t.trim().is_empty())
 }
@@ -629,7 +625,7 @@ async fn finish_connect(
     if fresh_connection {
         crate::setup::invalidate_connection(state, true);
     }
-    save_snapshot(state, &snap)?;
+    state.watch_downtify.set_snapshot(snap.clone()).await?;
     let check = crate::setup::check_and_save_folder(state, &snap).await?;
     let who = if username.is_empty() { "open server" } else { username.as_str() };
     let action = if fresh_connection { "connected" } else { "credentials updated" };
@@ -898,33 +894,21 @@ pub async fn edit_playlist_tracks(state: &AppState, name: &str, add: &[String], 
     write_request(state, reqwest::Method::POST, "/api/v1/playlists/tracks", Some(Value::Object(body))).await.map(|_| ())
 }
 
-/// Read the live Downtify library and store it as the current snapshot.
-async fn save_live_snapshot(state: &AppState, scan: bool) -> Result<DwnSnapshot> {
+/// Read the live Downtify library. Only the Downtify watcher calls this; the
+/// watcher stores the new snapshot and publishes it.
+pub(crate) async fn fetch_snapshot_live(state: &AppState, scan: bool) -> Result<DwnSnapshot> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
     }
     let base = saved_url(state);
     let token = auth_token(state);
     match fetch_library_with_scan(&state.http, &base, token.as_deref(), scan).await {
-        Ok(snap) => {
-            let _ = state.store.delete_setting(K_LAST_ERROR);
-            let _ = save_snapshot(state, &snap);
-            Ok(snap)
-        }
+        Ok(snap) => Ok(snap),
         Err(err) => {
             let _ = state.store.set_setting(K_LAST_ERROR, &err.to_string());
             Err(err)
         }
     }
-}
-
-pub async fn refresh_snapshot(state: &AppState) -> Result<DwnSnapshot> {
-    save_live_snapshot(state, false).await
-}
-
-/// Read the Downtify library after asking Downtify to rescan its folders now.
-pub async fn rescan_snapshot(state: &AppState) -> Result<DwnSnapshot> {
-    save_live_snapshot(state, true).await
 }
 
 /// Read one track row from `GET /api/v1/tracks/{id}`. Downtify keeps an alias
@@ -969,7 +953,7 @@ pub async fn resolve_track(state: &AppState, track_id: &str) -> Result<Option<Dw
 
 /// Ask Downtify to rescan its music folder now and return library changes after
 /// `since`. Used after each download to wait for the new file's Downtify ID.
-pub async fn poll_library_changes(state: &AppState, since: i64) -> Result<DwnChange> {
+pub(crate) async fn poll_library_changes(state: &AppState, since: i64) -> Result<DwnChange> {
     if !is_connected(state) {
         bail!("Downtify is not connected. Add the Downtify URL and login first.");
     }
@@ -1013,20 +997,19 @@ pub fn track_id_for_file(snap: &DwnSnapshot, relpath: &str) -> Option<String> {
 /// Live snapshot when possible, stored snapshot as a fallback (for read-only views).
 pub async fn live_or_stored(state: &AppState) -> Option<DwnSnapshot> {
     if is_connected(state) {
-        if let Ok(snap) = refresh_snapshot(state).await {
+        if let Ok(snap) = state.watch_downtify.refresh().await {
             return Some(snap);
         }
     }
     stored_snapshot(state)
 }
 
-pub fn disconnect(state: &AppState) {
+pub async fn disconnect(state: &AppState) {
     for key in [
         K_URL,
         K_TOKEN,
         K_OPEN,
         K_USER,
-        K_SNAPSHOT,
         K_LAST_ERROR,
         "pending_uploads",
         crate::folders::K_DIRECTORY,
@@ -1036,6 +1019,7 @@ pub fn disconnect(state: &AppState) {
     ] {
         let _ = state.store.delete_setting(key);
     }
+    let _ = state.watch_downtify.clear().await;
     crate::setup::invalidate_connection(state, true);
     state.store.clear_sync_map_downtify_ids();
     state.log("Downtify disconnected; Downtify track IDs were removed from the map");
