@@ -6689,6 +6689,64 @@ async fn library_watcher_keeps_last_good_snapshot_when_ibroadcast_unavailable() 
 }
 
 #[tokio::test]
+async fn library_watcher_background_failure_keeps_snapshot_and_recovers() {
+    let ctx = setup_ctx_with(|cfg| {
+        cfg.side_sync_interval_seconds = 0;
+        cfg.library_ttl_seconds = 1;
+    })
+    .await;
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    let mut rx = ctx.state.library.subscribe();
+    let base_gen = rx.borrow_and_update().generation;
+    assert_eq!(rx.borrow().library.counts().0, 3);
+    let starts_before = ctx.fake.lock().unwrap().library_fetch_starts;
+    ctx.fake.lock().unwrap().library_down = true;
+
+    let failed = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            rx.changed().await.expect("library watcher channel open");
+            let published = rx.borrow_and_update().clone();
+            if published.last_error.is_some() {
+                break published;
+            }
+        }
+    })
+    .await
+    .expect("the background library watcher must publish its failure");
+    assert_eq!(failed.generation, base_gen, "a failed background read must not advance the generation");
+    assert_eq!(failed.library.counts().0, 3, "the last good library stays published");
+    let err = failed.last_error.clone().unwrap_or_default();
+    assert!(err.to_lowercase().contains("library"), "unexpected library error: {err}");
+    assert_eq!(ctx.state.library.generation(), base_gen);
+    assert_eq!(ctx.state.library.snapshot().counts().0, 3);
+    assert!(ctx.state.library.last_error().is_some());
+    assert!(
+        ctx.fake.lock().unwrap().library_fetch_starts > starts_before,
+        "the background timer must run the library fetch"
+    );
+
+    ctx.fake.lock().unwrap().library_down = false;
+    let recovered = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            rx.changed().await.expect("library watcher channel open");
+            let published = rx.borrow_and_update().clone();
+            if published.generation > base_gen && published.last_error.is_none() {
+                break published;
+            }
+        }
+    })
+    .await
+    .expect("the background library watcher must recover after the service returns");
+    assert_eq!(recovered.generation, base_gen + 1, "recovery advances the generation once");
+    assert_eq!(recovered.library.counts().0, 3);
+    assert_eq!(recovered.last_error, None);
+    assert_eq!(ctx.state.library.generation(), base_gen + 1);
+    assert_eq!(ctx.state.library.last_error(), None);
+    assert_eq!(ctx.state.library.snapshot().counts().0, 3);
+}
+
+#[tokio::test]
 async fn watchers_handle_credential_changes_while_active() {
     let ctx = setup_ctx_with(|cfg| cfg.side_sync_interval_seconds = 0).await;
     let cookie = setup_admin(&ctx).await;

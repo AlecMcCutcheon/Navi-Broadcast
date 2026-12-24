@@ -66,6 +66,8 @@ pub struct SyncManager {
     pub(crate) side_notify: Notify,
     /// Wakes the schedulers when sync settings are saved in the web UI.
     pub(crate) settings_notify: Notify,
+    /// Wakes upload confirmation waits when a stop is requested.
+    pub(crate) stop_notify: Notify,
     pub(crate) pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
@@ -83,6 +85,7 @@ impl SyncManager {
             notify: Notify::new(),
             side_notify: Notify::new(),
             settings_notify: Notify::new(),
+            stop_notify: Notify::new(),
             pending: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
@@ -95,13 +98,18 @@ impl SyncManager {
     /// Returns true when a running job was asked to stop.
     pub fn request_stop(&self) -> bool {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        if status.running {
+        let stopping = if status.running {
             self.stop_requested.store(true, Ordering::SeqCst);
             status.stopping = true;
             true
         } else {
             false
+        };
+        drop(status);
+        if stopping {
+            self.stop_notify.notify_waiters();
         }
+        stopping
     }
 
     pub fn stop_requested(&self) -> bool {
@@ -124,7 +132,10 @@ impl SyncManager {
     }
 
     pub fn set_background_stop(&self, stop: bool) {
-        self.background_stop.store(stop, Ordering::SeqCst);
+        let was = self.background_stop.swap(stop, Ordering::SeqCst);
+        if stop && !was {
+            self.stop_notify.notify_waiters();
+        }
     }
 
     pub fn log(&self, message: impl AsRef<str>) {
@@ -8622,6 +8633,8 @@ async fn wait_for_uploaded_track(
     let mut rx = state.library.subscribe();
     let base_generation = rx.borrow_and_update().generation;
     let _wait = state.library.begin_wait();
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
     let mut last_seen_generation = base_generation;
     let mut first_pass = true;
     let mut last_refresh_error: Option<String> = None;
@@ -8630,6 +8643,13 @@ async fn wait_for_uploaded_track(
     let mut first_search = true;
     let mut last_search_sig: Option<String> = None;
     loop {
+        // Register before the state checks so a change in between is not lost.
+        let settings_changed = state.sync.settings_notify.notified();
+        let stop_changed = state.sync.stop_notify.notified();
+        tokio::pin!(settings_changed);
+        tokio::pin!(stop_changed);
+        let _ = settings_changed.as_mut().enable();
+        let _ = stop_changed.as_mut().enable();
         if state.sync.stop_requested() {
             return Err("stopped by user while waiting for iBroadcast to list the uploaded song".to_string());
         }
@@ -8724,18 +8744,18 @@ async fn wait_for_uploaded_track(
                     first_search = false;
                 }
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return Ok(UploadWait::TimedOut { library_read });
         }
-        let wake_at = (now + Duration::from_millis(50)).min(deadline);
         tokio::select! {
             changed = rx.changed() => {
                 if changed.is_err() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    return Err("iBroadcast library watcher stopped while waiting for the uploaded song".to_string());
                 }
             }
-            _ = tokio::time::sleep_until(wake_at) => {}
+            _ = settings_changed.as_mut() => {}
+            _ = stop_changed.as_mut() => {}
+            _ = deadline_sleep.as_mut() => {}
         }
     }
 }
