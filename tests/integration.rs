@@ -12295,7 +12295,8 @@ async fn jobs_status_lists_needs_attention_and_retry_dismiss_work() {
         "queue counts show active jobs, not old cancelled history: {}", st["jobs"]
     );
 
-    // A failed retrying job is listed for a person too, with the failure reason.
+    // An automatic retrying job shows its error in recent jobs without
+    // inflating the Needs attention badge; a person can still retry it.
     let retry_id = jobs
         .enqueue_work(
             KIND_PUSH,
@@ -12311,11 +12312,11 @@ async fn jobs_status_lists_needs_attention_and_retry_dismiss_work() {
     )
     .unwrap();
     let st = get_status(&ctx, &cookie).await;
-    let needs = st["jobs"]["needs_attention"].as_array().unwrap();
-    assert_eq!(needs.len(), 1, "{needs:?}");
-    assert_eq!(needs[0]["id"], json!(retry_id));
-    assert_eq!(needs[0]["state"], json!("retry_wait"));
-    assert_eq!(needs[0]["reason"], json!("waiting to retry"));
+    assert!(st["jobs"]["needs_attention"].as_array().unwrap().is_empty(), "retry wait must not inflate needs attention: {}", st["jobs"]);
+    let recent = st["jobs"]["recent"].as_array().unwrap();
+    let row = recent.iter().find(|r| r["id"] == json!(retry_id)).expect("retrying job in recent list");
+    assert_eq!(row["state"], json!("retry_wait"));
+    assert_eq!(row["reason"], json!("waiting to retry"));
     assert_eq!(st["jobs"]["by_kind"][KIND_PUSH]["retry_wait"], json!(1), "{st}");
     let (status, _, _) = json_call(&ctx.app, "POST", &format!("/api/jobs/{retry_id}/retry"), None, &ch).await;
     assert_eq!(status, StatusCode::OK);

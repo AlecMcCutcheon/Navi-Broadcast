@@ -1076,12 +1076,11 @@ impl JobStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Failed jobs waiting for a person (`needs_attention` or an automatic
-    /// `retry_wait`), newest first, for the UI action list.
+    /// Jobs in `needs_attention`, newest first, for the UI action list.
     pub fn needs_attention_jobs(&self, limit: usize) -> Result<Vec<Job>> {
         let db = self.store.db();
         let mut stmt = db.prepare(&format!(
-            "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('needs_attention', 'retry_wait')
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'needs_attention'
              ORDER BY updated_at DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], job_from_row)?;

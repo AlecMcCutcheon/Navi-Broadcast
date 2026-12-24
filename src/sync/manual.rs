@@ -109,6 +109,25 @@ pub(crate) async fn enqueue_manual_action(
             execute_manual_job(state, &claimed)
                 .await
                 .map_err(|err| format!("{err:#}"))?;
+            let job = jobs
+                .get_job(id)
+                .map_err(|err| format!("{err:#}"))?
+                .ok_or_else(|| "manual action job disappeared".to_string())?;
+            return match job.state {
+                JobState::Done => {
+                    let report = job.manual_intent().map(|i| i.report).unwrap_or(Value::Null);
+                    Ok(ManualActionOutcome::Completed { job_id: id, report })
+                }
+                JobState::NeedsAttention => Err(if job.last_error.trim().is_empty() {
+                    "manual action failed".to_string()
+                } else {
+                    job.last_error
+                }),
+                JobState::Cancelled => Err("manual action cancelled".to_string()),
+                // Dispatch paused or another worker claimed it. Do not spin;
+                // the caller gets a normal queued reply.
+                _ => Ok(ManualActionOutcome::Queued { job_id: id }),
+            };
         }
     }
     loop {

@@ -2008,7 +2008,7 @@ pub async fn upload_missing_to_ibroadcast(state: &Arc<AppState>) -> Result<Uploa
     if state.store.get_setting(crate::setup::K_LINK).is_none() {
         return Err("Step 3: run Scan & link before uploading missing songs.".to_string());
     }
-    if preview_bypasses_busy(state) {
+    if dry_run_enabled(state) {
         return preview_upload_missing(state).await;
     }
     let _busy = acquire_busy(state).map_err(|e| e.to_string())?;
