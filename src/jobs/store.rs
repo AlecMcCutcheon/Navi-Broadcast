@@ -521,7 +521,7 @@ impl JobStore {
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT id FROM jobs WHERE kind = ?1 AND dedupe_key = ?2
-                 AND state NOT IN ('done', 'cancelled', 'needs_attention') LIMIT 1",
+                 AND state NOT IN ('done', 'cancelled') LIMIT 1",
                 params![KIND_UPLOAD, dedupe_key],
                 |r| r.get(0),
             )

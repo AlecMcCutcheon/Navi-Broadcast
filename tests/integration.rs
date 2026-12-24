@@ -4863,6 +4863,127 @@ async fn pending_upload_retry_skips_tag_duplicate() {
     assert_eq!(ctx.state.store.get_setting("pending_uploads"), None, "pending entry cleared after the tag duplicate skip");
 }
 
+#[tokio::test]
+async fn upload_plan_skips_shared_file_that_is_not_valid_audio() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    seed_upload_base(&ctx, &cookie).await;
+    let bad_rel = "Shared Only/Album B/Shared Only - Broken Song.mp3";
+    let bad_abs = ctx.music_dir.join(bad_rel);
+    std::fs::create_dir_all(bad_abs.parent().unwrap()).unwrap();
+    std::fs::write(&bad_abs, b"this is not audio").unwrap();
+    let good_rel = "Shared Only/Album G/Shared Only - Good Song.wav";
+    let good_abs = ctx.music_dir.join(good_rel);
+    std::fs::create_dir_all(good_abs.parent().unwrap()).unwrap();
+    std::fs::write(&good_abs, make_wav(1, 470.0)).unwrap();
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = base_dwn_tracks(vec![
+            dwn_track("t_bad", bad_rel, "Broken Song", "Shared Only", "Album B", 1.0),
+            dwn_track("t_good", good_rel, "Good Song", "Shared Only", "Album G", 1.0),
+        ]);
+    }
+    connect_downtify(&ctx, &cookie).await;
+    let (status, scan, _) = json_call(&ctx.app, "POST", "/api/library/scan-link", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "scan-link: {scan}");
+
+    let (status, preview, _) = json_call(&ctx.app, "GET", "/api/preview", None, &ch).await;
+    assert_eq!(status, StatusCode::OK);
+    let up = &preview["uploads"];
+    assert_eq!(up["unavailable"], json!(1), "broken shared file is counted unavailable: {up}");
+    assert_eq!(up["only_downtify"], json!(2), "{up}");
+    assert_eq!(up["items"].as_array().unwrap().len(), 1, "{up}");
+    assert_eq!(up["items"][0]["file"], json!(good_rel), "{up}");
+
+    let (status, report, _) = json_call(&ctx.app, "POST", "/api/library/upload-missing", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "upload: {report}");
+    assert_eq!(report["report"]["uploaded"], json!(1), "{report}");
+    assert_eq!(report["report"]["failed"], json!(0), "{report}");
+    assert_eq!(report["report"]["remaining"], json!(0), "{report}");
+    assert_eq!(report["report"]["unavailable"], json!(1), "{report}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.upload_calls.len(), 1, "only the valid file is uploaded: {:?}", f.upload_calls);
+        assert!(f.upload_calls.iter().all(|c| !c.contains("Broken Song")), "broken file was not sent: {:?}", f.upload_calls);
+    }
+}
+
+#[tokio::test]
+async fn playlist_sync_skips_read_only_downtify_playlist_without_error() {
+    let ctx = setup_ctx().await;
+    let cookie = setup_admin(&ctx).await;
+    let ch = cookie_header(&cookie);
+    connect_ib(&ctx, &cookie).await;
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        f.dwn_tracks = vec![
+            dwn_track("dwn101", "The Band/First Album/The Band - Server Song.wav", "Server Song", "The Band", "First Album", 2.0),
+        ];
+        f.dwn_playlists = Vec::new();
+        f.dwn_users = vec!["claire".into()];
+        f.playlists.insert(490, FPlaylist {
+            id: 490,
+            name: "claire".into(),
+            tracks: vec![500],
+            description: String::new(),
+            public: false,
+            folder: true,
+        });
+        f.playlists.insert(500, FPlaylist {
+            id: 500,
+            name: "Gym Mix".into(),
+            tracks: vec![101],
+            description: String::new(),
+            public: false,
+            folder: false,
+        });
+    }
+    ctx.state
+        .store
+        .set_json(navi_broadcast::folders::K_FOLDERS, &json!({"490": "claire"}))
+        .unwrap();
+    connect_downtify(&ctx, &cookie).await;
+    seed_mapping(&ctx, "101", "dwn101");
+
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "playlist sync failed: {value}");
+    assert_eq!(value["report"]["dwn_created"], json!(1), "{value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+
+    // The Downtify playlist becomes monitored/imported (manual=false), then
+    // the iBroadcast playlist drops the mapped song. Navi must not try to edit it.
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let row = f.dwn_playlists.iter_mut().find(|p| p["name"] == "Gym Mix").unwrap();
+        row["manual"] = json!(false);
+        f.playlists.get_mut(&500).unwrap().tracks.clear();
+    }
+    let writes_before = ctx.fake.lock().unwrap().dwn_playlist_writes.len();
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["dwn_updated"], json!(0), "{value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+    {
+        let f = ctx.fake.lock().unwrap();
+        assert_eq!(f.dwn_playlist_writes.len(), writes_before, "no Downtify edit for a read-only playlist");
+        let row = f.dwn_playlists.iter().find(|p| p["name"] == "Gym Mix").unwrap();
+        assert_eq!(row["track_ids"], json!(["dwn101"]), "playlist content is untouched");
+    }
+    let st = get_status(&ctx, &cookie).await;
+    let pair = st["playlists"]["pairs"].as_array().unwrap().iter()
+        .find(|p| p["downtify_name"] == "Gym Mix")
+        .expect("Gym Mix pair in status");
+    assert!(pair["last_error"].is_null(), "read-only skip is not an error: {pair}");
+    assert!(pair["last_action"].as_str().unwrap_or("").contains("read-only"), "{pair}");
+
+    // The skip updates the baselines, so the next stable pass is quiet too.
+    let (status, value, _) = json_call(&ctx.app, "POST", "/api/playlists/sync", None, &ch).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["report"]["errors"].as_array().map(|a| a.len()), Some(0), "{value}");
+    assert_eq!(ctx.fake.lock().unwrap().dwn_playlist_writes.len(), writes_before);
+}
+
 async fn seed_upload_base(ctx: &Ctx, cookie: &str) {
     connect_ib(ctx, cookie).await;
     // Existing iBroadcast songs are in the folder, so the folder check passes.

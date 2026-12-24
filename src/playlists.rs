@@ -723,37 +723,87 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                     expected.push(a.clone());
                 }
             }
-            // Downtify manual playlist: edit tracks through the mobile API.
-            if !pl.editable_manual() {
-                let msg = "Downtify playlist is not editable; iBroadcast changes were not copied".to_string();
+            if !needs {
+                pair.managed_dwn = desired_dwn.clone();
                 pair.base_ib_src = ib_cur_tracks.clone();
                 pair.base_dwn_src = dwn_src_raw.clone();
-                pair.managed_dwn = desired_dwn.clone();
-                pair.last_error = Some(msg.clone());
-                state.log(format!("Playlists: \"{}\": {msg}", pl.name));
+                pair.last_error = None;
                 report.unchanged += 1;
                 ps.pairs.insert(key, pair);
                 continue;
             }
+            // Only manual playlists (and editors of shared manual playlists)
+            // can take track changes through Downtify's mobile API. Monitored,
+            // imported and view-only playlists stay read-only for iBroadcast
+            // changes, with no error and no repeated write attempts.
+            if !pl.editable_manual() {
+                pair.managed_dwn = desired_dwn.clone();
+                pair.base_ib_src = ib_cur_tracks.clone();
+                pair.base_dwn_src = dwn_src_raw.clone();
+                pair.last_action = "iBroadcast changes skipped; Downtify playlist is read-only".to_string();
+                pair.last_sync = now_iso();
+                pair.last_error = None;
+                report.unchanged += 1;
+                state.log(format!(
+                    "Playlists: skipped iBroadcast changes for \"{}\": Downtify playlist is read-only",
+                    pl.name
+                ));
+                ps.pairs.insert(key, pair);
+                continue;
+            }
             if dry {
-                if needs {
+                report.dwn_updated += 1;
+                report.tracks_added += add.len();
+                report.tracks_removed += remove.len();
+                state.log(format!(
+                    "Playlists (what-if): would update Downtify playlist \"{}\": {} added, {} removed",
+                    pl.name,
+                    add.len(),
+                    remove.len()
+                ));
+                state.store.add_mirror_event(
+                    "would_update_downtify",
+                    &pair.ib_name,
+                    &pair.ib_playlist_id,
+                    ib_cur_tracks.len() as i64,
+                    desired_dwn.len() as i64,
+                    skipped_ib as i64,
+                    true,
+                    &json!({
+                        "kind": "playlist", "source": "ibroadcast", "owner": owner,
+                        "downtify_name": pl.name, "folder": owner,
+                        "added": dwn_detail(&lib, &dwn_to_ib, &add),
+                        "removed": dwn_detail(&lib, &dwn_to_ib, &remove)
+                    }),
+                );
+                continue;
+            }
+            match crate::downtify::edit_playlist_tracks(state, &pl.name, &add, &remove).await {
+                Ok(()) => {
                     report.dwn_updated += 1;
                     report.tracks_added += add.len();
                     report.tracks_removed += remove.len();
+                    any_dwn_write = true;
+                    pair.managed_dwn = desired_dwn.clone();
+                    pair.base_ib_src = ib_cur_tracks.clone();
+                    pair.base_dwn_src = expected;
+                    pair.last_action = "updated Downtify playlist".to_string();
+                    pair.last_sync = now_iso();
+                    pair.last_error = None;
                     state.log(format!(
-                        "Playlists (what-if): would update Downtify playlist \"{}\": {} added, {} removed",
+                        "Playlists: updated Downtify playlist \"{}\": {} added, {} removed",
                         pl.name,
                         add.len(),
                         remove.len()
                     ));
                     state.store.add_mirror_event(
-                        "would_update_downtify",
+                        "downtify_playlist_updated",
                         &pair.ib_name,
                         &pair.ib_playlist_id,
                         ib_cur_tracks.len() as i64,
                         desired_dwn.len() as i64,
                         skipped_ib as i64,
-                        true,
+                        false,
                         &json!({
                             "kind": "playlist", "source": "ibroadcast", "owner": owner,
                             "downtify_name": pl.name, "folder": owner,
@@ -761,59 +811,13 @@ async fn run_pass(state: &Arc<AppState>, report: &mut PlaylistSyncReport) -> Res
                             "removed": dwn_detail(&lib, &dwn_to_ib, &remove)
                         }),
                     );
-                } else {
-                    report.unchanged += 1;
                 }
-                continue;
-            }
-            if needs {
-                match crate::downtify::edit_playlist_tracks(state, &pl.name, &add, &remove).await {
-                    Ok(()) => {
-                        report.dwn_updated += 1;
-                        report.tracks_added += add.len();
-                        report.tracks_removed += remove.len();
-                        any_dwn_write = true;
-                        pair.managed_dwn = desired_dwn.clone();
-                        pair.base_ib_src = ib_cur_tracks.clone();
-                        pair.base_dwn_src = expected;
-                        pair.last_action = "updated Downtify playlist".to_string();
-                        pair.last_sync = now_iso();
-                        pair.last_error = None;
-                        state.log(format!(
-                            "Playlists: updated Downtify playlist \"{}\": {} added, {} removed",
-                            pl.name,
-                            add.len(),
-                            remove.len()
-                        ));
-                        state.store.add_mirror_event(
-                            "downtify_playlist_updated",
-                            &pair.ib_name,
-                            &pair.ib_playlist_id,
-                            ib_cur_tracks.len() as i64,
-                            desired_dwn.len() as i64,
-                            skipped_ib as i64,
-                            false,
-                            &json!({
-                                "kind": "playlist", "source": "ibroadcast", "owner": owner,
-                                "downtify_name": pl.name, "folder": owner,
-                                "added": dwn_detail(&lib, &dwn_to_ib, &add),
-                                "removed": dwn_detail(&lib, &dwn_to_ib, &remove)
-                            }),
-                        );
-                    }
-                    Err(err) => {
-                        let msg = format!("Downtify playlist \"{}\": {err:#}", pl.name);
-                        state.log(format!("Playlists: could not update {msg}"));
-                        report.errors.push(msg);
-                        pair.last_error = Some(format!("{err:#}"));
-                    }
+                Err(err) => {
+                    let msg = format!("Downtify playlist \"{}\": {err:#}", pl.name);
+                    state.log(format!("Playlists: could not update {msg}"));
+                    report.errors.push(msg);
+                    pair.last_error = Some(format!("{err:#}"));
                 }
-            } else {
-                pair.managed_dwn = desired_dwn.clone();
-                pair.base_ib_src = ib_cur_tracks.clone();
-                pair.base_dwn_src = dwn_src_raw.clone();
-                pair.last_error = None;
-                report.unchanged += 1;
             }
             ps.pairs.insert(key, pair);
             continue;

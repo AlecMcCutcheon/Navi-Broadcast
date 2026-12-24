@@ -514,7 +514,15 @@ pub fn compute_upload_plan(state: &Arc<AppState>, snap: &DwnSnapshot) -> UploadP
         // cannot hide a valid upload. Files outside the shared folder are
         // checked by the upload worker after Navi-Broadcast reads them.
         let local_upload = if shared_available {
-            read_upload_meta_and_duration(&shared_abs, &file)
+            match read_upload_meta_and_duration(&shared_abs, &file) {
+                Some(parsed) => Some(parsed),
+                None => {
+                    // The file exists but is not readable audio. Leave it out of
+                    // the upload plan so a broken file does not retry every sync.
+                    plan.unavailable += 1;
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -1408,14 +1416,15 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
     if dry_run_enabled(state) {
         return;
     }
+    const MISSING_GRACE_SECS: i64 = 3600;
     let jobs = state.coordinator.jobs();
     let had_setting = state.store.get_setting(K_UPLOAD_LEFTOVERS).is_some();
     let mut list = load_upload_leftovers(state);
-    let mut cleanup_jobs: HashMap<i64, i64> = HashMap::new();
+    let mut cleanup_jobs: HashMap<i64, (i64, String)> = HashMap::new();
     let mut cleanup_payloads: HashMap<i64, Value> = HashMap::new();
     for job in jobs.open_upload_cleanup_jobs().unwrap_or_default() {
         if let Some(intent) = job.upload_cleanup_intent() {
-            cleanup_jobs.insert(intent.id, job.id);
+            cleanup_jobs.insert(intent.id, (job.id, job.created_at.clone()));
             cleanup_payloads.insert(intent.id, job.payload.clone());
             if !list.iter().any(|l| l.id == intent.id) {
                 list.push(UploadLeftover {
@@ -1432,15 +1441,32 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
     if list.is_empty() {
         return;
     }
+    let cutoff = crate::util::ts_iso(crate::util::now_unix() - MISSING_GRACE_SECS);
     let mut keep: Vec<UploadLeftover> = Vec::new();
     let mut trash: Vec<UploadLeftover> = Vec::new();
     let mut resolved: Vec<i64> = Vec::new();
+    let mut expired = 0usize;
     for item in list {
         let key = item.id.to_string();
         let mapped = state.store.get_sync_map(&key).map(|r| !r.downtify_id.is_empty()).unwrap_or(false);
+        if mapped {
+            resolved.push(item.id);
+            continue;
+        }
         match lib.track(&key) {
-            None => keep.push(item),
-            Some(t) if mapped || val_truthy(t, "trashed") || ib_track_is_incomplete(t) => resolved.push(item.id),
+            None => {
+                let stale = cleanup_jobs
+                    .get(&item.id)
+                    .map(|(_, created)| created.as_str() < cutoff.as_str())
+                    .unwrap_or(false);
+                if stale {
+                    expired += 1;
+                    resolved.push(item.id);
+                } else {
+                    keep.push(item);
+                }
+            }
+            Some(t) if val_truthy(t, "trashed") || ib_track_is_incomplete(t) => resolved.push(item.id),
             Some(t) => {
                 let titles: HashSet<String> = item.titles.iter().cloned().collect();
                 if track_matches_upload(lib, t, &titles, &item.artist, &item.album_artist, item.duration) {
@@ -1451,6 +1477,11 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
                 }
             }
         }
+    }
+    if expired > 0 {
+        state.sync.log(format!(
+            "Dropped {expired} late upload copy check(s): iBroadcast never listed them"
+        ));
     }
     if !trash.is_empty() {
         let ids: Vec<i64> = trash.iter().map(|i| i.id).collect();
@@ -1470,7 +1501,7 @@ async fn cleanup_upload_leftovers(state: &Arc<AppState>, lib: &Library) {
         keep.drain(..skip);
     }
     for id in resolved {
-        if let Some(job_id) = cleanup_jobs.remove(&id) {
+        if let Some((job_id, _)) = cleanup_jobs.remove(&id) {
             let payload = cleanup_payloads.get(&id).cloned().unwrap_or_else(|| json!({ "id": id }));
             let _ = jobs.mark_done_payload(job_id, &payload, "late extra upload copy handled");
         }
@@ -2461,7 +2492,7 @@ async fn process_upload_job(
         };
         let Some(local) = read_upload_file(path.clone(), file.clone()).await else {
             let msg = format!("file is not valid audio: {file}");
-            let _ = jobs.mark_upload_retry_wait(job.id, &intent, pending_retry_delay(state), &msg);
+            let _ = jobs.mark_needs_attention(job.id, &msg);
             return UploadOutcome::Failed {
                 err: msg,
                 resumed: intent.resumed,
@@ -3420,6 +3451,29 @@ async fn run_upload_phase_inner(
                     let _ = jobs.mark_cancelled(job.id, "pending upload dropped");
                 }
             }
+        }
+    }
+    // Cancel old send jobs whose file is no longer in the upload plan (missing
+    // or not valid audio) instead of retrying a permanent local file error.
+    let planned_ids: HashSet<&str> = plan_start
+        .items
+        .iter()
+        .map(|i| i.downtify_id.as_str())
+        .collect();
+    for job in jobs.open_upload_jobs().unwrap_or_default() {
+        if !matches!(job.state, JobState::Queued | JobState::RetryWait) {
+            continue;
+        }
+        let intent = job.upload_intent().unwrap_or_default();
+        let has_upload_state = intent.stage == "finish"
+            || intent.stage == "wait"
+            || intent.ready_id > 0
+            || !intent.candidate_ids().is_empty();
+        if !has_upload_state
+            && !pending_map.contains_key(&intent.downtify_id)
+            && !planned_ids.contains(intent.downtify_id.as_str())
+        {
+            let _ = jobs.mark_cancelled(job.id, "file is not readable or not valid audio; upload skipped");
         }
     }
     let mut pre_existing_waiting: HashSet<i64> = HashSet::new();
