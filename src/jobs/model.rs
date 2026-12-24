@@ -7,6 +7,11 @@ use serde_json::Value;
 pub const KIND_DOWNLOAD: &str = "download";
 pub const KIND_UPLOAD: &str = "upload";
 pub const KIND_UPLOAD_CLEANUP: &str = "upload_cleanup";
+pub const KIND_PULL: &str = "pull";
+pub const KIND_PUSH: &str = "push";
+pub const KIND_REPLACE_AUDIO: &str = "replace_audio";
+pub const KIND_FOLDERS: &str = "folders";
+pub const KIND_PLAYLIST_PAIR: &str = "playlist_pair";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,7 +191,96 @@ pub struct UploadCleanupIntent {
     pub duration: f64,
 }
 
+/// Durable intent for one metadata or artwork edit in either direction.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct SyncIntent {
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub relpath: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub artwork: bool,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub new_title: String,
+}
+
+/// Durable intent for one audio replacement. A job with `new_id > 0` or
+/// `stage = "finish"` only finishes the replacement and never uploads again.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ReplaceAudioIntent {
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub old_id: i64,
+    #[serde(default)]
+    pub relpath: String,
+    #[serde(default)]
+    pub new_id: i64,
+    #[serde(default)]
+    pub stage: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FoldersIntent {
+    #[serde(default)]
+    pub only_playlist_id: Option<i64>,
+    #[serde(default)]
+    pub only_playlist_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PlaylistPairIntent {
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub only_playlist_id: Option<i64>,
+    #[serde(default)]
+    pub only_playlist_name: String,
+    #[serde(default)]
+    pub deleted_playlist_id: Option<i64>,
+}
+
 impl Job {
+    pub fn sync_intent(&self) -> Option<SyncIntent> {
+        if self.kind != KIND_PULL && self.kind != KIND_PUSH {
+            return None;
+        }
+        serde_json::from_value::<SyncIntent>(self.payload.clone()).ok()
+    }
+
+    pub fn replace_audio_intent(&self) -> Option<ReplaceAudioIntent> {
+        if self.kind != KIND_REPLACE_AUDIO {
+            return None;
+        }
+        serde_json::from_value::<ReplaceAudioIntent>(self.payload.clone()).ok()
+    }
+
+    pub fn folders_intent(&self) -> Option<FoldersIntent> {
+        if self.kind != KIND_FOLDERS {
+            return None;
+        }
+        serde_json::from_value::<FoldersIntent>(self.payload.clone()).ok()
+    }
+
+    pub fn playlist_pair_intent(&self) -> Option<PlaylistPairIntent> {
+        if self.kind != KIND_PLAYLIST_PAIR {
+            return None;
+        }
+        serde_json::from_value::<PlaylistPairIntent>(self.payload.clone()).ok()
+    }
+
     pub fn download_intent(&self) -> Option<DownloadIntent> {
         if self.kind != KIND_DOWNLOAD {
             return None;

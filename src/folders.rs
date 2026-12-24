@@ -15,6 +15,7 @@
 //! developer docs, like the other web-player calls Navi-Broadcast uses.
 
 use crate::app::AppState;
+use std::sync::Arc;
 use crate::downtify::DwnPlaylistInfo;
 use crate::library::Library;
 use crate::util::{norm_text, now_iso, val_id, val_str};
@@ -629,8 +630,23 @@ struct FolderState {
 /// After Downtify's Subsonic call creates or updates a real iBroadcast
 /// playlist, file it in its owner's folder. Errors are logged and never undo
 /// the playlist write.
-pub async fn after_playlist_saved(state: &AppState, playlist_id: i64, playlist_name: &str) {
-    let _ = sync_folders(state, false, Some((playlist_id, playlist_name.to_string()))).await;
+pub async fn after_playlist_saved(state: &Arc<AppState>, playlist_id: i64, playlist_name: &str) {
+    use crate::jobs::model::{PlaylistPairIntent, KIND_PLAYLIST_PAIR};
+    let jobs = state.coordinator.jobs();
+    let intent = PlaylistPairIntent {
+        trigger: "subsonic".to_string(),
+        only_playlist_id: Some(playlist_id),
+        only_playlist_name: playlist_name.to_string(),
+        deleted_playlist_id: None,
+    };
+    let key = format!("{KIND_PLAYLIST_PAIR}:subsonic:{playlist_id}");
+    match jobs.enqueue_work(KIND_PLAYLIST_PAIR, &key, json!(intent), true) {
+        Ok(id) => {
+            state.sync.job_notify.notify_waiters();
+            crate::sync::run_work_jobs_to_completion(state, &[id]).await;
+        }
+        Err(err) => state.log(format!("Playlist folders: could not queue folder update: {err}")),
+    }
 }
 
 /// Preview where a What-if playlist write would be filed. Writes nothing.
@@ -669,7 +685,26 @@ pub async fn preview_playlist_folder(state: &AppState, playlist_name: &str, play
 
 /// iBroadcast removes a deleted playlist from the library, but a folder can
 /// keep its old child ID. Remove that stale ID from every folder.
-pub async fn cleanup_deleted_playlist(state: &AppState, playlist_id: i64) {
+pub async fn cleanup_deleted_playlist(state: &Arc<AppState>, playlist_id: i64) {
+    use crate::jobs::model::{PlaylistPairIntent, KIND_PLAYLIST_PAIR};
+    let jobs = state.coordinator.jobs();
+    let intent = PlaylistPairIntent {
+        trigger: "subsonic_delete".to_string(),
+        only_playlist_id: None,
+        only_playlist_name: String::new(),
+        deleted_playlist_id: Some(playlist_id),
+    };
+    let key = format!("{KIND_PLAYLIST_PAIR}:subsonic_delete:{playlist_id}");
+    match jobs.enqueue_work(KIND_PLAYLIST_PAIR, &key, json!(intent), true) {
+        Ok(id) => {
+            state.sync.job_notify.notify_waiters();
+            crate::sync::run_work_jobs_to_completion(state, &[id]).await;
+        }
+        Err(err) => state.log(format!("Playlist folders: could not queue deleted-playlist cleanup: {err}")),
+    }
+}
+
+pub(crate) async fn cleanup_deleted_playlist_inner(state: &AppState, playlist_id: i64) {
     let _sync = crate::playlists::SYNC_LOCK.lock().await;
     let _guard = FOLDER_LOCK.lock().await;
     if crate::sync::dry_run_enabled(state) {

@@ -8,9 +8,8 @@ use crate::library::Library;
 use crate::settings;
 use crate::store::Store;
 use crate::sync::{
-    download_side_sync_loop, dry_run_enabled, prepare_download, run_download_confirmer,
-    run_download_side_pass, DownloadSideShared, InflightReservation, PlanItem, PrepareOutcome,
-    PreparedDownload,
+    dry_run_enabled, execute_work_job, prepare_download, run_download_confirmer,
+    DownloadConfirmShared, InflightReservation, PlanItem, PrepareOutcome, PreparedDownload,
 };
 use crate::util::{val_f64, val_str};
 use anyhow::{anyhow, Result};
@@ -126,9 +125,22 @@ pub(crate) fn start(state: &Arc<AppState>) -> Result<()> {
             .sync
             .log(format!("Recovered {recovered_uploads} interrupted upload job(s) after restart"));
     }
+    let recovered_work = state
+        .coordinator
+        .jobs()
+        .recover_running_work_jobs("Recovered after restart")?;
+    if recovered_work > 0 {
+        state
+            .sync
+            .log(format!("Recovered {recovered_work} interrupted sync job(s) after restart"));
+    }
     let watch_state = state.clone();
     tokio::spawn(async move {
         crate::sync::upload_watch_loop(watch_state).await;
+    });
+    let work_state = state.clone();
+    tokio::spawn(async move {
+        work_job_dispatcher(work_state).await;
     });
     let state = state.clone();
     tokio::spawn(async move {
@@ -142,6 +154,44 @@ pub(crate) fn start(state: &Arc<AppState>) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Run queued edit, replacement, folder and playlist jobs with the configured
+/// number of sync workers. Resource keys in the job store stop two jobs from
+/// writing the same track or playlist at once.
+async fn work_job_dispatcher(state: Arc<AppState>) {
+    loop {
+        if state.sync.stop_requested() || crate::sync::dry_run_enabled(&state) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let workers = settings::sync_workers(&state).clamp(1, 8);
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            match state.coordinator.jobs().claim_next_work_job() {
+                Ok(Some(job)) => {
+                    handles.push(tokio::spawn(execute_work_job(state.clone(), job)));
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    state.sync.log(format!("Could not claim a sync job: {err:#}"));
+                    break;
+                }
+            }
+        }
+        if handles.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(25),
+                state.sync.job_notify.notified(),
+            )
+            .await;
+        } else {
+            for handle in handles {
+                let _ = handle.await;
+            }
+            state.sync.job_notify.notify_waiters();
+        }
+    }
 }
 
 /// Reconcile jobs left `running` by a crash against files and the sync map.
@@ -358,7 +408,6 @@ async fn run_download_batch(state: &Arc<AppState>) -> Result<DownloadBatchOutcom
     let batch_done = Arc::new(AtomicBool::new(false));
     let work_notify = Arc::new(Notify::new());
     let busy_workers = Arc::new(AtomicUsize::new(0));
-    let confirm_lock = Arc::new(tokio::sync::Mutex::new(()));
     let known_dwn: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
         dwn_snapshot
             .tracks
@@ -394,22 +443,24 @@ async fn run_download_batch(state: &Arc<AppState>) -> Result<DownloadBatchOutcom
         }
     }
 
-    let side_shared = Arc::new(DownloadSideShared {
-        confirm_lock: confirm_lock.clone(),
+    let confirm_shared = Arc::new(DownloadConfirmShared {
         dwn_shared: dwn_shared.clone(),
         known_dwn: known_dwn.clone(),
         known_dwn_files: known_dwn_files.clone(),
         in_flight: in_flight.clone(),
         downloading_ids: active_tracks.clone(),
         pending_confirms: pending_confirms.clone(),
-        stop: AtomicBool::new(false),
-        wake: Notify::new(),
     });
-    let side_handle = tokio::spawn(download_side_sync_loop(state.clone(), side_shared.clone()));
+    state.sync.downloads_active.store(true, Ordering::SeqCst);
+    state.sync.background_wake.notify_waiters();
+    let background_handle = tokio::spawn(crate::sync::background_sync_loop(
+        state.clone(),
+        active_tracks.clone(),
+    ));
     let (confirm_tx, confirm_rx) = mpsc::unbounded_channel::<PreparedDownload>();
     let confirm_handle = tokio::spawn(run_download_confirmer(
         state.clone(),
-        side_shared.clone(),
+        confirm_shared.clone(),
         confirm_rx,
         initial_waiting,
         stop_workers.clone(),
@@ -880,15 +931,14 @@ async fn run_download_batch(state: &Arc<AppState>) -> Result<DownloadBatchOutcom
             }
         }
     }
-    side_shared.stop.store(true, Ordering::SeqCst);
-    side_shared.wake.notify_one();
-    state.sync.set_background_stop(true);
-    if let Err(err) = side_handle.await {
+    state.sync.downloads_active.store(false, Ordering::SeqCst);
+    state.sync.background_wake.notify_waiters();
+    state.sync.job_notify.notify_waiters();
+    if let Err(err) = background_handle.await {
         state
             .sync
             .log(format!("Background sync during downloads stopped: {err}"));
     }
-    state.sync.set_background_stop(false);
     if let Err(err) = confirm_handle.await {
         if fatal_err.is_none() {
             fatal_err = Some(anyhow!("download confirmer stopped: {err}"));
@@ -914,10 +964,9 @@ async fn run_download_batch(state: &Arc<AppState>) -> Result<DownloadBatchOutcom
     if settings::side_sync_interval_seconds(state) > 0
         && fatal_err.is_none()
         && !state.sync.stop_requested()
-        && !dry_run_enabled(state)
+        && !crate::sync::dry_run_enabled(state)
     {
-        side_shared.stop.store(false, Ordering::SeqCst);
-        if let Err(err) = run_download_side_pass(state, &side_shared).await {
+        if let Err(err) = crate::sync::run_background_sync_pass_with_tracks(state, Some(&active_tracks), true).await {
             state
                 .sync
                 .log(format!("Background sync at the end of downloads failed: {err:#}"));
