@@ -2,8 +2,9 @@
 //! called from `Store::open`, so an existing `navi.db` upgrades without data loss.
 
 use crate::jobs::model::{
-    DownloadIntent, DownloadJob, Job, JobState, UploadCleanupIntent, UploadIntent, KIND_DOWNLOAD,
-    KIND_UPLOAD, KIND_UPLOAD_CLEANUP,
+    DownloadIntent, DownloadJob, Job, JobState, ReplaceAudioIntent, UploadCleanupIntent,
+    UploadIntent, KIND_DOWNLOAD, KIND_FOLDERS, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH,
+    KIND_REPLACE_AUDIO, KIND_UPLOAD, KIND_UPLOAD_CLEANUP,
 };
 use crate::store::Store;
 use crate::util::{now_iso, now_unix};
@@ -12,6 +13,21 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+
+fn work_resource_key(kind: &str, track_id: &str) -> Option<String> {
+    match kind {
+        KIND_PULL | KIND_PUSH => {
+            if track_id.is_empty() {
+                None
+            } else {
+                Some(format!("track:{track_id}"))
+            }
+        }
+        KIND_REPLACE_AUDIO => Some("replace_audio".to_string()),
+        KIND_FOLDERS | KIND_PLAYLIST_PAIR => Some("sync_locks".to_string()),
+        _ => None,
+    }
+}
 
 const JOB_COLUMNS: &str = "id, kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at";
 
@@ -86,6 +102,80 @@ pub(crate) fn ensure_schema(conn: &mut Connection) -> Result<()> {
     }
     create_jobs_indices(conn)?;
     migrate_legacy_upload_settings(conn)?;
+    migrate_legacy_pending_replacements(conn)?;
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct LegacyPendingReplacement {
+    #[serde(default)]
+    new_id: i64,
+    #[serde(default)]
+    relpath: String,
+}
+
+/// Move the old `pending_replacements` setting into finish-only audio
+/// replacement jobs. The setting is removed after a successful parse so the
+/// migration runs once.
+fn migrate_legacy_pending_replacements(conn: &mut Connection) -> Result<()> {
+    let Some(raw) = setting_value(conn, "pending_replacements") else {
+        return Ok(());
+    };
+    let Some(pending) = serde_json::from_str::<std::collections::HashMap<String, LegacyPendingReplacement>>(&raw).ok() else {
+        return Ok(());
+    };
+    let tx = conn.transaction()?;
+    let now = now_iso();
+    for (old_key, entry) in pending {
+        let old_key = old_key.trim().to_string();
+        let relpath = entry.relpath.trim().to_string();
+        if old_key.is_empty() || entry.new_id <= 0 || relpath.is_empty() {
+            continue;
+        }
+        let Ok(old_id) = old_key.parse::<i64>() else { continue };
+        let dedupe_key = format!("{KIND_REPLACE_AUDIO}:{old_key}");
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, payload FROM jobs WHERE dedupe_key = ?1 AND state NOT IN ('done', 'cancelled') LIMIT 1",
+                params![dedupe_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let intent = ReplaceAudioIntent {
+            track_id: old_key,
+            old_id,
+            relpath,
+            new_id: entry.new_id,
+            stage: "finish".to_string(),
+        };
+        let payload = serde_json::to_string(&intent)?;
+        if let Some((id, _)) = existing {
+            tx.execute(
+                "UPDATE jobs SET state = 'queued', payload = ?2, attempts = 0, not_before = 0, last_error = ?3, dirty = 0, updated_at = ?4
+                 WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
+                params![
+                    id,
+                    payload,
+                    "Migrated pending audio replacement; finishing without uploading again",
+                    now,
+                ],
+            )?;
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+             VALUES(?1, ?2, 'queued', ?3, 0, 0, ?4, 0, ?5, ?5)",
+            params![
+                KIND_REPLACE_AUDIO,
+                dedupe_key,
+                payload,
+                "Migrated pending audio replacement; finishing without uploading again",
+                now,
+            ],
+        )?;
+    }
+    tx.execute("DELETE FROM settings WHERE key = 'pending_replacements'", [])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -382,8 +472,8 @@ impl JobStore {
                 JobState::Running | JobState::WaitingExternal => {
                     if old_payload != new_payload {
                         tx.execute(
-                            "UPDATE jobs SET dirty = 1, updated_at = ?2 WHERE id = ?1",
-                            params![id, now],
+                            "UPDATE jobs SET payload = ?2, dirty = 1, updated_at = ?3 WHERE id = ?1",
+                            params![id, new_payload, now],
                         )?;
                     }
                 }
@@ -698,6 +788,295 @@ impl JobStore {
             .ok()
             .flatten()
             .map(DownloadJob::from_job)
+    }
+
+    /// Add or reuse an edit, folder or playlist job. With `reset_retry`, an
+    /// earlier failed job becomes queued again for a new full sync; without it
+    /// a retry wait is kept so background passes do not repeat a failed edit.
+    pub fn enqueue_work(&self, kind: &str, dedupe_key: &str, payload: Value, reset_retry: bool) -> Result<i64> {
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let new_payload = serde_json::to_string(&payload)?;
+        let existing: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT id, state, payload FROM jobs
+                 WHERE kind = ?1 AND dedupe_key = ?2 AND state NOT IN ('done', 'cancelled')
+                 LIMIT 1",
+                params![kind, dedupe_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let now = now_iso();
+        let id = if let Some((id, state, old_payload)) = existing {
+            match JobState::parse(&state) {
+                JobState::Queued => {
+                    tx.execute(
+                        "UPDATE jobs SET payload = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, new_payload, now],
+                    )?;
+                }
+                JobState::RetryWait | JobState::NeedsAttention if reset_retry => {
+                    tx.execute(
+                        "UPDATE jobs SET state = 'queued', payload = ?2, attempts = 0, not_before = 0, last_error = '', dirty = 0, updated_at = ?3 WHERE id = ?1",
+                        params![id, new_payload, now],
+                    )?;
+                }
+                JobState::RetryWait | JobState::NeedsAttention => {
+                    tx.execute(
+                        "UPDATE jobs SET payload = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, new_payload, now],
+                    )?;
+                }
+                JobState::Running | JobState::WaitingExternal => {
+                    if old_payload != new_payload {
+                        tx.execute(
+                            "UPDATE jobs SET payload = ?2, dirty = 1, updated_at = ?3 WHERE id = ?1",
+                            params![id, new_payload, now],
+                        )?;
+                    }
+                }
+                JobState::Done | JobState::Cancelled => {}
+            }
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO jobs(kind, dedupe_key, state, payload, attempts, not_before, last_error, dirty, created_at, updated_at)
+                 VALUES(?1, ?2, 'queued', ?3, 0, 0, '', 0, ?4, ?4)",
+                params![kind, dedupe_key, new_payload, now],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Claim the next runnable pull, push, replacement, folder or playlist job.
+    /// Jobs with the same resource key never run together, and a push waits
+    /// while the same track still has an open pull job.
+    pub fn claim_next_work_job(&self) -> Result<Option<Job>> {
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let now_secs = now_unix();
+        let all: Vec<Job> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM jobs
+                 WHERE kind IN (?1, ?2, ?3, ?4, ?5) OR state IN ('running', 'waiting_external')
+                 ORDER BY CASE kind WHEN ?1 THEN 0 WHEN ?2 THEN 1 WHEN ?3 THEN 2 WHEN ?4 THEN 3 ELSE 4 END, id"
+            ))?;
+            let rows = stmt.query_map(
+                params![KIND_PULL, KIND_PUSH, KIND_REPLACE_AUDIO, KIND_FOLDERS, KIND_PLAYLIST_PAIR],
+                job_from_row,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut running_resources: HashSet<String> = HashSet::new();
+        let mut open_pull_tracks: HashSet<String> = HashSet::new();
+        for job in &all {
+            let track_id = job
+                .payload
+                .get("track_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if job.state == JobState::Running || job.state == JobState::WaitingExternal {
+                if job.kind == KIND_DOWNLOAD {
+                    if !track_id.is_empty() {
+                        running_resources.insert(format!("track:{track_id}"));
+                    }
+                } else if let Some(resource) = work_resource_key(&job.kind, &track_id) {
+                    running_resources.insert(resource);
+                }
+            }
+            if job.kind == KIND_PULL
+                && !matches!(job.state, JobState::Done | JobState::Cancelled)
+                && !track_id.is_empty()
+            {
+                open_pull_tracks.insert(track_id);
+            }
+        }
+        let mut chosen: Option<Job> = None;
+        for job in all {
+            let runnable = match job.state {
+                JobState::Queued => true,
+                JobState::RetryWait => job.not_before <= now_secs,
+                _ => false,
+            };
+            if !runnable
+                || !matches!(
+                    job.kind.as_str(),
+                    KIND_PULL | KIND_PUSH | KIND_REPLACE_AUDIO | KIND_FOLDERS | KIND_PLAYLIST_PAIR
+                )
+            {
+                continue;
+            }
+            let track_id = job
+                .payload
+                .get("track_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if job.kind == KIND_PUSH && open_pull_tracks.contains(&track_id) {
+                continue;
+            }
+            let Some(resource) = work_resource_key(&job.kind, &track_id) else { continue };
+            if running_resources.contains(&resource) {
+                continue;
+            }
+            chosen = Some(job);
+            break;
+        }
+        let Some(mut job) = chosen else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let now = now_iso();
+        let changed = tx.execute(
+            "UPDATE jobs SET state = 'running', attempts = attempts + 1, updated_at = ?2
+             WHERE id = ?1 AND state IN ('queued', 'retry_wait')",
+            params![job.id, now],
+        )?;
+        if changed != 1 {
+            bail!("job {} was claimed by another worker", job.id);
+        }
+        tx.commit()?;
+        job.state = JobState::Running;
+        job.attempts += 1;
+        job.updated_at = now;
+        Ok(Some(job))
+    }
+
+    /// Finish one running work job. If another trigger changed its payload
+    /// while it ran, keep the newer payload and queue it once more.
+    pub fn complete_work_job(&self, id: i64, message: &str) -> Result<bool> {
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let dirty: Option<i64> = tx
+            .query_row("SELECT dirty FROM jobs WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        let rerun = dirty.unwrap_or(0) != 0;
+        let now = now_iso();
+        if rerun {
+            tx.execute(
+                "UPDATE jobs SET state = 'queued', attempts = 0, not_before = 0, last_error = ?2, dirty = 0, updated_at = ?3
+                 WHERE id = ?1 AND state = 'running'",
+                params![id, message, now],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE jobs SET state = 'done', last_error = ?2, dirty = 0, updated_at = ?3
+                 WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
+                params![id, message, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rerun)
+    }
+
+    pub fn update_running_job_payload(&self, id: i64, payload: &Value) -> Result<()> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET payload = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
+            params![id, serde_json::to_string(payload)?, now_iso()],
+        )?;
+        if changed != 1 {
+            bail!("running job {id} was not found for payload update");
+        }
+        Ok(())
+    }
+
+    pub fn mark_work_retry(&self, id: i64, payload: &Value, message: &str) -> Result<JobState> {
+        let attempts: i64 = self
+            .store
+            .db()
+            .query_row("SELECT attempts FROM jobs WHERE id = ?1", params![id], |r| r.get(0))?;
+        if attempts > 3 {
+            self.mark_needs_attention(id, message)?;
+            return Ok(JobState::NeedsAttention);
+        }
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'retry_wait', payload = ?2, not_before = ?3, last_error = ?4, dirty = 0, updated_at = ?5
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled')",
+            params![
+                id,
+                serde_json::to_string(payload)?,
+                now_unix() + 60,
+                message,
+                now_iso(),
+            ],
+        )?;
+        if changed != 1 {
+            bail!("job {id} is already finished or cancelled");
+        }
+        Ok(JobState::RetryWait)
+    }
+
+    pub fn requeue_work_job(&self, id: i64, message: &str) -> Result<()> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+             last_error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
+            params![id, message, now_iso()],
+        )?;
+        if changed != 1 {
+            bail!("running job {id} was not found for requeue");
+        }
+        Ok(())
+    }
+
+    pub fn open_work_jobs(&self) -> Result<Vec<Job>> {
+        let db = self.store.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE kind IN (?1, ?2, ?3, ?4, ?5)
+               AND state IN ('queued', 'running', 'waiting_external', 'retry_wait', 'needs_attention')
+             ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(
+            params![KIND_PULL, KIND_PUSH, KIND_REPLACE_AUDIO, KIND_FOLDERS, KIND_PLAYLIST_PAIR],
+            job_from_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn recover_running_work_jobs(&self, message: &str) -> Result<usize> {
+        let changed = self.store.db().execute(
+            "UPDATE jobs SET state = 'queued', last_error = ?1, updated_at = ?2
+             WHERE kind IN (?3, ?4, ?5, ?6, ?7) AND state = 'running'",
+            params![
+                message,
+                now_iso(),
+                KIND_PULL,
+                KIND_PUSH,
+                KIND_REPLACE_AUDIO,
+                KIND_FOLDERS,
+                KIND_PLAYLIST_PAIR
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    /// Most recent edit, replacement, folder and playlist jobs.
+    pub fn recent_work(&self, limit: usize) -> Vec<Job> {
+        let db = self.store.db();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs
+             WHERE kind IN (?1, ?2, ?3, ?4, ?5)
+             ORDER BY id DESC LIMIT ?6"
+        )) {
+            if let Ok(rows) = stmt.query_map(
+                params![
+                    KIND_PULL,
+                    KIND_PUSH,
+                    KIND_REPLACE_AUDIO,
+                    KIND_FOLDERS,
+                    KIND_PLAYLIST_PAIR,
+                    limit as i64
+                ],
+                job_from_row,
+            ) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
     }
 
     pub fn recent(&self, limit: usize) -> Vec<DownloadJob> {

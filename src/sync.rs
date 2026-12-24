@@ -1,6 +1,10 @@
 use crate::app::AppState;
 use crate::downtify::{DwnSnapshot, DwnTrack};
-use crate::jobs::model::{JobState, UploadCleanupIntent, UploadIntent};
+use crate::jobs::model::{
+    FoldersIntent, Job, JobState, PlaylistPairIntent, ReplaceAudioIntent, SyncIntent,
+    UploadCleanupIntent, UploadIntent, KIND_FOLDERS, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH,
+    KIND_REPLACE_AUDIO,
+};
 use crate::library::Library;
 use crate::settings;
 use crate::setup::{LinkReport, RecheckReport};
@@ -63,8 +67,10 @@ pub struct SyncManager {
     status: Mutex<SyncStatus>,
     logs: Mutex<VecDeque<String>>,
     pub(crate) notify: Notify,
+    /// Wakes the work-job dispatcher when jobs are queued or completed.
+    pub(crate) job_notify: Notify,
     /// Wakes the background pass during downloads when a sync is queued.
-    pub(crate) side_notify: Notify,
+    pub(crate) background_wake: Notify,
     /// Wakes the schedulers when sync settings are saved in the web UI.
     pub(crate) settings_notify: Notify,
     /// Wakes upload confirmation waits when a stop is requested.
@@ -72,9 +78,9 @@ pub struct SyncManager {
     pub(crate) pending: AtomicBool,
     running_flag: AtomicBool,
     stop_requested: AtomicBool,
-    /// Stops a background upload wait when the download workers have finished;
-    /// the upload stays pending for the next sync.
-    background_stop: AtomicBool,
+    /// True while the download coordinator batch is running. The background
+    /// pass and work-job dispatcher use this instead of an independent loop.
+    pub(crate) downloads_active: AtomicBool,
     last_finish_unix: Mutex<Option<i64>>,
 }
 
@@ -84,13 +90,14 @@ impl SyncManager {
             status: Mutex::new(SyncStatus { phase: "idle".to_string(), ..Default::default() }),
             logs: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
-            side_notify: Notify::new(),
+            job_notify: Notify::new(),
+            background_wake: Notify::new(),
             settings_notify: Notify::new(),
             stop_notify: Notify::new(),
             pending: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
-            background_stop: AtomicBool::new(false),
+            downloads_active: AtomicBool::new(false),
             last_finish_unix: Mutex::new(None),
         }
     }
@@ -126,17 +133,6 @@ impl SyncManager {
 
     pub fn clear_stop(&self) {
         self.stop_requested.store(false, Ordering::SeqCst);
-    }
-
-    pub fn background_stop(&self) -> bool {
-        self.background_stop.load(Ordering::SeqCst)
-    }
-
-    pub fn set_background_stop(&self, stop: bool) {
-        let was = self.background_stop.swap(stop, Ordering::SeqCst);
-        if stop && !was {
-            self.stop_notify.notify_waiters();
-        }
     }
 
     pub fn log(&self, message: impl AsRef<str>) {
@@ -245,9 +241,10 @@ pub fn trigger_sync(state: &Arc<AppState>) -> bool {
         .update(|s| s.queued = s.running || s.queued);
     state.sync.pending.store(true, Ordering::SeqCst);
     state.sync.notify.notify_one();
-    // Wake a background pass that is already running beside downloads. This
-    // does not store a permit, so a queued request cannot trigger a later pass.
-    state.sync.side_notify.notify_waiters();
+    // Wake the work-job dispatcher and a background pass beside downloads.
+    // This does not store a permit, so a queued request cannot trigger a later pass.
+    state.sync.job_notify.notify_waiters();
+    state.sync.background_wake.notify_waiters();
     true
 }
 
@@ -347,7 +344,6 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
         return false;
     }
     state.sync.clear_stop();
-    state.sync.set_background_stop(false);
     let dry = dry_run_enabled(state);
     state.sync.update(|s| {
         s.running = true;
@@ -432,7 +428,6 @@ pub async fn run_sync(state: &Arc<AppState>, trigger: &str) -> bool {
     }
     state.sync.update(|s| s.active_downloads = 0);
     state.sync.clear_stop();
-    state.sync.set_background_stop(false);
     state.sync.running_flag.store(false, Ordering::SeqCst);
     // Leave a queued request for the scheduler to pick up; consuming it here
     // would make the scheduler see no manual run and drop the queued sync.
@@ -695,7 +690,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
         state.sync.log("Sync stopped by user before planning changes");
         return Ok(("stopped".to_string(), None));
     }
-    let resumed_audio = if dry { 0 } else { resume_pending_replacements(state).await };
+    let resumed_audio = if dry { 0 } else { run_pending_replacement_jobs(state).await };
     let remote_custom = if !dry && two_way_enabled(state) {
         state.sync.update(|s| s.phase = "checking custom metadata".to_string());
         fetch_remote_custom_meta(state, &lib, false).await
@@ -741,7 +736,7 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     let mut update_last_error: Option<String> = None;
     if update_plan.enabled && !update_plan.items.is_empty() {
         state.sync.update(|s| s.phase = "sending changes to iBroadcast".to_string());
-        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &HashSet::new()).await;
+        let outcome = apply_update_plan_jobs(state, &update_plan, &remote_custom, &HashSet::new(), true).await;
         if outcome.stopped_for_dry {
             stopped_for_dry = true;
         }
@@ -784,10 +779,11 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     // folder per Downtify user. If What-if is on, this only previews.
     if !stopped_for_dry && !stopped_by_user {
         let folder_dry = dry_run_enabled(state);
-        let _ = crate::folders::sync_folders(state, folder_dry, None).await;
         if folder_dry {
             stopped_for_dry = true;
             state.sync.update(|s| s.dry_run = true);
+        } else if let Some(id) = enqueue_folders_job(state, true).await {
+            run_work_jobs_to_completion(state, &[id]).await;
         }
         if state.sync.stop_requested() {
             stopped_by_user = true;
@@ -800,13 +796,12 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     // songs move; unmapped ones stay until a mapping exists.
     if !stopped_for_dry && !stopped_by_user {
         state.sync.update(|s| s.phase = "syncing playlists".to_string());
-        let playlist_report = crate::playlists::sync_playlists(state, "sync").await;
-        if !playlist_report.errors.is_empty() {
-            state.sync.log(format!(
-                "Playlist sync: {} error(s); first: {}",
-                playlist_report.errors.len(),
-                playlist_report.errors[0]
-            ));
+        if let Some(id) = enqueue_playlist_pair_job(state, "sync", true).await {
+            run_work_jobs_to_completion(state, &[id]).await;
+        }
+        let playlist_status = crate::playlists::status_json(state);
+        if let Some(err) = playlist_status["last_error"].as_str().filter(|s| !s.is_empty()) {
+            state.sync.log(format!("Playlist sync: {err}"));
         }
         if dry_run_enabled(state) {
             stopped_for_dry = true;
@@ -928,11 +923,10 @@ async fn run_sync_inner(state: &Arc<AppState>, dry: bool) -> Result<(String, Opt
     Ok((label.to_string(), last_error))
 }
 
-/// Shared state for the background sync pass that runs beside download
-/// workers. The confirm lock keeps Downtify snapshot edits in one order, and
-/// the app's `sync_map_lock` keeps map read-modify-write steps in one order.
-pub(crate) struct DownloadSideShared {
-    pub(crate) confirm_lock: Arc<tokio::sync::Mutex<()>>,
+/// Shared read-mostly state for one download confirmation batch. It holds no
+/// confirmation lock: the watcher serializes polls and `sync_map_lock`
+/// serializes map changes, so background jobs never block a confirmation.
+pub(crate) struct DownloadConfirmShared {
     pub(crate) dwn_shared: Arc<tokio::sync::Mutex<DwnSnapshot>>,
     pub(crate) known_dwn: Arc<std::sync::RwLock<HashSet<String>>>,
     pub(crate) known_dwn_files: Arc<std::sync::RwLock<HashSet<String>>>,
@@ -941,8 +935,6 @@ pub(crate) struct DownloadSideShared {
     // confirmation, or finished in this batch. Queued jobs are not locked.
     pub(crate) downloading_ids: Arc<RwLock<HashSet<String>>>,
     pub(crate) pending_confirms: Arc<AtomicUsize>,
-    pub(crate) stop: AtomicBool,
-    pub(crate) wake: tokio::sync::Notify,
 }
 
 /// Keeps a download's target paths reserved while its file is on disk but its
@@ -1010,11 +1002,19 @@ mod inflight_tests {
     }
 }
 
-pub(crate) async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<DownloadSideShared>) {
+/// Timed background pass that runs only while the download batch is active.
+/// It exits when downloads finish, pause, or What-if mode turns on.
+pub(crate) async fn background_sync_loop(
+    state: Arc<AppState>,
+    batch_tracks: Arc<RwLock<HashSet<String>>>,
+) {
     let mut first = true;
     let mut last_pass = tokio::time::Instant::now();
     loop {
-        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
+        if !state.sync.downloads_active.load(Ordering::SeqCst)
+            || state.sync.stop_requested()
+            || dry_run_enabled(&state)
+        {
             break;
         }
         // Read the interval each pass so a Settings change applies at once.
@@ -1025,7 +1025,8 @@ pub(crate) async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<Do
             first = true;
             tokio::select! {
                 _ = state.sync.settings_notify.notified() => {}
-                _ = shared.wake.notified() => break,
+                _ = state.sync.background_wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             continue;
         }
@@ -1042,16 +1043,18 @@ pub(crate) async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<Do
             if !due_in.is_zero() {
                 tokio::select! {
                     _ = tokio::time::sleep(due_in) => {}
-                    _ = state.sync.side_notify.notified() => {}
+                    _ = state.sync.background_wake.notified() => {}
                     _ = state.sync.settings_notify.notified() => { continue; }
-                    _ = shared.wake.notified() => break,
                 }
             }
         }
-        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(&state) {
+        if !state.sync.downloads_active.load(Ordering::SeqCst)
+            || state.sync.stop_requested()
+            || dry_run_enabled(&state)
+        {
             break;
         }
-        if let Err(err) = run_download_side_pass(&state, &shared).await {
+        if let Err(err) = run_background_sync_pass_with_tracks(&state, Some(&batch_tracks), false).await {
             state.sync.log(format!("Background sync during downloads failed: {err:#}"));
         }
         last_pass = tokio::time::Instant::now();
@@ -1059,76 +1062,45 @@ pub(crate) async fn download_side_sync_loop(state: Arc<AppState>, shared: Arc<Do
 }
 
 /// One background pass while downloads are active. New Downtify files are
-/// linked and uploaded, local and iBroadcast edits are applied, and playlist
-/// folders are refreshed when something changed. Tracks in the active download
-/// queue are skipped by the update plan so download workers own their rows.
-pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &DownloadSideShared) -> Result<()> {
+/// linked and uploaded, local and iBroadcast edits are queued as jobs, and
+/// folders and playlist pairs follow through their own jobs. Tracks held by
+/// active download jobs are skipped by the update plan.
+pub(crate) async fn run_background_sync_pass_with_tracks(
+    state: &Arc<AppState>,
+    batch_tracks: Option<&Arc<RwLock<HashSet<String>>>>,
+    final_pass: bool,
+) -> Result<()> {
     if !state.ib.connected() || state.sync.stop_requested() || dry_run_enabled(state) {
         return Ok(());
     }
     let mut changed = false;
-    // 1. Refresh the shared Downtify snapshot and apply/link it while holding
-    // the confirm lock, so no confirmation can move the snapshot between the
-    // read and the map update.
-    let snap = {
-        let _confirm = shared.confirm_lock.lock().await;
-        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
-            return Ok(());
+    // 1. Poll Downtify and apply/link its snapshot under the map lock. The
+    // confirmation path keeps its own snapshot and uses the same map lock.
+    let snap = match state.watch_downtify.poll().await {
+        Ok(latest) => latest,
+        Err(err) => {
+            state.sync.log(format!("Background Downtify check during downloads failed: {err}"));
+            (*state.watch_downtify.current().snapshot).clone()
         }
-        let snap = {
-            let mut snap = shared.dwn_shared.lock().await;
-            match state.watch_downtify.poll().await {
-                Ok(latest) => {
-                    let before = snap.tracks.len();
-                    *snap = latest;
-                    if let Ok(mut ids) = shared.known_dwn.write() {
-                        ids.clear();
-                        ids.extend(snap.tracks.iter().map(|t| t.id.clone()).filter(|id| !id.is_empty()));
-                    }
-                    if let Ok(mut files) = shared.known_dwn_files.write() {
-                        files.clear();
-                        files.extend(
-                            snap.tracks
-                                .iter()
-                                .map(|t| crate::downtify::normalize_rel(&t.file))
-                                .filter(|file| !file.is_empty()),
-                        );
-                    }
-                    if snap.tracks.len() != before {
-                        state.trace.record(
-                            "run",
-                            format!("Background sync during downloads: Downtify lists {} track(s)", snap.tracks.len()),
-                            None,
-                            json!({ "tracks": snap.tracks.len(), "cursor": snap.cursor }),
-                        );
-                    }
-                }
-                Err(err) => {
-                    state.sync.log(format!("Background Downtify check during downloads failed: {err}"));
-                }
-            }
-            snap.clone()
-        };
-        if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
-            return Ok(());
-        }
-        {
-            let _map = state.sync_map_lock.lock().await;
-            let applied = apply_downtify_map(state, &snap);
-            let lib = state.library.snapshot();
-            let link = link_pass(state, &lib, &snap, true, false).await;
-            if applied.moved > 0 {
-                state.sync.log(format!("Background sync followed {} moved or renamed Downtify file(s)", applied.moved));
-                changed = true;
-            }
-            if link.new_links > 0 {
-                state.sync.log(format!("Linked {} new Downtify track(s) while downloads continue", link.new_links));
-                changed = true;
-            }
-        }
-        snap
     };
-    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        return Ok(());
+    }
+    {
+        let _map = state.sync_map_lock.lock().await;
+        let applied = apply_downtify_map(state, &snap);
+        let lib = state.library.snapshot();
+        let link = link_pass(state, &lib, &snap, true, false).await;
+        if applied.moved > 0 {
+            state.sync.log(format!("Background sync followed {} moved or renamed Downtify file(s)", applied.moved));
+            changed = true;
+        }
+        if link.new_links > 0 {
+            state.sync.log(format!("Linked {} new Downtify track(s) while downloads continue", link.new_links));
+            changed = true;
+        }
+    }
+    if state.sync.stop_requested() || dry_run_enabled(state) {
         return Ok(());
     }
 
@@ -1162,23 +1134,24 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
             ));
         }
     }
-    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+    if state.sync.stop_requested() || dry_run_enabled(state) {
         return Ok(());
     }
 
-    // 3. Apply local edits and iBroadcast edits, keeping active download rows
-    // out of the plan. This uses the sync worker pool for pulls and pushes.
+    // 3. Queue local and iBroadcast edits as jobs, keeping active download
+    // tracks out of the plan. Job workers update the status counters.
     let lib = state.library.snapshot();
     let remote_custom = if two_way_enabled(state) {
         fetch_remote_custom_meta(state, &lib, false).await
     } else {
         HashMap::new()
     };
-    let active_ids: HashSet<String> = shared
-        .downloading_ids
-        .read()
-        .map(|ids| ids.clone())
-        .unwrap_or_default();
+    let mut active_ids: HashSet<String> = state.coordinator.jobs().active_track_ids().unwrap_or_default();
+    if let Some(tracks) = batch_tracks {
+        if let Ok(set) = tracks.read() {
+            active_ids.extend(set.iter().cloned());
+        }
+    }
     let update_plan = compute_update_plan_custom(
         state,
         &lib,
@@ -1191,18 +1164,10 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
     .await;
     if update_plan.enabled
         && !update_plan.items.is_empty()
-        && !shared.stop.load(Ordering::SeqCst)
         && !state.sync.stop_requested()
         && !dry_run_enabled(state)
     {
-        let outcome = apply_update_plan(state, &update_plan, &remote_custom, &active_ids).await;
-        state.sync.update(|s| {
-            s.metadata_updated += outcome.counts.metadata;
-            s.audio_replaced += outcome.counts.audio;
-            s.artwork_updated += outcome.counts.artwork;
-            s.local_updated += outcome.counts.local_files;
-            s.update_failed += outcome.counts.failed;
-        });
+        let outcome = apply_update_plan_jobs(state, &update_plan, &remote_custom, &active_ids, false).await;
         if outcome.counts.metadata
             + outcome.counts.artwork
             + outcome.counts.audio
@@ -1216,7 +1181,7 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
             state.sync.log(format!("Background sync during downloads: {err}"));
         }
     }
-    if shared.stop.load(Ordering::SeqCst) || state.sync.stop_requested() || dry_run_enabled(state) {
+    if state.sync.stop_requested() || dry_run_enabled(state) {
         return Ok(());
     }
 
@@ -1233,7 +1198,7 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
                 log_upload_summary(state, &upload_plan);
             }
             let phase_before = state.sync.status().phase;
-            let report = run_upload_phase_inner(state, &snap, false, false, None, false, true).await;
+            let report = run_upload_phase_inner(state, &snap, false, false, None, false, !final_pass).await;
             state.sync.update(|s| {
                 if s.phase.starts_with("waiting for iBroadcast") {
                     s.phase = phase_before;
@@ -1267,18 +1232,20 @@ pub(crate) async fn run_download_side_pass(state: &Arc<AppState>, shared: &Downl
             }
         }
     }
-    // 5. Playlist folders and playlists follow new links and uploads.
-    if changed && !shared.stop.load(Ordering::SeqCst) && !state.sync.stop_requested() && !dry_run_enabled(state) {
-        let _ = crate::folders::sync_folders(state, false, None).await;
-        if !shared.stop.load(Ordering::SeqCst) && !state.sync.stop_requested() && !dry_run_enabled(state) {
-            let report = crate::playlists::sync_playlists(state, "background").await;
-            if !report.errors.is_empty() {
-                state.sync.log(format!(
-                    "Background playlist sync: {} error(s); first: {}",
-                    report.errors.len(),
-                    report.errors[0]
-                ));
-            }
+    // 5. Playlist folders and playlist pairs follow new links and uploads
+    // through their durable jobs.
+    if changed && !state.sync.stop_requested() && !dry_run_enabled(state) {
+        let mut ids = Vec::new();
+        if let Some(id) = enqueue_folders_job(state, false).await {
+            ids.push(id);
+        }
+        if let Some(id) = enqueue_playlist_pair_job(state, "background", false).await {
+            ids.push(id);
+        }
+        run_work_jobs_to_completion(state, &ids).await;
+        let playlist_status = crate::playlists::status_json(state);
+        if let Some(err) = playlist_status["last_error"].as_str().filter(|s| !s.is_empty()) {
+            state.sync.log(format!("Background playlist sync: {err}"));
         }
     }
     Ok(())
@@ -1543,7 +1510,7 @@ async fn confirm_prepared(
 /// slow rescans do not hold worker slots or one global lock across sleeps.
 pub(crate) async fn run_download_confirmer(
     state: Arc<AppState>,
-    shared: Arc<DownloadSideShared>,
+    shared: Arc<DownloadConfirmShared>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<PreparedDownload>,
     initial_waiting: Vec<PreparedDownload>,
     stop_workers: Arc<AtomicBool>,
@@ -1665,7 +1632,6 @@ pub(crate) async fn run_download_confirmer(
         let mut confirmed: Vec<(PreparedDownload, String)> = Vec::new();
         let mut unconfirmed: Vec<WaitingDownload> = Vec::new();
         {
-            let _confirm = shared.confirm_lock.lock().await;
             if state.sync.stop_requested() || dry_run_enabled(&state) || stop_workers.load(Ordering::SeqCst) {
                 continue;
             }
@@ -7030,87 +6996,6 @@ fn playlists_with_track(lib: &Library, track_id: i64) -> Vec<(i64, Vec<i64>)> {
         .collect()
 }
 
-/// Finish earlier audio replacements that stopped halfway: keep using the uploaded
-/// track (never upload again), set tags and cover, trash the old track, move playlists.
-async fn resume_pending_replacements(state: &Arc<AppState>) -> usize {
-    let pending = load_pending(state);
-    if pending.is_empty() {
-        return 0;
-    }
-    let mut resumed = 0usize;
-    let mut dropped: Vec<String> = Vec::new();
-    let incomplete_downtify: HashSet<String> = crate::downtify::stored_snapshot(state)
-        .map(|s| {
-            s.tracks
-                .iter()
-                .filter(|t| crate::downtify::is_incomplete_path(&t.file))
-                .map(|t| t.id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let old_lib = state.library.snapshot();
-    for (old_key, p) in pending {
-        let old_ib_incomplete = old_lib.track(&old_key).map(ib_track_is_incomplete).unwrap_or(false);
-        let old_row_incomplete = state
-            .store
-            .get_sync_map(&old_key)
-            .map(|r| {
-                crate::downtify::is_incomplete_path(&r.relpath)
-                    || (!r.downtify_id.is_empty() && incomplete_downtify.contains(&r.downtify_id))
-            })
-            .unwrap_or(false);
-        if crate::downtify::is_incomplete_path(&p.relpath) || old_ib_incomplete || old_row_incomplete {
-            state.sync.log(format!(
-                "Dropping earlier audio replacement for {}: file is in an incomplete folder",
-                p.relpath
-            ));
-            dropped.push(old_key);
-            continue;
-        }
-        let Ok(old_id) = old_key.parse::<i64>() else { continue };
-        let shared = state.cfg.music_dir.join(&p.relpath);
-        let source = if shared.is_file() {
-            Ok((shared, None))
-        } else if crate::downtify::is_outside_shared_folder(&p.relpath) {
-            upload_source_path(state, &p.relpath, &format!("resume-{}", p.new_id)).await
-        } else {
-            Err(anyhow::anyhow!("file is missing"))
-        };
-        let (abs, _temp) = match source {
-            Ok(value) => value,
-            Err(err) => {
-                state.sync.log(format!("Earlier replacement for {} cannot continue: {err}", p.relpath));
-                continue;
-            }
-        };
-        let task_abs = abs.clone();
-        let task_rel = p.relpath.clone();
-        let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
-            state.sync.log(format!("Earlier replacement for {} cannot continue: file is missing", p.relpath));
-            continue;
-        };
-        let live = state.library.snapshot();
-        let resolver = ArtistResolver::new(&live);
-        let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        match finish_replacement(state, &old_key, old_id, p.new_id, &p.relpath, &local, &resolver, &artwork_cache).await {
-            Ok(_) => resumed += 1,
-            Err(err) => state.sync.log(format!("Could not finish earlier replacement for {}: {err}", p.relpath)),
-        }
-    }
-    if !dropped.is_empty() {
-        let _edit = sync_state_lock().lock().await;
-        let mut current = load_pending(state);
-        for key in &dropped {
-            current.remove(key);
-        }
-        save_pending(state, &current);
-    }
-    if resumed > 0 {
-        state.sync.log(format!("Finished {resumed} earlier audio replacement(s) without uploading again"));
-    }
-    resumed
-}
-
 /// Upload repaired or upgraded audio as a new iBroadcast track. The upload is
 /// recorded as pending before anything else happens, so a failure later never
 /// causes a second upload of the same file.
@@ -8701,6 +8586,7 @@ async fn wait_for_uploaded_track(
     pending: &PendingUpload,
     timeout_ms: u64,
     observer: Option<UploadWaitObserver>,
+    cancel_when_downloads_end: bool,
 ) -> Result<UploadWait, String> {
     let timeout = Duration::from_millis(timeout_ms.max(1));
     let deadline = tokio::time::Instant::now() + timeout;
@@ -8734,7 +8620,7 @@ async fn wait_for_uploaded_track(
         if state.sync.stop_requested() {
             return Err("stopped by user while waiting for iBroadcast to list the uploaded song".to_string());
         }
-        if state.sync.background_stop() {
+        if cancel_when_downloads_end && !state.sync.downloads_active.load(Ordering::SeqCst) {
             return Err("downloads finished; the song stays pending for the next sync".to_string());
         }
         if dry_run_enabled(state) {
@@ -9081,7 +8967,7 @@ async fn upload_one_downtify(
                     "local_file": { "md5": &local.md5, "size_bytes": local.size, "tags": &local.meta, "audio": &local.props },
                 }),
             );
-            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None).await? {
+            match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None, false).await? {
                 UploadWait::Found(id) => {
                     return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
                 }
@@ -9196,7 +9082,7 @@ async fn upload_one_downtify(
             save_pending_uploads(state, &all);
         }
         waits += 1;
-        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None).await? {
+        match wait_for_uploaded_track(state, d, &local, &entry, timeout_ms, None, false).await? {
             UploadWait::Found(id) => {
                 return finish_confirmed_upload(state, d, id, &entry, &local, resolver, artwork_cache).await;
             }
@@ -9658,7 +9544,6 @@ enum UploadOutcome {
         title: String,
     },
     StoppedForDry,
-    WaitingStopped,
 }
 
 struct UploadEvent {
@@ -10312,21 +10197,11 @@ fn spawn_upload_waiter(ctx: UploadWaiterCtx) {
         }
         let timeout_ms = settings::upload_confirm_timeout_ms(&state);
         let limit = wait_limit_text(timeout_ms);
-        let result = wait_for_uploaded_track(&state, &d, &local, &pending, timeout_ms, Some(observer.clone())).await;
+        let result = wait_for_uploaded_track(&state, &d, &local, &pending, timeout_ms, Some(observer.clone()), side_pass).await;
         let outcome = match result {
             Ok(UploadWait::Found(id)) => {
-                let mut updated = pending.clone();
-                updated.new_id = id;
-                updated.old_ids.retain(|old| *old != id);
-                updated.file = file.clone();
-                {
-                    let _edit = sync_state_lock().lock().await;
-                    let mut all = load_pending_uploads(&state);
-                    all.insert(d.id.clone(), updated);
-                    save_pending_uploads(&state, &all);
-                }
                 let mut finish = intent.clone();
-                finish.file = file;
+                finish.file = file.clone();
                 finish.artist = name;
                 finish.title = title;
                 finish.new_id = id;
@@ -10335,10 +10210,21 @@ fn spawn_upload_waiter(ctx: UploadWaiterCtx) {
                 finish.deadline_ms = 0;
                 finish.old_ids.retain(|old| *old != id);
                 finish.check_duplicate_on_send = true;
-                if !jobs
+                if jobs
                     .requeue_upload_for_finish(job_id, &finish, "found in iBroadcast; finishing tags and map")
                     .unwrap_or(false)
                 {
+                    let mut updated = pending.clone();
+                    updated.new_id = id;
+                    updated.old_ids.retain(|old| *old != id);
+                    updated.file = file.clone();
+                    {
+                        let _edit = sync_state_lock().lock().await;
+                        let mut all = load_pending_uploads(&state);
+                        all.insert(d.id.clone(), updated);
+                        save_pending_uploads(&state, &all);
+                    }
+                } else {
                     // Keep the batch barrier from waiting forever if the job vanished.
                     observer.mark_first_pass();
                     observer.mark_new_generation();
@@ -10430,25 +10316,21 @@ fn spawn_upload_waiter(ctx: UploadWaiterCtx) {
                     retry.resumed = true;
                     let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
                     UploadOutcome::StoppedForDry
-                } else if state.sync.background_stop() {
-                    if side_pass {
-                        let mut retry = intent.clone();
-                        retry.file = file.clone();
-                        retry.stage = "wait".to_string();
-                        retry.deadline_ms = 0;
-                        retry.check_duplicate_on_send = true;
-                        retry.resumed = true;
-                        let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
-                        UploadOutcome::Failed {
-                            err,
-                            resumed: intent.resumed,
-                            file,
-                            artist: name,
-                            title,
-                            cancelled: true,
-                        }
-                    } else {
-                        UploadOutcome::WaitingStopped
+                } else if side_pass && !state.sync.downloads_active.load(Ordering::SeqCst) {
+                    let mut retry = intent.clone();
+                    retry.file = file.clone();
+                    retry.stage = "wait".to_string();
+                    retry.deadline_ms = 0;
+                    retry.check_duplicate_on_send = true;
+                    retry.resumed = true;
+                    let _ = jobs.mark_upload_retry_wait(job_id, &retry, pending_retry_delay(&state), &err);
+                    UploadOutcome::Failed {
+                        err,
+                        resumed: intent.resumed,
+                        file,
+                        artist: name,
+                        title,
+                        cancelled: true,
                     }
                 } else {
                     let mut retry = intent.clone();
@@ -10553,12 +10435,6 @@ pub(crate) async fn match_waiting_uploads(state: &Arc<AppState>) {
         updated.new_id = id;
         updated.old_ids.retain(|old| *old != id);
         updated.file = file.clone();
-        {
-            let _edit = sync_state_lock().lock().await;
-            let mut all = load_pending_uploads(state);
-            all.insert(d.id.clone(), updated);
-            save_pending_uploads(state, &all);
-        }
         let mut finish = intent.clone();
         finish.file = file;
         finish.new_id = id;
@@ -10570,12 +10446,19 @@ pub(crate) async fn match_waiting_uploads(state: &Arc<AppState>) {
         if jobs
             .requeue_upload_for_finish(job.id, &finish, "found in iBroadcast; finishing tags and map")
             .unwrap_or(false)
-            && state.active_upload_batches.load(Ordering::SeqCst) == 0
         {
-            let det_state = state.clone();
-            tokio::spawn(async move {
-                finish_upload_job_detached(det_state, job.id).await;
-            });
+            {
+                let _edit = sync_state_lock().lock().await;
+                let mut all = load_pending_uploads(state);
+                all.insert(d.id.clone(), updated);
+                save_pending_uploads(state, &all);
+            }
+            if state.active_upload_batches.load(Ordering::SeqCst) == 0 {
+                let det_state = state.clone();
+                tokio::spawn(async move {
+                    finish_upload_job_detached(det_state, job.id).await;
+                });
+            }
         }
     }
 }
@@ -10663,7 +10546,7 @@ fn handle_upload_event(
     event: UploadEvent,
 ) {
     match event.outcome {
-        UploadOutcome::Pending | UploadOutcome::Wake | UploadOutcome::WaitingStopped => {}
+        UploadOutcome::Pending | UploadOutcome::Wake => {}
         UploadOutcome::Uploaded { resumed } => {
             report.uploaded += 1;
             if resumed {
@@ -10953,7 +10836,6 @@ async fn run_upload_phase_inner(
                 if worker_done.load(Ordering::SeqCst)
                     || worker_state.sync.stop_requested()
                     || dry_run_enabled(&worker_state)
-                    || worker_state.sync.background_stop()
                 {
                     break;
                 }
@@ -11013,11 +10895,7 @@ async fn run_upload_phase_inner(
         });
         let stopping = state.sync.stop_requested();
         let dry_now = dry_run_enabled(state);
-        let background_stop = state.sync.background_stop();
-        if stopping || dry_now || background_stop {
-            if background_stop && !stopping && !dry_now {
-                break;
-            }
+        if stopping || dry_now {
             if dry_now && !stopped_for_dry {
                 stopped_for_dry = true;
                 state.sync.update(|s| s.dry_run = true);
@@ -11820,6 +11698,564 @@ async fn apply_update_plan(
     outcome
 }
 
+fn sync_intent_from_item(item: &UpdateItem) -> SyncIntent {
+    SyncIntent {
+        track_id: item.track_id.clone(),
+        title: item.title.clone(),
+        artist: item.artist.clone(),
+        relpath: item.relpath.clone(),
+        action: item.action.clone(),
+        direction: item.direction.clone(),
+        fields: item.fields.clone(),
+        artwork: item.artwork,
+        detail: item.detail.clone(),
+        new_title: item.new_title.clone(),
+    }
+}
+
+fn update_item_from_sync_intent(intent: &SyncIntent) -> UpdateItem {
+    UpdateItem {
+        track_id: intent.track_id.clone(),
+        title: intent.title.clone(),
+        artist: intent.artist.clone(),
+        relpath: intent.relpath.clone(),
+        action: intent.action.clone(),
+        direction: intent.direction.clone(),
+        fields: intent.fields.clone(),
+        artwork: intent.artwork,
+        detail: intent.detail.clone(),
+        new_title: intent.new_title.clone(),
+    }
+}
+
+fn update_counts_from_status_delta(before: &SyncStatus, after: &SyncStatus) -> UpdateCounts {
+    UpdateCounts {
+        metadata: after.metadata_updated.saturating_sub(before.metadata_updated),
+        artwork: after.artwork_updated.saturating_sub(before.artwork_updated),
+        audio: after.audio_replaced.saturating_sub(before.audio_replaced),
+        local_files: after.local_updated.saturating_sub(before.local_updated),
+        local_artwork: 0,
+        failed: after.update_failed.saturating_sub(before.update_failed),
+    }
+}
+
+/// Wait until all given work jobs are done, cancelled, waiting for a retry or
+/// need attention. The dispatcher task runs them in parallel with resource keys.
+pub(crate) async fn run_work_jobs_to_completion(state: &Arc<AppState>, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    loop {
+        let mut pending = false;
+        for id in ids {
+            if let Ok(Some(job)) = state.coordinator.jobs().get_job(*id) {
+                if matches!(job.state, JobState::Queued | JobState::Running | JobState::WaitingExternal) {
+                    pending = true;
+                }
+            }
+        }
+        if !pending {
+            break;
+        }
+        if state.sync.stop_requested() || dry_run_enabled(state) {
+            break;
+        }
+        state.sync.job_notify.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+/// Enqueue pull jobs, run them, re-plan against the updated files, then enqueue
+/// push and audio-replacement jobs. Pull jobs for a track finish before its
+/// push job can be claimed.
+async fn apply_update_plan_jobs(
+    state: &Arc<AppState>,
+    plan: &UpdatePlan,
+    remote_custom: &HashMap<String, String>,
+    skip_track_ids: &HashSet<String>,
+    reset_retry: bool,
+) -> UpdateOutcome {
+    let mut outcome = UpdateOutcome {
+        counts: UpdateCounts::default(),
+        stopped_for_dry: false,
+        stopped_by_user: false,
+        last_error: None,
+    };
+    if state.sync.stop_requested() {
+        outcome.stopped_by_user = true;
+        state.sync.log("Sync stopped by user: no more iBroadcast edits will be written to local files");
+        return outcome;
+    }
+    if dry_run_enabled(state) {
+        outcome.stopped_for_dry = true;
+        state.sync.update(|s| s.dry_run = true);
+        state.sync.log("What-if mode turned on while sync was running: stopped applying iBroadcast changes to local files");
+        return outcome;
+    }
+    let before = state.sync.status();
+    let jobs = state.coordinator.jobs();
+    let pull_items: Vec<UpdateItem> = plan.items.iter().filter(|i| is_pull_action(&i.action)).cloned().collect();
+    let had_pull_items = !pull_items.is_empty();
+    let mut pull_ids = Vec::new();
+    for item in &pull_items {
+        let intent = sync_intent_from_item(item);
+        let key = format!("{KIND_PULL}:{}:{}", item.track_id, item.action);
+        match jobs.enqueue_work(KIND_PULL, &key, json!(intent), reset_retry) {
+            Ok(id) => pull_ids.push(id),
+            Err(err) => {
+                outcome.last_error = Some(format!("could not queue pull for {}: {err}", item.track_id));
+                state.sync.update(|s| s.update_failed += 1);
+            }
+        }
+    }
+    if !pull_ids.is_empty() {
+        state.sync.job_notify.notify_waiters();
+        run_work_jobs_to_completion(state, &pull_ids).await;
+    }
+    let mut failed_pull_tracks: HashSet<String> = HashSet::new();
+    for id in &pull_ids {
+        if let Ok(Some(job)) = jobs.get_job(*id) {
+            if let Some(intent) = job.sync_intent() {
+                if job.state != JobState::Done {
+                    failed_pull_tracks.insert(intent.track_id.clone());
+                    if !job.last_error.is_empty() {
+                        outcome.last_error = Some(job.last_error.clone());
+                    }
+                }
+            }
+        }
+    }
+    if state.sync.stop_requested() {
+        outcome.stopped_by_user = true;
+        state.sync.log("Sync stopped by user: no more iBroadcast edits will be written to local files");
+    }
+    if dry_run_enabled(state) {
+        outcome.stopped_for_dry = true;
+        state.sync.update(|s| s.dry_run = true);
+        state.sync.log("What-if mode turned on while sync was running: stopped applying iBroadcast changes to local files");
+    }
+    let after_pulls = state.sync.status();
+    outcome.counts = update_counts_from_status_delta(&before, &after_pulls);
+    if outcome.stopped_for_dry || outcome.stopped_by_user {
+        return outcome;
+    }
+    let lib = state.library.snapshot();
+    let push_items: Vec<UpdateItem> = if had_pull_items {
+        compute_update_plan_custom(state, &lib, true, false, remote_custom, skip_track_ids, IsrcRetryMode::Off)
+            .await
+            .items
+            .into_iter()
+            .filter(|i| !is_pull_action(&i.action) && !failed_pull_tracks.contains(&i.track_id))
+            .collect()
+    } else {
+        plan.items.iter().filter(|i| !is_pull_action(&i.action)).cloned().collect()
+    };
+    let mut push_ids = Vec::new();
+    for item in &push_items {
+        let result = if item.action == "replace_audio" {
+            let old_id = item.track_id.parse::<i64>().ok().unwrap_or(0);
+            let intent = ReplaceAudioIntent {
+                track_id: item.track_id.clone(),
+                old_id,
+                relpath: item.relpath.clone(),
+                new_id: 0,
+                stage: "replace".to_string(),
+            };
+            let key = format!("{KIND_REPLACE_AUDIO}:{}", item.track_id);
+            jobs.enqueue_work(KIND_REPLACE_AUDIO, &key, json!(intent), reset_retry)
+        } else {
+            let intent = sync_intent_from_item(item);
+            let key = format!("{KIND_PUSH}:{}:{}", item.track_id, item.action);
+            jobs.enqueue_work(KIND_PUSH, &key, json!(intent), reset_retry)
+        };
+        match result {
+            Ok(id) => push_ids.push(id),
+            Err(err) => {
+                outcome.last_error = Some(format!("could not queue edit for {}: {err}", item.track_id));
+                state.sync.update(|s| s.update_failed += 1);
+            }
+        }
+    }
+    if !push_ids.is_empty() {
+        state.sync.job_notify.notify_waiters();
+        run_work_jobs_to_completion(state, &push_ids).await;
+    }
+    for id in &push_ids {
+        if let Ok(Some(job)) = jobs.get_job(*id) {
+            if !matches!(job.state, JobState::Done | JobState::Cancelled) && !job.last_error.is_empty() {
+                outcome.last_error = Some(job.last_error.clone());
+            }
+        }
+    }
+    let after = state.sync.status();
+    outcome.counts = update_counts_from_status_delta(&before, &after);
+    if state.sync.stop_requested() {
+        outcome.stopped_by_user = true;
+        state.sync.log("Sync stopped by user: no more changes will be sent to iBroadcast");
+    }
+    if dry_run_enabled(state) {
+        outcome.stopped_for_dry = true;
+        state.sync.update(|s| s.dry_run = true);
+        state.sync.log("What-if mode turned on while sync was running: stopped sending changes to iBroadcast");
+    }
+    outcome
+}
+
+async fn execute_pull_job(state: &Arc<AppState>, job: &Job) -> Result<()> {
+    let intent = job.sync_intent().ok_or_else(|| anyhow!("pull job has an invalid payload"))?;
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        state.coordinator.jobs().requeue_work_job(job.id, "stopped before pull")?;
+        return Ok(());
+    }
+    let item = update_item_from_sync_intent(&intent);
+    let lib = state.library.snapshot();
+    match apply_pull_item(state, &lib, &item).await {
+        Ok(()) => {
+            state.sync.log(format!(
+                "Updated local file from iBroadcast: {} - {} ({})",
+                item.artist, item.title, item.detail
+            ));
+            state.trace.record(
+                "apply",
+                format!("Wrote iBroadcast {} into local file: \"{} - {}\"", item.detail, item.artist, item.title),
+                Some("The local file was updated from iBroadcast and the map baseline was saved."),
+                json!({
+                    "track_id": item.track_id,
+                    "relpath": item.relpath,
+                    "direction": "from_ibroadcast",
+                    "action": item.action,
+                    "fields": item.fields,
+                    "artwork": item.artwork,
+                    "detail": item.detail,
+                }),
+            );
+            state.sync.update(|s| s.local_updated += 1);
+            state.coordinator.jobs().complete_work_job(job.id, "updated local file from iBroadcast")?;
+        }
+        Err(err) => {
+            let msg = format!("could not update local file from iBroadcast for {} - {}: {err}", item.artist, item.title);
+            state.sync.log(format!("Failed: {msg}"));
+            state.trace.record(
+                "error",
+                format!("Could not update local file from iBroadcast: \"{} - {}\"", item.artist, item.title),
+                Some(&msg),
+                json!({
+                    "track_id": item.track_id,
+                    "relpath": item.relpath,
+                    "fields": item.fields,
+                    "artwork": item.artwork,
+                }),
+            );
+            state.sync.update(|s| s.update_failed += 1);
+            state.coordinator.jobs().mark_work_retry(job.id, &job.payload, &msg)?;
+        }
+    }
+    Ok(())
+}
+
+async fn execute_push_job(state: &Arc<AppState>, job: &Job) -> Result<()> {
+    let intent = job.sync_intent().ok_or_else(|| anyhow!("push job has an invalid payload"))?;
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        state.coordinator.jobs().requeue_work_job(job.id, "stopped before push")?;
+        return Ok(());
+    }
+    let item = update_item_from_sync_intent(&intent);
+    let plan = UpdatePlan { enabled: true, items: vec![item], ..Default::default() };
+    let outcome = apply_update_plan(state, &plan, &HashMap::new(), &HashSet::new()).await;
+    if outcome.stopped_by_user || outcome.stopped_for_dry {
+        state.coordinator.jobs().requeue_work_job(job.id, "stopped before push finished")?;
+        return Ok(());
+    }
+    if outcome.counts.failed > 0 {
+        state.sync.update(|s| s.update_failed += outcome.counts.failed);
+        let msg = outcome.last_error.unwrap_or_else(|| "push failed".to_string());
+        state.coordinator.jobs().mark_work_retry(job.id, &job.payload, &msg)?;
+        return Ok(());
+    }
+    state.sync.update(|s| {
+        s.metadata_updated += outcome.counts.metadata;
+        s.artwork_updated += outcome.counts.artwork;
+    });
+    let msg = if outcome.counts.metadata > 0 || outcome.counts.artwork > 0 {
+        "pushed local changes to iBroadcast"
+    } else {
+        "nothing changed at write time"
+    };
+    state.coordinator.jobs().complete_work_job(job.id, msg)?;
+    Ok(())
+}
+
+async fn execute_finish_replacement_job(state: &Arc<AppState>, job: &Job, intent: &ReplaceAudioIntent) -> Result<()> {
+    let old_key = intent.track_id.as_str();
+    let old_id = if intent.old_id > 0 {
+        intent.old_id
+    } else {
+        old_key.parse::<i64>().map_err(|_| anyhow!("bad old track id {old_key}"))?
+    };
+    let relpath = intent.relpath.trim();
+    if relpath.is_empty() || intent.new_id <= 0 {
+        bail!("replacement job is missing its file or uploaded track ID");
+    }
+    let old_lib = state.library.snapshot();
+    let incomplete_downtify: HashSet<String> = crate::downtify::stored_snapshot(state)
+        .map(|s| {
+            s.tracks
+                .iter()
+                .filter(|t| crate::downtify::is_incomplete_path(&t.file))
+                .map(|t| t.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let old_ib_incomplete = old_lib.track(old_key).map(ib_track_is_incomplete).unwrap_or(false);
+    let old_row_incomplete = state
+        .store
+        .get_sync_map(old_key)
+        .map(|r| {
+            crate::downtify::is_incomplete_path(&r.relpath)
+                || (!r.downtify_id.is_empty() && incomplete_downtify.contains(&r.downtify_id))
+        })
+        .unwrap_or(false);
+    if crate::downtify::is_incomplete_path(relpath) || old_ib_incomplete || old_row_incomplete {
+        let _edit = sync_state_lock().lock().await;
+        let mut pending = load_pending(state);
+        pending.remove(old_key);
+        save_pending(state, &pending);
+        state.sync.log(format!(
+            "Dropping earlier audio replacement for {relpath}: file is in an incomplete folder"
+        ));
+        state.coordinator.jobs().complete_work_job(job.id, "dropped: incomplete folder")?;
+        return Ok(());
+    }
+    let shared = state.cfg.music_dir.join(relpath);
+    let source = if shared.is_file() {
+        Ok((shared, None))
+    } else if crate::downtify::is_outside_shared_folder(relpath) {
+        upload_source_path(state, relpath, &format!("job-{}", intent.new_id)).await
+    } else {
+        Err(anyhow!("file is missing"))
+    };
+    let (abs, _temp) = source.with_context(|| format!("earlier replacement for {relpath} cannot continue"))?;
+    let task_abs = abs.clone();
+    let task_rel = relpath.to_string();
+    let Some(local) = tokio::task::spawn_blocking(move || local_snapshot(&task_abs, &task_rel)).await.unwrap_or(None) else {
+        bail!("file is missing: {relpath}");
+    };
+    let live = state.library.snapshot();
+    let resolver = ArtistResolver::new(&live);
+    let artwork_cache: ArtworkCache = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    finish_replacement(state, old_key, old_id, intent.new_id, relpath, &local, &resolver, &artwork_cache).await?;
+    {
+        let _edit = sync_state_lock().lock().await;
+        let mut pending = load_pending(state);
+        pending.remove(old_key);
+        save_pending(state, &pending);
+    }
+    state.sync.update(|s| s.audio_replaced += 1);
+    state.coordinator.jobs().complete_work_job(job.id, "finished earlier audio replacement")?;
+    Ok(())
+}
+
+async fn execute_replace_audio_job(state: &Arc<AppState>, job: &Job) -> Result<()> {
+    let mut intent = job.replace_audio_intent().ok_or_else(|| anyhow!("replace_audio job has an invalid payload"))?;
+    if state.sync.stop_requested() || dry_run_enabled(state) {
+        state.coordinator.jobs().requeue_work_job(job.id, "stopped before audio replacement")?;
+        return Ok(());
+    }
+    if intent.new_id > 0 || intent.stage == "finish" {
+        match execute_finish_replacement_job(state, job, &intent).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let msg = format!("could not finish earlier audio replacement for {}: {err}", intent.relpath);
+                state.sync.log(msg.clone());
+                state.sync.update(|s| s.update_failed += 1);
+                state.coordinator.jobs().mark_work_retry(job.id, &json!(intent), &msg)?;
+                return Ok(());
+            }
+        }
+    }
+    let relpath = if intent.relpath.trim().is_empty() {
+        state
+            .store
+            .get_sync_map(&intent.track_id)
+            .map(|r| r.relpath.clone())
+            .unwrap_or_default()
+    } else {
+        intent.relpath.clone()
+    };
+    let row = state.store.get_sync_map(&intent.track_id);
+    let lib = state.library.snapshot();
+    let track = lib.track(&intent.track_id);
+    let title = track.map(|t| val_str(t, "title")).unwrap_or_else(|| row.as_ref().map(|r| r.local_meta.title.clone()).unwrap_or_default());
+    let artist = track.map(|t| lib.track_artist(t)).unwrap_or_else(|| row.as_ref().map(|r| r.local_meta.artist.clone()).unwrap_or_default());
+    let item = UpdateItem {
+        track_id: intent.track_id.clone(),
+        title,
+        artist,
+        relpath: relpath.clone(),
+        action: "replace_audio".to_string(),
+        direction: "to_ibroadcast".to_string(),
+        fields: Vec::new(),
+        artwork: false,
+        detail: String::new(),
+        new_title: String::new(),
+    };
+    let plan = UpdatePlan { enabled: true, items: vec![item], ..Default::default() };
+    let outcome = apply_update_plan(state, &plan, &HashMap::new(), &HashSet::new()).await;
+    if outcome.stopped_by_user || outcome.stopped_for_dry {
+        state.coordinator.jobs().requeue_work_job(job.id, "stopped before audio replacement finished")?;
+        return Ok(());
+    }
+    if outcome.counts.audio > 0 {
+        state.sync.update(|s| s.audio_replaced += outcome.counts.audio);
+        let _ = state.coordinator.jobs().update_running_job_payload(job.id, &json!(intent));
+        state.coordinator.jobs().complete_work_job(job.id, "audio replaced")?;
+        return Ok(());
+    }
+    let failed = outcome.counts.failed.max(1);
+    state.sync.update(|s| s.update_failed += failed);
+    if let Some(pending) = load_pending(state).get(&intent.track_id) {
+        intent.new_id = pending.new_id;
+        intent.relpath = pending.relpath.clone();
+        intent.stage = "finish".to_string();
+    }
+    let msg = outcome.last_error.unwrap_or_else(|| "audio replacement failed".to_string());
+    state.coordinator.jobs().mark_work_retry(job.id, &json!(intent), &msg)?;
+    Ok(())
+}
+
+/// Run one durable edit, folder or playlist job claimed by a dispatcher worker.
+pub(crate) async fn execute_work_job(state: Arc<AppState>, job: Job) {
+    let result = match job.kind.as_str() {
+        KIND_PULL => execute_pull_job(&state, &job).await,
+        KIND_PUSH => execute_push_job(&state, &job).await,
+        KIND_REPLACE_AUDIO => execute_replace_audio_job(&state, &job).await,
+        KIND_FOLDERS => {
+            if state.sync.stop_requested() || dry_run_enabled(&state) {
+                state.coordinator.jobs().requeue_work_job(job.id, "stopped before folder sync")
+            } else {
+                let intent = job.folders_intent().unwrap_or_default();
+                let only = intent
+                    .only_playlist_id
+                    .map(|id| (id, intent.only_playlist_name.clone()));
+                let report = crate::folders::sync_folders(&state, false, only).await;
+                let msg = if report.errors.is_empty() {
+                    format!("folders synced: {} created, {} playlist(s) filed", report.folders_created, report.playlists_filed)
+                } else {
+                    report.errors.join("; ")
+                };
+                state.coordinator.jobs().complete_work_job(job.id, &msg).map(|_| ())
+            }
+        }
+        KIND_PLAYLIST_PAIR => {
+            if state.sync.stop_requested() || dry_run_enabled(&state) {
+                state.coordinator.jobs().requeue_work_job(job.id, "stopped before playlist sync")
+            } else {
+                let intent = job.playlist_pair_intent().unwrap_or_default();
+                let result = if intent.trigger == "subsonic" || intent.trigger == "subsonic_delete" {
+                    if let Some(id) = intent.deleted_playlist_id {
+                        crate::folders::cleanup_deleted_playlist_inner(&state, id).await;
+                    }
+                    if intent.trigger == "subsonic" {
+                        let only = intent
+                            .only_playlist_id
+                            .map(|id| (id, intent.only_playlist_name.clone()));
+                        let report = crate::folders::sync_folders(&state, false, only).await;
+                        if report.errors.is_empty() {
+                            "playlist folder updated".to_string()
+                        } else {
+                            report.errors.join("; ")
+                        }
+                    } else {
+                        "deleted playlist cleaned from folders".to_string()
+                    }
+                } else {
+                    let trigger = if intent.trigger.trim().is_empty() { "schedule".to_string() } else { intent.trigger.clone() };
+                    let report = crate::playlists::sync_playlists(&state, &trigger).await;
+                    if report.errors.is_empty() {
+                        format!("playlist sync finished: {} pair(s)", report.downtify_playlists)
+                    } else {
+                        format!("playlist sync: {} error(s); first: {}", report.errors.len(), report.errors[0])
+                    }
+                };
+                state.coordinator.jobs().complete_work_job(job.id, &result).map(|_| ())
+            }
+        }
+        other => Err(anyhow!("unknown work job kind {other}")),
+    };
+    if let Err(err) = result {
+        state.sync.log(format!("Could not finish job {}: {err:#}", job.id));
+        let _ = state.coordinator.jobs().mark_work_retry(job.id, &job.payload, &format!("{err:#}"));
+    }
+}
+
+/// Turn the old pending-replacement setting into finish-only jobs. Runtime
+/// failures still save the setting for compatibility while the job payload
+/// also keeps the uploaded ID.
+async fn enqueue_pending_replacement_jobs(state: &Arc<AppState>) -> Vec<i64> {
+    let pending = load_pending(state);
+    let mut ids = Vec::new();
+    let jobs = state.coordinator.jobs();
+    for (old_key, entry) in pending {
+        let Ok(old_id) = old_key.parse::<i64>() else { continue };
+        let intent = ReplaceAudioIntent {
+            track_id: old_key.clone(),
+            old_id,
+            relpath: entry.relpath,
+            new_id: entry.new_id,
+            stage: "finish".to_string(),
+        };
+        let key = format!("{KIND_REPLACE_AUDIO}:{old_key}");
+        if let Ok(id) = jobs.enqueue_work(KIND_REPLACE_AUDIO, &key, json!(intent), true) {
+            ids.push(id);
+        }
+    }
+    if !ids.is_empty() {
+        state.sync.job_notify.notify_waiters();
+        run_work_jobs_to_completion(state, &ids).await;
+    }
+    ids
+}
+
+async fn run_pending_replacement_jobs(state: &Arc<AppState>) -> usize {
+    let before = state.sync.status().audio_replaced;
+    let ids = enqueue_pending_replacement_jobs(state).await;
+    let mut resumed = 0usize;
+    for id in ids {
+        if let Ok(Some(job)) = state.coordinator.jobs().get_job(id) {
+            if job.state == JobState::Done {
+                resumed += 1;
+            }
+        }
+    }
+    let after = state.sync.status().audio_replaced.saturating_sub(before);
+    if after > 0 {
+        state.sync.log(format!("Finished {after} earlier audio replacement(s) without uploading again"));
+        return after;
+    }
+    resumed
+}
+
+async fn enqueue_folders_job(state: &Arc<AppState>, reset_retry: bool) -> Option<i64> {
+    let jobs = state.coordinator.jobs();
+    let id = jobs
+        .enqueue_work(KIND_FOLDERS, "folders:all", json!(FoldersIntent::default()), reset_retry)
+        .map_err(|err| state.sync.log(format!("Could not queue folder sync: {err}")))
+        .ok()?;
+    state.sync.job_notify.notify_waiters();
+    Some(id)
+}
+
+async fn enqueue_playlist_pair_job(state: &Arc<AppState>, trigger: &str, reset_retry: bool) -> Option<i64> {
+    let jobs = state.coordinator.jobs();
+    let intent = PlaylistPairIntent { trigger: trigger.to_string(), ..Default::default() };
+    let key = format!("{KIND_PLAYLIST_PAIR}:{trigger}");
+    let id = jobs
+        .enqueue_work(KIND_PLAYLIST_PAIR, &key, json!(intent), reset_retry)
+        .map_err(|err| state.sync.log(format!("Could not queue playlist sync: {err}")))
+        .ok()?;
+    state.sync.job_notify.notify_waiters();
+    Some(id)
+}
 
 // -- Fix missing cover art on Downtify songs ---------------------------------
 

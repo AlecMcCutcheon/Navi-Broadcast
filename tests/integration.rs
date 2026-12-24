@@ -12025,3 +12025,162 @@ async fn old_navi_db_with_pending_uploads_migrates_to_upload_jobs() {
     assert_eq!(jobs2.waiting_upload_jobs().unwrap().len(), 1);
     assert_eq!(jobs2.open_upload_cleanup_jobs().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn old_navi_db_with_pending_replacements_migrates_to_replace_audio_jobs() {
+    use navi_broadcast::jobs::{JobStore, JobState};
+    use navi_broadcast::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+    let pending = json!({
+        "102": {
+            "new_id": 2002,
+            "relpath": "Second Artist/Second Album/Second Artist - Orig Song.wav"
+        }
+    });
+    {
+        let conn = rusqlite::Connection::open(data_dir.join("navi.db")).unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('pending_replacements', ?1)",
+            rusqlite::params![pending.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(data_dir).expect("open old navi.db");
+    let jobs = JobStore::new(&store).expect("migrated job store");
+    let open = jobs.open_work_jobs().expect("open work jobs");
+    assert_eq!(open.len(), 1, "pending replacement migrated: {open:?}");
+    let job = &open[0];
+    assert_eq!(job.kind, navi_broadcast::jobs::KIND_REPLACE_AUDIO);
+    assert_eq!(job.state, JobState::Queued);
+    let intent = job.replace_audio_intent().expect("replacement intent");
+    assert_eq!(intent.track_id, "102");
+    assert_eq!(intent.old_id, 102);
+    assert_eq!(intent.relpath, "Second Artist/Second Album/Second Artist - Orig Song.wav");
+    assert_eq!(intent.new_id, 2002);
+    assert_eq!(intent.stage, "finish");
+    assert_eq!(store.get_setting("pending_replacements"), None, "old setting removed");
+    drop(jobs);
+    drop(store);
+
+    let reopened = Store::open(data_dir).expect("reopen migrated store");
+    let jobs2 = JobStore::new(&reopened).expect("reopen migrated jobs");
+    assert_eq!(jobs2.open_work_jobs().unwrap().len(), 1, "migration runs once");
+}
+
+#[tokio::test]
+async fn work_jobs_enforce_pull_before_push_and_dedupe_open_jobs() {
+    use navi_broadcast::jobs::{
+        JobStore, JobState, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH,
+    };
+    use navi_broadcast::store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).expect("store");
+    let jobs = JobStore::new(&store).expect("job store");
+    let pull = json!({
+        "track_id": "102", "relpath": "A/B.wav", "action": "pull_metadata", "fields": ["title"]
+    });
+    let push = json!({
+        "track_id": "102", "relpath": "A/B.wav", "action": "metadata", "fields": ["genre"]
+    });
+    let pull_id = jobs.enqueue_work(KIND_PULL, "pull:102:pull_metadata", pull.clone(), true).unwrap();
+    let push_id = jobs.enqueue_work(KIND_PUSH, "push:102:metadata", push.clone(), true).unwrap();
+    assert_eq!(pull_id, jobs.enqueue_work(KIND_PULL, "pull:102:pull_metadata", pull, true).unwrap());
+    assert_eq!(jobs.open_work_jobs().unwrap().len(), 2, "open dedupe collapse");
+
+    let claimed = jobs.claim_next_work_job().unwrap().expect("pull claimed first");
+    assert_eq!(claimed.id, pull_id);
+    assert!(jobs.claim_next_work_job().unwrap().is_none(), "push waits for the same track pull");
+    assert!(!jobs.complete_work_job(claimed.id, "pull done").unwrap());
+    let claimed = jobs.claim_next_work_job().unwrap().expect("push after pull");
+    assert_eq!(claimed.id, push_id);
+    assert_eq!(claimed.state, JobState::Running);
+    assert!(!jobs.complete_work_job(claimed.id, "push done").unwrap());
+
+    let one = json!({"trigger": "schedule"});
+    let a = jobs.enqueue_work(KIND_PLAYLIST_PAIR, "playlist_pair:schedule", one.clone(), true).unwrap();
+    let b = jobs.enqueue_work(KIND_PLAYLIST_PAIR, "playlist_pair:schedule", one, true).unwrap();
+    assert_eq!(a, b, "repeated playlist triggers collapse into one open job");
+}
+
+#[tokio::test]
+async fn full_sync_and_subsonic_writes_use_work_jobs() {
+    use navi_broadcast::jobs::{JobState, KIND_FOLDERS, KIND_PLAYLIST_PAIR, KIND_PULL, KIND_PUSH};
+
+    let ctx = setup_ctx_with(|cfg| cfg.playlist_sync_interval_seconds = 0).await;
+    sync::start_scheduler(ctx.state.clone());
+    let cookie = setup_admin(&ctx).await;
+    connect_ib(&ctx, &cookie).await;
+    complete_checklist(&ctx, &cookie).await;
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["downloaded"], json!(2), "{st}");
+    let jobs = ctx.state.coordinator.jobs();
+    let work = jobs.recent_work(100);
+    assert!(
+        work.iter().any(|j| j.kind == KIND_FOLDERS && j.state == JobState::Done),
+        "folder sync must run as a job: {work:?}"
+    );
+    assert!(
+        work.iter().any(|j| j.kind == KIND_PLAYLIST_PAIR
+            && j.state == JobState::Done
+            && j.dedupe_key == "playlist_pair:sync"),
+        "full sync playlist pass must run as a job: {work:?}"
+    );
+
+    // A local edit is pushed by a push job, and an iBroadcast edit is pulled by
+    // a pull job for the same track.
+    let rel = "Second Artist/Second Album/Second Artist - Orig Song.wav";
+    edit_tags(&ctx.music_dir.join(rel), |tag| {
+        tag.set_genre("Synth".to_string());
+    });
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["metadata_updated"], json!(1), "{st}");
+    let work = jobs.recent_work(100);
+    assert!(
+        work.iter().any(|j| j.kind == KIND_PUSH
+            && j.state == JobState::Done
+            && j.sync_intent().map(|i| i.track_id == "102").unwrap_or(false)),
+        "local edit must be a done push job: {work:?}"
+    );
+    {
+        let mut f = ctx.fake.lock().unwrap();
+        let t = f.tracks.iter_mut().find(|t| t.id == 102).unwrap();
+        t.title = "Remote Edit Title".to_string();
+    }
+    let st = trigger_and_wait(&ctx, &cookie, "completed").await;
+    assert_eq!(st["sync"]["local_updated"], json!(1), "{st}");
+    let work = jobs.recent_work(100);
+    assert!(
+        work.iter().any(|j| j.kind == KIND_PULL
+            && j.state == JobState::Done
+            && j.sync_intent().map(|i| i.track_id == "102").unwrap_or(false)),
+        "iBroadcast edit must be a done pull job: {work:?}"
+    );
+
+    // Subsonic playlist writes enqueue a playlist_pair job with a dedupe key.
+    let uri = subsonic_uri("createPlaylist", "admin", "supersecret1", &[("name", "Jobs Playlist")]);
+    let (_, value, _) = call(
+        &ctx.app,
+        "POST",
+        &uri,
+        Some("songId=101&songId=102".into()),
+        Some("application/x-www-form-urlencoded"),
+        &[],
+    )
+    .await;
+    let value: Value = serde_json::from_slice(&value).unwrap();
+    assert_eq!(sub_body(&value)["status"], json!("ok"), "{value}");
+    let pid = sub_body(&value)["playlist"]["id"].as_str().unwrap().to_string();
+    let work = jobs.recent_work(100);
+    assert!(
+        work.iter().any(|j| j.kind == KIND_PLAYLIST_PAIR
+            && j.state == JobState::Done
+            && j.dedupe_key == format!("playlist_pair:subsonic:{pid}")),
+        "Subsonic write must enqueue a playlist_pair job: {work:?}"
+    );
+}

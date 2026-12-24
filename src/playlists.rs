@@ -1282,7 +1282,17 @@ pub fn start_scheduler(state: Arc<AppState>) {
                     && !crate::sync::auto_sync_paused(&state)
                     && crate::setup::download_sync_ready(&state).is_ok();
                 if eligible {
-                    sync_playlists(&state, "schedule").await;
+                    use crate::jobs::model::{PlaylistPairIntent, KIND_PLAYLIST_PAIR};
+                    let jobs = state.coordinator.jobs();
+                    let intent = PlaylistPairIntent {
+                        trigger: "schedule".to_string(),
+                        ..Default::default()
+                    };
+                    let key = format!("{KIND_PLAYLIST_PAIR}:schedule");
+                    match jobs.enqueue_work(KIND_PLAYLIST_PAIR, &key, json!(intent), true) {
+                        Ok(_) => state.sync.job_notify.notify_waiters(),
+                        Err(err) => state.log(format!("Playlist sync: could not queue scheduled sync: {err}")),
+                    }
                 }
             }
             let elapsed = last_check.elapsed();
